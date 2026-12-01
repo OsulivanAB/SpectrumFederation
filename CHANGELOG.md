@@ -2,6 +2,11 @@
 
 All notable changes to SpectrumFederation will be documented in this file.
 
+## [1.5.24] - 2026-12-01
+
+### Changed
+- Updated Retail game compatibility to Interface 120107 (12.1.7).
+
 ## [1.5.23] - 2026-11-19
 
 ### Changed
