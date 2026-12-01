@@ -185,9 +185,11 @@ The thresholds are the owner's chosen planning heuristics. Public guides illustr
 
 ## Gossip multi-hop note
 
-Phase 1 Guild Gossip authenticates the current hop sender. Member-authored entries admit when the transport sender is the creator or an officer. Non-officer relays of someone else's newer entry return `relay_lacks_authority`. Peers still converge when they pull from the author or through an officer hub.
+Phase 1 Guild Gossip authenticates the current hop sender. Any authenticated member of the same guild may relay saved Raid Signup replicas, including previously unseen sheets, newer entry updates, officer-authored edits, alternative changes/removals, deletion records, and historical contents of inactive sheets. Relay admission is transport trust only: it does not transfer `creatorGuid`, grant local edit rights, or bypass plan/entry validation, version ordering, guild isolation, or deletion finality.
 
-**Repair finding 7 (paused):** ordinary members holding saved data still cannot relay newer third-party entries when authors/officers are offline. Resolving that without weakening creator/officer **edit** rights requires an explicit trust-model choice (Guild Supplies–style membership replica catch-up vs keeping the limitation). See the repair decision note; do not silently weaken admission gates.
+Local mutation permissions are unchanged. Members create entries and edit/delete only entries they created; officers may edit/delete any entry and manage sheets; inactive sheets remain read-only for local changes. Relaying a saved replica never makes the relay the author.
+
+The wire schema remains `1`, so no SavedVariables or record migration is required. Mixed-version behavior is asymmetric: updated clients accept member relays, while older clients keep the previous creator/officer admission gates and may reject an ordinary member's relay of someone else's newer or previously unseen record until they receive it from the author or an officer.
 
 ## Saved schema (`schemaVersion = 1`)
 
