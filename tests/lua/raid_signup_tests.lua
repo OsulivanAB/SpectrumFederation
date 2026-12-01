@@ -5834,6 +5834,24 @@ end
     localStatus = RS:DeleteEntry(entryLive)
     assertEq(localStatus, "accepted", "officer retains delete rights after relay")
 
+    -- Entry-before-plan delivery is rejected until the sheet arrives; Guild
+    -- Gossip keeps the rejected revision as an unresolved obligation, and a
+    -- retried replica then converges.
+    local dbD = {}
+    UseClient(dbD, "Dave-Garona", "Player-1-Dave")
+    local entryFirst = FindWire(secondRelay, RS.EntryRecordId(entryLive))
+    local planWire = FindWire(secondRelay, RS.PlanRecordId(planActive))
+    assertTrue(entryFirst ~= nil and planWire ~= nil, "entry-first fixtures exported")
+    local firstStatus, firstDetail = provider.ValidateAndApply(entryFirst, { sender = "Carol-Garona" })
+    assertEq(firstStatus, "rejected", "entry before plan rejected")
+    assertEq(firstDetail, "plan_missing", "entry-first detail")
+    firstStatus = provider.ValidateAndApply(planWire, { sender = "Carol-Garona" })
+    assertEq(firstStatus, "accepted", "plan catch-up accepted")
+    firstStatus = provider.ValidateAndApply(entryFirst, { sender = "Carol-Garona" })
+    assertEq(firstStatus, "accepted", "retried entry accepted after plan")
+    local recordD = select(1, RS:EnsureGuildRecord("club:42"))
+    assertEq(recordD.entries[entryLive].nickname, "OfficerRelay", "entry-first catch-up converges")
+
     -- Restore the main suite's client state.
     world.guild.clubId = savedClubId
     ActAs(savedUnitName, savedUnitGuid)
