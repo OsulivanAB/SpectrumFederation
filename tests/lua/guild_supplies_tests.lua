@@ -2307,9 +2307,9 @@ do
     member, reason = GG.GetGuildMember("Alice-Garona")
     assertEq(reason, "roster_incomplete", "still incomplete")
     assertEq(world.rosterRequests, 1, "throttled; no spam on nested reads")
-    world.time = world.time + 3
+    world.time = world.time + 11
     member, reason = GG.GetGuildMember("Alice-Garona")
-    assertEq(world.rosterRequests, 2, "request allowed after throttle interval")
+    assertEq(world.rosterRequests, 2, "request allowed after Retail roster throttle interval")
     -- #387 registers the staged config provider on Initialize; demand-driven
     -- roster APIs must still work and must not arm permanent idle listeners here
     -- (SyncGuildAdapterLifecycle is stubbed in this harness).
@@ -3143,7 +3143,7 @@ do
     member, reason = GG.GetGuildMember("Alice-Garona")
     assertNil(member, "club 88 incomplete")
     assertEq(GG._demandRoster.waitActive, true, "wait active before timeout")
-    world.time = world.time + 11
+    world.time = world.time + 13
     flushTimers()
     assertEq(GG._demandRoster.waitActive, false, "timeout clears waitActive")
     assertEq(GG._demandRoster.boundClubId, nil, "timeout does not bind")
