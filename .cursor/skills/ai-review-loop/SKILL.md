@@ -92,11 +92,12 @@ owner-requested operations.
 When the owner explicitly asks Cursor to review a PR, assess current review
 comments, or evaluate findings (for example, “review PR #123” or “review these
 comments”), perform that one assessment against current HEAD, report findings
-and recommendations, and stop.
+and recommendations, post the PR-thread disposition replies, and stop.
 
 Finding a defect during a review does **not** itself authorize implementation.
-Do not automatically post disposition replies or resolve threads unless the
-owner’s current request reasonably includes those writes.
+An owner-requested assessment or review includes posting the concise
+disposition reply to each assessed PR thread; do not resolve threads unless
+the owner explicitly authorizes resolution.
 
 Cursor itself remains usable as a reviewer when the owner asks it to review a
 PR. This policy removes **automatic review monitoring**, not review quality.
@@ -150,7 +151,7 @@ owner requests implementation
 
 owner requests review
     -> inspect current PR
-    -> report findings
+    -> report findings and post PR-thread dispositions
     -> STOP
 
 owner requests repair of findings
@@ -181,9 +182,9 @@ itself continues the agent into the next operation.
 When the owner issues a request, choose one:
 
 - **Assess/review:** inspect the current PR and/or named findings; report
-  classifications and recommendations. Do not change code, resolve threads, or
-  request a review unless the request also authorizes those writes. Do not post
-  disposition replies unless the request reasonably includes that action.
+  classifications and recommendations, and post the disposition reply to each
+  assessed PR thread. Do not change code, resolve threads, or request a review
+  unless the request also authorizes those writes.
 - **Repair one batch:** investigate and fix the findings named or clearly
   included by the request and their directly affected behavior; validate,
   deliver, and stop. Straightforward edits and debugging inside that batch

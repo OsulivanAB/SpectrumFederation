@@ -4,8 +4,9 @@ description: >-
   Investigates SpectrumFederation pull-request review findings with
   evidence-based classification and recommendation. Use only as part of an
   explicit owner-requested assessment, review, or repair operation. Posts a
-  disposition reply or resolves a thread only when the owner's current request
-  authorizes that write. Never edits code, commits, pushes, starts a repair
+  disposition reply on the PR thread for every assessed finding; resolves a
+  thread only when the owner's current request explicitly authorizes
+  resolution. Never edits code, commits, pushes, starts a repair
   batch, or requests another review on its own.
 ---
 
@@ -117,13 +118,14 @@ Follow this order for each finding.
    an architecture or product decision, say so. This is advice, not
    authorization to carry out the recommendation.
 5. **Return / reply with the disposition:**
-   - For an **owner-authorized assessment or review** that did not authorize
-     replies, return the classification and recommendation without posting
-     unless the request also authorized the write.
-   - Reply to or resolve review threads only when the owner's current request
-     reasonably includes that action.
-   - For an **owner-authorized repair batch**, reply after delivery when replies
-     were authorized so the response can name the fixing commit.
+   - For every finding this skill assesses, post the concise disposition reply
+     to the PR review thread itself; reporting only in chat is not a
+     substitute. An owner request to assess, review, or handle the finding
+     authorizes that disposition reply.
+   - Resolve review threads only when the owner's current request explicitly
+     authorizes resolution; classification alone never authorizes resolution.
+   - For an **owner-authorized repair batch**, include the fixing commit in the
+     PR-thread reply after delivery.
 6. **Resolve only when authorized:** resolve a confirmed finding when it is
    fixed in current HEAD, including an `already fixed` finding whose original
    defect was confirmed and whose fix remains in current HEAD, **and**
