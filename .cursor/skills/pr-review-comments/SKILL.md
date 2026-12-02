@@ -120,12 +120,12 @@ Follow this order for each finding.
 5. **Return / reply with the disposition:**
    - For every finding this skill assesses, post the concise disposition reply
      to the PR review thread itself; reporting only in chat is not a
-     substitute. An owner request to assess, review, or handle the finding
-     authorizes that disposition reply.
+     substitute.
+   - For repaired findings, include the fixing commit in the PR-thread reply
+     after delivery; for rejected, unsupported, duplicate, or decision-dependent
+     findings, state the classification/recommendation and whether code changed.
    - Resolve review threads only when the owner's current request explicitly
      authorizes resolution; classification alone never authorizes resolution.
-   - For an **owner-authorized repair batch**, include the fixing commit in the
-     PR-thread reply after delivery.
 6. **Resolve only when authorized:** resolve a confirmed finding when it is
    fixed in current HEAD, including an `already fixed` finding whose original
    defect was confirmed and whose fix remains in current HEAD, **and**
