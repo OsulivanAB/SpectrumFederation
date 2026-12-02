@@ -11,6 +11,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PARENT_TOC = REPO_ROOT / "SpectrumFederation" / "SpectrumFederation.toc"
 LUA_TESTS = REPO_ROOT / "tests" / "lua" / "raid_signup_tests.lua"
+LUA_GOSSIP_TESTS = REPO_ROOT / "tests" / "lua" / "raid_signup_gossip_tests.lua"
 RS_DIR = REPO_ROOT / "SpectrumFederation" / "modules" / "RaidSignup"
 PAGE = REPO_ROOT / "SpectrumFederation" / "modules" / "UI" / "Settings" / "Pages" / "RaidSignup.lua"
 DOCS = REPO_ROOT / "docs" / "development" / "raid-signup" / "index.md"
@@ -42,6 +43,24 @@ def test_raid_signup_production_lua():
     assert RS_DIR.exists()
     assert PAGE.exists()
     assert DOCS.exists()
+
+
+def test_raid_signup_guild_gossip_catchup_lua():
+    result = subprocess.run(
+        [_lua51(), str(LUA_GOSSIP_TESTS)],
+        cwd=REPO_ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        pytest.fail(
+            "lua5.1 Raid Signup Guild Gossip tests failed\n"
+            f"stdout:\n{result.stdout}\n"
+            f"stderr:\n{result.stderr}"
+        )
+    assert "0 failed" in result.stdout
+    assert LUA_GOSSIP_TESTS.exists()
 
 
 def test_parent_toc_loads_raid_signup_after_guild_info():
