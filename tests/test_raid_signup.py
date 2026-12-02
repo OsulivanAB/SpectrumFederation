@@ -106,4 +106,5 @@ def test_raid_signup_docs_present():
     docs = DOCS.read_text(encoding="utf-8")
     assert "sf.raidsignup.roster" in docs
     assert "creatorGuid" in docs
-    assert "relay_lacks_authority" in docs
+    assert "authenticated member of the same guild" in docs
+    assert "relay_lacks_authority" not in docs

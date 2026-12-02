@@ -489,15 +489,18 @@ assertEq(status, "accepted", "duplicate nickname allowed")
 
 local listed = RS:GetSortedEntries(planId)
 assertEq(#listed, 2, "two live entries")
-assertEq(listed[1].nickname, "CarolMain", "sort by nickname keeps first equal-insensitive? stable by id")
--- lower-case c sorts after C in byte order? string.lower makes them equal then entryId tie-break
-assertTrue(listed[1].entryId ~= listed[2].entryId, "stable distinct ids")
+-- Equal case-insensitive nicknames tie-break by entryId, whose random suffix
+-- makes either display order valid; assert the documented tie-break directly.
+assertEq(listed[1].entryId, tostring(entryA) < tostring(entryB) and entryA or entryB,
+    "equal nicknames sort by entryId")
+assertEq(listed[2].entryId, tostring(entryA) < tostring(entryB) and entryB or entryA,
+    "equal nicknames keep distinct ids")
 
 ---------------------------------------------------------------------------
 -- Alternative completion / abandonment / duplicate rejection
 ---------------------------------------------------------------------------
 
-local alt = RS.MakeAltDraft(listed[1])
+local alt = RS.MakeAltDraft(RS.GetEntry(select(1, RS:GetActiveGuildRecord()), entryA))
 RS.UpdateAltDraftField(alt, "classFile", "MAGE")
 assertTrue(RS.IsAltSpecDisabled(alt, 62), "same-class main spec disabled for alt")
 assertEq(RS.AltDraftIsComplete(alt), false, "alt incomplete without spec")
@@ -616,7 +619,8 @@ local delStatus, delDetail = provider.ValidateAndApply({
 }, { sender = "Carol-Garona" })
 assertEq(delStatus, "accepted", "creator transport hop admits entry")
 
--- Non-officer relay of newer third-party entry rejected
+-- Authenticated member relay of newer third-party entry accepted; relay does
+-- not grant local mutation rights or transfer creator ownership.
 remoteEntry = RS.CloneEntry(record.entries[entryA])
 remoteEntry.nickname = "Relayed"
 remoteEntry.ver = { n = remoteEntry.ver.n + 1, w = "dddddddddddddddddddddddd" }
@@ -625,9 +629,19 @@ delStatus = provider.ValidateAndApply({
     versionFp = "y",
     body = { kind = "raidsignup-entry", schema = 1, entry = remoteEntry },
 }, { sender = "Dave-Garona" })
-assertEq(delStatus, "rejected", "non-officer non-creator relay rejected")
-
--- Officer relay ok
+assertEq(delStatus, "accepted", "member relay admits newer third-party entry")
+assertEq(record.entries[entryA].nickname, "Relayed", "relayed entry content applied")
+assertEq(record.entries[entryA].creatorGuid, "Player-1-Carol", "relay does not transfer creator ownership")
+ActAs("Dave-Garona", "Player-1-Dave")
+status = RS:UpsertEntry({
+    entryId = entryA,
+    planId = planId,
+    nickname = "DaveLocalEdit",
+    mainClass = "PRIEST",
+    mainSpec = 256,
+})
+assertEq(status, "rejected", "member relay does not grant local edit rights")
+ActAs("Bob-Garona", "Player-1-Bob")
 remoteEntry.ver = { n = record.entries[entryA].ver.n + 1, w = "eeeeeeeeeeeeeeeeeeeeeeee" }
 delStatus = provider.ValidateAndApply({
     id = RS.EntryRecordId(entryA),
@@ -635,6 +649,58 @@ delStatus = provider.ValidateAndApply({
     body = { kind = "raidsignup-entry", schema = 1, entry = remoteEntry },
 }, { sender = "Bob-Garona" })
 assertEq(delStatus, "accepted", "officer relay admits newer entry")
+
+-- Admission still fails closed for malformed/unsupported records and senders
+-- that are not authenticated members of the receiver's guild.
+do
+local validEntryBody = {
+    kind = "raidsignup-entry",
+    schema = 1,
+    entry = RS.CloneEntry(record.entries[entryA]),
+}
+local function ApplyForAdmission(body, sender)
+    return provider.ValidateAndApply({
+        id = RS.EntryRecordId(entryA),
+        versionFp = "admission",
+        body = body,
+    }, sender and { sender = sender } or nil)
+end
+local admitStatus, admitDetail = ApplyForAdmission(nil, "Dave-Garona")
+assertEq(admitStatus, "rejected", "malformed record rejected")
+assertEq(admitDetail, "malformed", "malformed record detail")
+admitStatus, admitDetail = ApplyForAdmission({ kind = "other", schema = 1, entry = validEntryBody.entry }, "Dave-Garona")
+assertEq(admitStatus, "rejected", "unsupported kind rejected")
+assertEq(admitDetail, "unsupported_kind", "unsupported kind detail")
+admitStatus, admitDetail = ApplyForAdmission({ kind = "raidsignup-entry", schema = 2, entry = validEntryBody.entry }, "Dave-Garona")
+assertEq(admitStatus, "rejected", "incompatible schema rejected")
+assertEq(admitDetail, "unsupported_schema", "incompatible schema detail")
+admitStatus, admitDetail = ApplyForAdmission({ kind = "raidsignup-entry", schema = 1, entry = "not-a-table" }, "Dave-Garona")
+assertEq(admitStatus, "rejected", "malformed entry payload rejected")
+assertEq(admitDetail, "malformed", "malformed entry payload detail")
+admitStatus, admitDetail = ApplyForAdmission(validEntryBody)
+assertEq(admitStatus, "rejected", "missing sender rejected")
+assertEq(admitDetail, "invalid_sender", "missing sender detail")
+admitStatus, admitDetail = ApplyForAdmission(validEntryBody, "Mallory-Garona")
+assertEq(admitStatus, "rejected", "unknown sender rejected")
+assertEq(admitDetail, "unknown_sender", "unknown sender detail")
+local realGetGuildMember = GG.GetGuildMember
+GG.GetGuildMember = function(name)
+    if name == "Mallory-Garona" then
+        return {
+            name = "Mallory-Garona",
+            guid = "Player-9-Mallory",
+            rankOrder = 4,
+            guildKey = "club:99",
+            online = true,
+        }
+    end
+    return realGetGuildMember(name)
+end
+admitStatus, admitDetail = ApplyForAdmission(validEntryBody, "Mallory-Garona")
+assertEq(admitStatus, "rejected", "wrong-guild sender rejected")
+assertEq(admitDetail, "wrong_guild", "wrong-guild sender detail")
+GG.GetGuildMember = realGetGuildMember
+end
 
 ---------------------------------------------------------------------------
 -- Deletion / stale resurrection / concurrent ver
@@ -5530,6 +5596,268 @@ end)()
         "summary host bound to second panel")
     UIPage._builtPanels = savedPanels
 end
+
+---------------------------------------------------------------------------
+-- Multi-hop member relay: fresh clients exchange only through provider export
+-- and ValidateAndApply, with the original author/officers offline (#486).
+---------------------------------------------------------------------------
+(function()
+    local savedDb = SpectrumFederationDB
+    local savedClubId = world.guild.clubId
+    local savedUnitName = world.unitName
+    local savedUnitGuid = world.unitGuid
+    world.guild.clubId = 42 -- use the already-bootstrapped officer policy guild
+
+    local function UseClient(db, name, guid)
+        assertTrue(RS:Initialize(db), "client database initializes")
+        ActAs(name, guid)
+        -- Force the provider export cache to rebuild for the swapped root.
+        RS.NotifyLocalDurableChange("remote")
+    end
+
+    local function ExportWires()
+        local wires = {}
+        local cursor = 1
+        while true do
+            local page, nextCursor = provider.ListRecordIds(cursor, 100)
+            for i = 1, #page do
+                local wire = provider.GetRecordBody(page[i])
+                assertTrue(wire ~= nil, "provider exports record body " .. tostring(page[i]))
+                if wire then
+                    wires[#wires + 1] = wire
+                end
+            end
+            if not nextCursor then
+                break
+            end
+            cursor = nextCursor
+        end
+        return wires
+    end
+
+    local function ApplyWires(wires, sender, allowDuplicates)
+        local duplicates = 0
+        for i = 1, #wires do
+            local wire = wires[i]
+            local status, detail = provider.ValidateAndApply(wire, { sender = sender })
+            if status == "duplicate" and allowDuplicates then
+                duplicates = duplicates + 1
+            else
+                assertEq(status, "accepted",
+                    "relay accepts " .. tostring(wire.id) .. " from " .. sender
+                    .. " (" .. tostring(detail) .. ")")
+            end
+        end
+        return duplicates
+    end
+
+    local function FindWire(wires, recordId)
+        for i = 1, #wires do
+            if wires[i].id == recordId then
+                return wires[i]
+            end
+        end
+        return nil
+    end
+
+    local dbA = {}
+    local dbB = {}
+    local dbC = {}
+
+    -- A: officer authors the sheet and baseline entries; one entry is later
+    -- deleted, one loses its alternative, and one receives an officer edit.
+    UseClient(dbA, "Alice-Garona", "Player-1-Alice")
+    local createStatus, _, planActive = RS:CreatePlan("Member Relay Active")
+    assertEq(createStatus, "accepted", "relay scenario active plan created")
+    local inactiveStatus, _, planInactive = RS:CreatePlan("Member Relay Inactive")
+    assertEq(inactiveStatus, "accepted", "relay scenario inactive plan created")
+    local entryStatus, _, entryLive = RS:UpsertEntry({
+        planId = planActive,
+        nickname = "RelayLive",
+        mainClass = "MAGE",
+        mainSpec = 62,
+        notes = "base notes",
+        altClass = "WARRIOR",
+        altSpec = 71,
+    })
+    assertEq(entryStatus, "accepted", "relay scenario live entry created")
+    entryStatus, _, entryAltRemove = RS:UpsertEntry({
+        planId = planActive,
+        nickname = "RelayAltRemove",
+        mainClass = "PRIEST",
+        mainSpec = 256,
+        altClass = "ROGUE",
+        altSpec = 259,
+    })
+    assertEq(entryStatus, "accepted", "relay scenario alt-removal entry created")
+    entryStatus, _, entryDelete = RS:UpsertEntry({
+        planId = planActive,
+        nickname = "RelayDelete",
+        mainClass = "HUNTER",
+        mainSpec = 253,
+    })
+    assertEq(entryStatus, "accepted", "relay scenario deletion entry created")
+    entryStatus, _, entryInactive = RS:UpsertEntry({
+        planId = planInactive,
+        nickname = "RelayInactive",
+        mainClass = "SHAMAN",
+        mainSpec = 262,
+    })
+    assertEq(entryStatus, "accepted", "relay scenario inactive-sheet entry created")
+    assertEq(select(1, RS:SetPlanArchived(planInactive, true)), "accepted",
+        "relay scenario inactive sheet archived")
+
+    -- First hop A -> ordinary member B.
+    local firstHop = ExportWires()
+    UseClient(dbB, "Carol-Garona", "Player-1-Carol")
+    ApplyWires(firstHop, "Alice-Garona", false)
+
+    -- Carol authors her own entry locally on B; this does not change the fact
+    -- that she is only a member relaying Alice/Bob-authored records to C.
+    entryStatus, _, entryCarol = RS:UpsertEntry({
+        planId = planActive,
+        nickname = "CarolRelay",
+        mainClass = "DEATHKNIGHT",
+        mainSpec = 250,
+        notes = "member authored",
+    })
+    assertEq(entryStatus, "accepted", "member authors entry on relay client")
+
+    -- A: newer officer edit, alternative removal, plan rename, and deletion.
+    UseClient(dbA, "Bob-Garona", "Player-1-Bob")
+    entryStatus = RS:UpsertEntry({
+        entryId = entryLive,
+        planId = planActive,
+        nickname = "OfficerRelay",
+        mainClass = "MAGE",
+        mainSpec = 63,
+        notes = "officer notes",
+        altClass = "ROGUE",
+        altSpec = 259,
+    })
+    assertEq(entryStatus, "accepted", "officer edits relayed entry")
+    entryStatus = RS:UpsertEntry({
+        entryId = entryAltRemove,
+        planId = planActive,
+        nickname = "AltRemoved",
+        mainClass = "PRIEST",
+        mainSpec = 256,
+        clearAlt = true,
+    })
+    assertEq(entryStatus, "accepted", "officer removes alternative")
+    assertEq(select(1, RS:RenamePlan(planActive, "Member Relay Active v2")), "accepted",
+        "officer renames relayed plan")
+    UseClient(dbA, "Alice-Garona", "Player-1-Alice")
+    assertEq(select(1, RS:DeleteEntry(entryDelete)), "accepted",
+        "creator deletes relayed entry")
+
+    -- Second A -> B hop carries updates; unchanged records are duplicates.
+    UseClient(dbA, "Alice-Garona", "Player-1-Alice")
+    local secondHop = ExportWires()
+    UseClient(dbB, "Carol-Garona", "Player-1-Carol")
+    local duplicateCount = ApplyWires(secondHop, "Alice-Garona", true)
+    assertTrue(duplicateCount > 0, "unchanged saved records converge as duplicates")
+
+    -- Reload B from its saved DB, then relay the complete saved replica set to
+    -- fresh client C. Carol is neither an officer nor the creator of the
+    -- Alice/Bob-authored records.
+    UseClient(dbB, "Carol-Garona", "Player-1-Carol")
+    local recordB = select(1, RS:EnsureGuildRecord("club:42"))
+    assertEq(recordB.plans[planActive].name, "Member Relay Active v2",
+        "relay client holds newer plan metadata")
+    assertEq(recordB.entries[entryLive].nickname, "OfficerRelay",
+        "relay client holds newer officer edit")
+    assertEq(recordB.entries[entryLive].altClass, "ROGUE", "relay client holds alternative change")
+    assertTrue(recordB.entries[entryAltRemove].altClass == nil,
+        "relay client holds alternative removal")
+    assertTrue(recordB.entries[entryDelete].deleted, "relay client holds deletion tombstone")
+    assertTrue(recordB.plans[planInactive].archived, "relay client holds archived sheet")
+    assertTrue(recordB.entries[entryInactive] ~= nil, "relay client holds inactive-sheet history")
+    local secondRelay = ExportWires()
+    UseClient(dbC, "Dave-Garona", "Player-1-Dave")
+    ApplyWires(secondRelay, "Carol-Garona", false)
+
+    local recordC = select(1, RS:EnsureGuildRecord("club:42"))
+    assertEq(recordC.plans[planActive].name, "Member Relay Active v2",
+        "fresh client receives previously unseen plan through member relay")
+    assertTrue(recordC.plans[planActive].archived == false, "active sheet remains active")
+    assertEq(recordC.entries[entryLive].nickname, "OfficerRelay",
+        "fresh client receives newer officer-authored edit")
+    assertEq(recordC.entries[entryLive].creatorGuid, "Player-1-Alice",
+        "fresh client preserves original creator through relay")
+    assertEq(recordC.entries[entryLive].altClass, "ROGUE", "fresh client receives alternative change")
+    assertEq(recordC.entries[entryAltRemove].altClass, nil, "fresh client receives alternative removal")
+    assertTrue(recordC.entries[entryDelete].deleted, "fresh client receives deletion record")
+    assertTrue(recordC.plans[planInactive].archived, "fresh client receives archived sheet")
+    assertTrue(recordC.entries[entryInactive] ~= nil and recordC.entries[entryInactive].deleted ~= true,
+        "fresh client receives inactive-sheet historical entry")
+    assertEq(recordC.entries[entryCarol].creatorGuid, "Player-1-Carol",
+        "member-authored entry preserves creator identity")
+
+    -- Out-of-order/stale delivery on C preserves convergence and deletion
+    -- finality even when the sender is only an ordinary member.
+    local staleLiveDelete = FindWire(firstHop, RS.EntryRecordId(entryDelete))
+    assertTrue(staleLiveDelete ~= nil, "first-hop snapshot contains pre-delete entry")
+    local staleStatus, staleDetail = provider.ValidateAndApply(staleLiveDelete, { sender = "Carol-Garona" })
+    assertEq(staleStatus, "rejected", "stale live cannot resurrect relayed deletion")
+    assertEq(staleDetail, "deleted_final", "stale live deletion detail")
+    local staleLiveEdit = FindWire(firstHop, RS.EntryRecordId(entryLive))
+    assertTrue(staleLiveEdit ~= nil, "first-hop snapshot contains older entry version")
+    staleStatus = provider.ValidateAndApply(staleLiveEdit, { sender = "Carol-Garona" })
+    assertEq(staleStatus, "duplicate", "older relayed update is a duplicate")
+    assertEq(recordC.entries[entryLive].nickname, "OfficerRelay", "newer relayed edit survives stale replay")
+
+    -- Receiving saved replicas does not broaden local mutation authority on C.
+    ActAs("Dave-Garona", "Player-1-Dave")
+    local localStatus = RS:UpsertEntry({
+        entryId = entryLive,
+        planId = planActive,
+        nickname = "DaveShouldNotEdit",
+        mainClass = "MAGE",
+        mainSpec = 62,
+    })
+    assertEq(localStatus, "rejected", "fresh member cannot edit officer/creator entry")
+    localStatus = RS:DeleteEntry(entryLive)
+    assertEq(localStatus, "rejected", "fresh member cannot delete another creator's entry")
+    localStatus = RS:CreatePlan("Member Cannot Manage")
+    assertEq(localStatus, "rejected", "fresh member cannot manage sheets")
+    ActAs("Carol-Garona", "Player-1-Carol")
+    localStatus = RS:UpsertEntry({
+        entryId = entryCarol,
+        planId = planActive,
+        nickname = "CarolOwnEdit",
+        mainClass = "DEATHKNIGHT",
+        mainSpec = 251,
+    })
+    assertEq(localStatus, "accepted", "creator retains edit rights after relay")
+    ActAs("Bob-Garona", "Player-1-Bob")
+    localStatus = RS:DeleteEntry(entryLive)
+    assertEq(localStatus, "accepted", "officer retains delete rights after relay")
+
+    -- Entry-before-plan delivery is rejected until the sheet arrives; Guild
+    -- Gossip keeps the rejected revision as an unresolved obligation, and a
+    -- retried replica then converges.
+    local dbD = {}
+    UseClient(dbD, "Dave-Garona", "Player-1-Dave")
+    local entryFirst = FindWire(secondRelay, RS.EntryRecordId(entryLive))
+    local planWire = FindWire(secondRelay, RS.PlanRecordId(planActive))
+    assertTrue(entryFirst ~= nil and planWire ~= nil, "entry-first fixtures exported")
+    local firstStatus, firstDetail = provider.ValidateAndApply(entryFirst, { sender = "Carol-Garona" })
+    assertEq(firstStatus, "rejected", "entry before plan rejected")
+    assertEq(firstDetail, "plan_missing", "entry-first detail")
+    firstStatus = provider.ValidateAndApply(planWire, { sender = "Carol-Garona" })
+    assertEq(firstStatus, "accepted", "plan catch-up accepted")
+    firstStatus = provider.ValidateAndApply(entryFirst, { sender = "Carol-Garona" })
+    assertEq(firstStatus, "accepted", "retried entry accepted after plan")
+    local recordD = select(1, RS:EnsureGuildRecord("club:42"))
+    assertEq(recordD.entries[entryLive].nickname, "OfficerRelay", "entry-first catch-up converges")
+
+    -- Restore the main suite's client state.
+    world.guild.clubId = savedClubId
+    ActAs(savedUnitName, savedUnitGuid)
+    assertTrue(RS:Initialize(savedDb), "main raid signup database restored")
+    RS.NotifyLocalDurableChange("remote")
+end)()
 
 io.stdout:write(string.format("\n%d passed, %d failed\n", passes, failures))
 if failures > 0 then
