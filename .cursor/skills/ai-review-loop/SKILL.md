@@ -280,7 +280,7 @@ not permit indefinite architectural expansion.
 Use this sequence:
 
 ```text
-refresh -> investigate -> classify -> consolidate -> repair -> validate -> inspect -> deliver -> stop
+refresh -> investigate -> classify -> consolidate -> repair -> validate -> inspect -> deliver -> post PR-thread dispositions -> stop
 ```
 
 When delivery is authorized, prefer coherent/batched pushes for the repair.
