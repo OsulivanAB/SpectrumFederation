@@ -128,7 +128,11 @@ function Runtime:ProfileById(profileId)
     if type(profileId) ~= "string" or profileId == "" then return nil end
     local db = SF.lootHelperDB
     if type(db) == "table" and type(db.profiles) == "table" and db.profiles[profileId] then
-        return db.profiles[profileId]
+        local profile = db.profiles[profileId]
+        if type(profile) == "table" and type(profile.EnsureDerivedState) == "function" then
+            profile:EnsureDerivedState()
+        end
+        return profile
     end
     local sync = SF.LootHelperSync
     if sync and sync.FindLocalProfileById then
