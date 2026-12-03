@@ -179,6 +179,7 @@ function SF:RehydrateLootHelperDB()
 	for id, profile in pairs(db.profiles) do
 		if type(profile) == "table" then
 			profileCount = profileCount + 1
+			local hadRuntimeMetatable = self.LootProfile and getmetatable(profile) == self.LootProfile
 
 			-- Restore LootProfile methods
 			if self.LootProfile and getmetatable(profile) ~= self.LootProfile then
@@ -228,8 +229,10 @@ function SF:RehydrateLootHelperDB()
 				
 				-- Try array iteration first (normal case)
 				local arrayProcessed = {}
+				local arrayEntryCount = 0
 				for i, m in ipairs(profile._members) do
 					if type(m) == "table" then
+						arrayEntryCount = arrayEntryCount + 1
 						if getmetatable(m) ~= self.Member then
 							setmetatable(m, self.Member)
 							memberCount = memberCount + 1
@@ -251,7 +254,7 @@ function SF:RehydrateLootHelperDB()
 				
 				-- Fallback: if we found fewer members via ipairs than total keys, there are map entries
 				-- This handles legacy data that might have been stored as a map
-				if memberCount < totalKeys then
+				if arrayEntryCount < totalKeys then
 					if SF.Debug then
 						SF.Debug:Warn("DATABASE", "Profile %s has members stored as map (not array), migrating...",
 							tostring(profile._profileName or profile._profileId))
@@ -318,17 +321,22 @@ function SF:RehydrateLootHelperDB()
 				end
 			end
 
-			-- Rebuild indexes/counters if available
-			if profile.RebuildLogIndex then
-				profile:RebuildLogIndex()
-			end
-			-- Upgrade path: a 1.5.4 bonus row is already stored, so merge
-			-- dedupe will never insert it again. Followers scan here too.
-			if profile.NormalizePersistedLegacyBonusRolls then
-				profile:NormalizePersistedLegacyBonusRolls()
-			end
-			if profile.ApplyIdentityProjection then
-				profile:ApplyIdentityProjection()
+			-- Derived indexes, legacy repair, and identity projection are eager for
+			-- the active profile only. Inactive profiles keep their restored object
+			-- graph but defer those full-history passes until first use. Fresh
+			-- SavedVariables tables cannot reuse runtime readiness because table
+			-- identity is not preserved across reload; the deferral itself lives in
+			-- weak runtime tables, never in SavedVariables. A live repeated
+			-- initialization, however, must not perform the same work again.
+			if id == db.activeProfileId then
+				if (not hadRuntimeMetatable or (profile.IsDerivedStateDeferred and profile:IsDerivedStateDeferred())) and profile.EnsureDerivedState then
+					if profile.MarkDerivedStateDeferred then
+						profile:MarkDerivedStateDeferred()
+					end
+					profile:EnsureDerivedState()
+				end
+			elseif not hadRuntimeMetatable and profile.MarkDerivedStateDeferred then
+				profile:MarkDerivedStateDeferred()
 			end
 
 			-- Ensure owner is admin if you added that helper
@@ -384,6 +392,10 @@ function SF:SetActiveProfileById(profileId)
             SF.ConsumablesRuntime:OnProfileChanged(nil)
         end
         return false
+    end
+
+    if profile.EnsureDerivedState then
+        profile:EnsureDerivedState()
     end
 
     -- Deactivate all profiles first

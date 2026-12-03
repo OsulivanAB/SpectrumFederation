@@ -570,6 +570,7 @@ end
 -- @param author string "Name-Realm" of author
 -- @return number nextCounter
 function LootProfile:AllocateNextCounter(author)
+    self:EnsureDerivedState()
     if type(author) ~= "string" or author == "" then
         if SF.Debug then
             SF.Debug:Warn("LootProfile", "AllocateNextCounter called with invalid author:", author)
@@ -609,12 +610,14 @@ function LootProfile:_RefreshLogPositionIndex()
 end
 
 function LootProfile:GetLogFingerprintById(logId)
+    self:EnsureDerivedState()
     if type(logId) ~= "string" or logId == "" then return nil end
     self._logFingerprintIndex = self._logFingerprintIndex or {}
     return self._logFingerprintIndex[logId]
 end
 
 function LootProfile:GetLogById(logId)
+    self:EnsureDerivedState()
     if type(logId) ~= "string" or logId == "" then return nil end
     self._logById = self._logById or {}
     return self._logById[logId]
@@ -626,6 +629,7 @@ end
 -- SameAuthor aliases stay distinct keys; missing-history repair uses that
 -- exact spelling rather than rewriting `_author`.
 function LootProfile:ComputeAuthorWindowSummary(windowSize)
+    self:EnsureDerivedState()
     windowSize = tonumber(windowSize) or _GetIntegrityWindowSize()
     windowSize = math.max(1, math.floor(windowSize))
 
@@ -701,6 +705,7 @@ function LootProfile:ComputeAuthorWindowSummary(windowSize)
 end
 
 function LootProfile:_ReplaceLogById(logId, replacementLog)
+    self:EnsureDerivedState()
     if type(logId) ~= "string" or logId == "" then return false end
     if getmetatable(replacementLog) ~= SF.LootLog then return false end
 
@@ -847,6 +852,7 @@ end
 -- @param none
 -- @return table authorMaxCounters
 function LootProfile:ComputeAuthorMax()
+    self:EnsureDerivedState()
     local authorMax = {}
 
     for _, log in ipairs(self._lootLogs or {}) do
@@ -868,6 +874,7 @@ end
 -- @param none
 -- @return table counts { [author] = numberOfLogs }
 function LootProfile:ComputeAuthorCounts()
+    self:EnsureDerivedState()
     local counts = {}
 
     for _, log in ipairs(self._lootLogs or {}) do
@@ -879,6 +886,66 @@ function LootProfile:ComputeAuthorCounts()
     end
 
     return counts
+end
+
+local function DerivedStateStore(kind)
+    SF._lootHelperDerivedStateRuntime = SF._lootHelperDerivedStateRuntime or {}
+    local root = SF._lootHelperDerivedStateRuntime
+    if type(root[kind]) ~= "table" then
+        root[kind] = setmetatable({}, { __mode = "k" })
+    end
+    return root[kind]
+end
+
+function LootProfile:MarkDerivedStateDeferred()
+    DerivedStateStore("deferred")[self] = true
+end
+
+function LootProfile:IsDerivedStateDeferred()
+    return DerivedStateStore("deferred")[self] == true
+end
+
+function LootProfile:IsDerivedStateHydrating()
+    return DerivedStateStore("hydrating")[self] == true
+end
+
+-- Make a deferred profile safe for reads, writes, authorization, and sync.
+-- Startup can defer this for inactive profiles. The first use rebuilds indexes
+-- from the authoritative log rows, performs legacy repair, and then applies or
+-- reconstructs the identity projection. The runtime-only deferral clears only
+-- after every required step succeeds; nested calls participate in the outer pass.
+function LootProfile:EnsureDerivedState()
+    if type(self) ~= "table" then
+        return false
+    end
+    local deferred = DerivedStateStore("deferred")
+    if not deferred[self] then
+        return true
+    end
+    local hydrating = DerivedStateStore("hydrating")
+    if hydrating[self] then
+        return true
+    end
+
+    hydrating[self] = true
+    local ok, err = pcall(function()
+        if self.RebuildLogIndex then
+            self:RebuildLogIndex()
+        end
+        if self.NormalizePersistedLegacyBonusRolls then
+            self:NormalizePersistedLegacyBonusRolls()
+        end
+        if self.ApplyIdentityProjection then
+            self:ApplyIdentityProjection()
+        end
+    end)
+    hydrating[self] = nil
+    if not ok then
+        error(err, 0)
+    end
+
+    deferred[self] = nil
+    return true
 end
 
 -- Function Rebuild log index and refresh max counters from the current log list
@@ -983,6 +1050,7 @@ end
 -- Function to get creation time by finding the PROFILE_CREATION log
 -- @return number Creation timestamp or nil if not found
 function LootProfile:GetCreationTime()
+    self:EnsureDerivedState()
     for _, logEntry in ipairs(self._lootLogs or {}) do
         if logEntry:GetEventType() == SF.LootLogEventTypes.PROFILE_CREATION then
             return logEntry:GetTimestamp()
@@ -1039,6 +1107,7 @@ function LootProfile:IsCurrentUserEffectiveOwner()
 end
 
 function LootProfile:GetIdentityProjection()
+    self:EnsureDerivedState()
     if self._identityProjection then
         return self._identityProjection
     end
@@ -1222,6 +1291,7 @@ function LootProfile:IsLiveBisAutomationActive()
 end
 
 function LootProfile:IsItemAwareEquipmentPopup()
+    self:EnsureDerivedState()
     local bisConfigured = self:IsLiveBisAutomationActive()
     local result = self._identityProjection
     local Bis = SF.LootHelperBis
@@ -1377,24 +1447,28 @@ end
 -- Function to get the list of members in this profile
 -- @return table members List of LootProfileMember instances
 function LootProfile:GetMemberList()
+    self:EnsureDerivedState()
     return self._members
 end
 
 -- Function to get the list of loot logs in this profile
 -- @return table lootLogs List of LootLog instances
 function LootProfile:GetLootLogs()
+    self:EnsureDerivedState()
     return self._lootLogs
 end
 
 -- Function to get the list of admin users in this profile
 -- @return table adminUsers List of "Name-Realm" strings
 function LootProfile:GetAdminUsers()
+    self:EnsureDerivedState()
     return self._adminUsers
 end
 
 -- Function to get the last modified time of the profile by checking all log entries
 -- @return number latest timestamp or nil if no logs
 function LootProfile:GetLastModifiedTime()
+    self:EnsureDerivedState()
     local latestTime = nil
     for _, logEntry in ipairs(self._lootLogs or {}) do
         local ts = logEntry:GetTimestamp()
@@ -1408,6 +1482,7 @@ end
 -- Function to check if the current user is an admin of this profile
 -- @return boolean isAdmin
 function LootProfile:IsCurrentUserAdmin()
+    self:EnsureDerivedState()
     local currentUser = SF:GetPlayerFullIdentifier()
     if not currentUser then return false end
     
@@ -1465,6 +1540,7 @@ end
 -- Function to compute the current Reward Pot from starting amount plus logged deltas
 -- @return number copper
 function LootProfile:GetCurrentRewardPotCopper()
+    self:EnsureDerivedState()
     self:_EnsureRewardPotConfig()
     local copper = self._rewardPotStartingCopper
     local logs = self._lootLogs or {}
@@ -2458,6 +2534,7 @@ function LootProfile:ShouldRecordRCResponse(response, meta)
 end
 
 function LootProfile:GetRCAwardLogId(awardKey)
+	self:EnsureDerivedState()
 	if type(awardKey) ~= "string" or awardKey == "" then
 		return nil
 	end
@@ -2564,6 +2641,7 @@ function LootProfile:_IndexSourceConsistentBisOutcomes()
 end
 
 function LootProfile:HasSourceConsistentBisOutcome(awardKey)
+	self:EnsureDerivedState()
 	if type(awardKey) ~= "string" or awardKey == "" then
 		return false
 	end
@@ -2615,6 +2693,7 @@ function LootProfile:_AutomaticBisDisplayWinners()
 end
 
 function LootProfile:HiddenLootLogIds()
+	self:EnsureDerivedState()
 	local hidden = {}
 	local winners = self:_AutomaticBisDisplayWinners()
 	local useReplayWinners = type(winners) == "table"
@@ -2702,6 +2781,7 @@ function LootProfile:HiddenLootLogIds()
 end
 
 function LootProfile:TryAddRCLootCouncilAward(canonical)
+	self:EnsureDerivedState()
 	if type(canonical) ~= "table" then
 		return false, "invalid_award"
 	end
@@ -2786,6 +2866,7 @@ function LootProfile:TryAddRCLootCouncilAward(canonical)
 end
 
 function LootProfile:TryAddBonusRoll(canonical)
+	self:EnsureDerivedState()
 	if type(canonical) ~= "table" then
 		return false, "invalid_award"
 	end
@@ -3027,6 +3108,7 @@ function LootProfile:_CollectLegacyBonusRollLogs(rcLogs)
 end
 
 function LootProfile:NormalizeInsertedLegacyBonusRolls(awardKeys)
+    self:EnsureDerivedState()
     if type(awardKeys) ~= "table" then
         return 0
     end
@@ -3482,6 +3564,7 @@ end
 -- that already have a source-consistent outcome are skipped. The pass is
 -- silent and does not broadcast one sync message per historical award.
 function LootProfile:ReconcileMissingAutomaticBisOutcomes()
+    self:EnsureDerivedState()
     if self._writingAutoBis or self._autoBisBackfillPumping or not self:IsActiveSessionCoordinator() then
         return 0
     end
@@ -3994,12 +4077,14 @@ end
 -- Function Get list of admin member IDs
 -- @return table adminMemberIds List of "Name-Realm" strings
 function LootProfile:getAdminMemberIds()
+    self:EnsureDerivedState()
     return CopyArray(self._adminUsers or {})
 end
 
 -- Function Get list of all member IDs
 -- @return table memberIds List of "Name-Realm" strings
 function LootProfile:getMemberIds()
+    self:EnsureDerivedState()
     local out = {}
     for _, m in ipairs(self._members or {}) do
         local id = m.GetFullIdentifier and m:GetFullIdentifier() or m.identifier
@@ -4022,6 +4107,7 @@ end
 -- @param string id "Name-Realm" of member
 -- @return LootProfileMember|nil member Instance or nil if not found
 function LootProfile:getMemberByID(id)
+    self:EnsureDerivedState()
     if type(id) ~= "string" or id == "" then return nil end
     id = NormalizeMemberId(id)
 
@@ -4168,6 +4254,7 @@ end
 --     opts.requireAdmin boolean enforce admin check (default: true)
 -- @return boolean inserted True if new, false if duplicate/invalid
 function LootProfile:_InsertLog(lootLog, opts)
+    self:EnsureDerivedState()
     opts = opts or {}
 
     if getmetatable(lootLog) ~= SF.LootLog then
@@ -4283,6 +4370,7 @@ end
 -- True when this profile already recorded an admin grant or removal for memberId.
 -- A later roster add must not grant admin again.
 function LootProfile:_HasPriorAdminHistory(memberId)
+    self:EnsureDerivedState()
     if type(memberId) ~= "string" or memberId == "" then
         return false
     end
@@ -4349,6 +4437,7 @@ end
 -- @param table|nil opts skipOfficerGrant/import/replay suppress the one-time officer grant
 -- @return boolean success
 function LootProfile:AddMember(member, opts)
+    self:EnsureDerivedState()
     opts = opts or {}
     local mt = getmetatable(member)
     if mt == SF.Member or mt == SF.LootProfileMember then
@@ -4374,6 +4463,7 @@ end
 -- @param string memberId "Name-Realm" of member to remove
 -- @return boolean removed True if a member was removed, false otherwise
 function LootProfile:RemoveMemberById(memberId)
+    self:EnsureDerivedState()
     if type(memberId) ~= "string" or memberId == "" then
         return false
     end
@@ -4509,6 +4599,7 @@ end
 -- @param string memberId "Name-Realm" of member to check
 -- @return boolean isAdmin
 function LootProfile:IsAdminMemberId(memberId)
+    self:EnsureDerivedState()
     if type(memberId) ~= "string" or memberId == "" then return false end
     memberId = NormalizeMemberId(memberId)
 
@@ -4675,6 +4766,15 @@ end
 
 function LootProfile:ApplyIdentityProjection(opts)
     opts = opts or {}
+    if self.IsDerivedStateDeferred
+        and self:IsDerivedStateDeferred()
+        and not self:IsDerivedStateHydrating()
+    then
+        self:EnsureDerivedState()
+        if not opts.force then
+            return self._identityProjection
+        end
+    end
     local Identity = SF.LootHelperIdentity
     if not Identity or not Identity.ApplyToProfileMembers then
         return nil
@@ -4696,6 +4796,7 @@ local function TouchesOwnerIdentity(profile, memberA, memberB)
 end
 
 function LootProfile:LinkCharacters(memberA, memberB, opts)
+    self:EnsureDerivedState()
     opts = opts or {}
     memberA = NormalizeMemberId(memberA)
     memberB = NormalizeMemberId(memberB)
@@ -4833,6 +4934,7 @@ function LootProfile:UnlinkCharacter(memberId, opts)
 end
 
 function LootProfile:ReconcileIdentityAdmins(opts)
+    self:EnsureDerivedState()
     opts = opts or {}
     local Identity = SF.LootHelperIdentity
     if not Identity or not Identity.Replay then
@@ -4889,6 +4991,7 @@ end
 -- @param none
 -- @return table snapshot
 function LootProfile:ExportSnapshot()
+    self:EnsureDerivedState()
     local logsOut = {}
     for i, log in ipairs(self._lootLogs or {}) do
         logsOut[i] = log:ToTable()
@@ -5106,6 +5209,7 @@ end
 -- @return number insertedLogs Number of logs newly inserted
 -- @return string|nil errMsg
 function LootProfile:ImportSnapshot(snapshot, opts)
+    self:EnsureDerivedState()
     local success, err = LootProfile.ValidateSnapshot(snapshot)
     if not success then return false, 0, err end
 
@@ -5331,6 +5435,7 @@ end
 -- @param opts table|nil passed to LootLog.FromTable/ValidateTable
 -- @return number insertedLogs Number of logs newly inserted
 function LootProfile:MergeLogTables(logTables, opts)
+    self:EnsureDerivedState()
     if type(logTables) ~= "table" then return 0 end
 
     opts = opts or {}

@@ -4732,7 +4732,11 @@ local function GetProfileById(profileId)
 		end
 	end
 	if SF.lootHelperDB and type(SF.lootHelperDB.profiles) == "table" then
-		return SF.lootHelperDB.profiles[profileId]
+		local profile = SF.lootHelperDB.profiles[profileId]
+		if type(profile) == "table" and type(profile.EnsureDerivedState) == "function" then
+			profile:EnsureDerivedState()
+		end
+		return profile
 	end
 	return nil
 end

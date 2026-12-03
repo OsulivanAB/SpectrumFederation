@@ -124,13 +124,20 @@ function Sync:FindLocalProfileById(profileId)
     if not SF.lootHelperDB then return nil end
     if type(profileId) ~= "string" or profileId == "" then return nil end
 
+    local function prepare(profile)
+        if type(profile) == "table" and type(profile.EnsureDerivedState) == "function" then
+            profile:EnsureDerivedState()
+        end
+        return profile
+    end
+
     -- Direct lookup in canonical profileId-based map (O(1))
     if SF.lootHelperDB.profiles and type(SF.lootHelperDB.profiles) == "table" then
         local profile = SF.lootHelperDB.profiles[profileId]
         if profile and type(profile) == "table" and profile.GetProfileId then
             local pid = profile:GetProfileId()
             if pid == profileId then
-                return profile
+                return prepare(profile)
             end
         end
         
@@ -141,13 +148,13 @@ function Sync:FindLocalProfileById(profileId)
                 if type(p.GetProfileId) == "function" then
                     local ok, pid = pcall(p.GetProfileId, p)
                     if ok and pid == profileId then
-                        return p
+                        return prepare(p)
                     end
                 end
                 
                 -- Try _profileId property
                 if p._profileId == profileId then
-                    return p
+                    return prepare(p)
                 end
             end
         end
