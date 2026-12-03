@@ -2,6 +2,16 @@
 
 All notable changes to SpectrumFederation will be documented in this file.
 
+## [1.5.25-beta.3] - 2026-12-02
+
+### Fixed
+- Fix Raid Signup catch-up through verified guild roster
+
+## [1.5.25-beta.2] - 2026-12-02
+
+### Changed
+- Allow same-guild member relay for Raid Signup replicas
+
 ## [1.5.25-beta.1] - 2026-12-01
 
 ### Changed

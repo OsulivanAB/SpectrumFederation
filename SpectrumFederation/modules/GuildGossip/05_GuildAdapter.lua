@@ -31,7 +31,8 @@ GG._guild = GG._guild or {
 -- /polling/discovery). boundClubId is the club whose native roster/rank reads
 -- are trusted. Across club transitions, fail closed until a temporary
 -- GUILD_ROSTER_UPDATE wait completes for the pending club (content fingerprint
--- inequality is not proof of freshness — identical valid rosters must recover).
+-- inequality is not proof of freshness — identical valid rosters must recover),
+-- unless the active transport adapter has already verified that same club roster.
 GG._demandRoster = GG._demandRoster or {
     lastRequestAt = nil,
     boundClubId = nil,
@@ -40,9 +41,13 @@ GG._demandRoster = GG._demandRoster or {
     waitGeneration = 0,
     waitFrame = nil,
 }
-local DEMAND_ROSTER_MIN_INTERVAL = 2.0
+-- Retail ignores GuildRoster() when the last call was <10s ago. Demand-driven
+-- reads must not call it more often than that window or they can starve the
+-- GUILD_ROSTER_UPDATE that binds GUID/rank trust (Raid Signup sender auth).
+local DEMAND_ROSTER_MIN_INTERVAL = 10.0
 -- Bounded one-shot wait; must terminate even when Retail never fires the event.
-local DEMAND_ROSTER_WAIT_TIMEOUT = 10.0
+-- Kept above the request interval so a throttled retry can still complete.
+local DEMAND_ROSTER_WAIT_TIMEOUT = 12.0
 
 local function requestRoster()
     if C_GuildInfo and C_GuildInfo.GuildRoster then
@@ -106,6 +111,19 @@ local function demandRosterNonempty()
         return false
     end
     return (tonumber((GetNumGuildMembers())) or 0) > 0
+end
+
+-- Transport readiness already required a completed roster refresh for this exact
+-- club scope; demand GUID/rank reads may reuse that verified binding instead of
+-- starting a second throttled wait that provider traffic can starve.
+local function transportRosterVerifiedForClub(clubId)
+    local g = GG._guild
+    local scopeId = "club:" .. tostring(clubId)
+    return type(g) == "table"
+        and g.ready == true
+        and g.inGuild == true
+        and g.scopeId == scopeId
+        and g.lastVerifiedScopeId == scopeId
 end
 
 --- Tear down the temporary demand wait frame/timer without binding.
@@ -244,6 +262,13 @@ local function ensureDemandRosterScope(clubId)
         return false
     end
     if dr.boundClubId == clubId then
+        return true
+    end
+
+    if transportRosterVerifiedForClub(clubId) then
+        stopDemandRosterWait()
+        dr.boundClubId = clubId
+        dr.pendingClubId = nil
         return true
     end
 
