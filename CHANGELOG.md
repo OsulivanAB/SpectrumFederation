@@ -2,33 +2,20 @@
 
 All notable changes to SpectrumFederation will be documented in this file.
 
-## [1.5.25-beta.3] - 2026-12-02
-
-### Fixed
-- Fix Raid Signup catch-up through verified guild roster
-
-## [1.5.25-beta.2] - 2026-12-02
+## [1.5.25] - 2026-12-06
 
 ### Changed
 - Allow same-guild member relay for Raid Signup replicas
-
-## [1.5.25-beta.1] - 2026-12-01
-
-### Changed
 - Updated Retail game compatibility to Interface 120107 (12.1.7).
 
 ### Fixed
+- Fix Raid Signup catch-up through verified guild roster
 - Fix Raid Check whispers to offline players
 
 ## [1.5.24] - 2026-12-01
 
 ### Changed
 - Updated Retail game compatibility to Interface 120107 (12.1.7).
-
-## [1.5.24-beta.1] - 2026-11-20
-
-### Fixed
-- Fix Raid Check whispers to offline players
 
 ## [1.5.23] - 2026-11-19
 
