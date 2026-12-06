@@ -92,11 +92,12 @@ owner-requested operations.
 When the owner explicitly asks Cursor to review a PR, assess current review
 comments, or evaluate findings (for example, “review PR #123” or “review these
 comments”), perform that one assessment against current HEAD, report findings
-and recommendations, and stop.
+and recommendations, post the PR-thread disposition replies, and stop.
 
 Finding a defect during a review does **not** itself authorize implementation.
-Do not automatically post disposition replies or resolve threads unless the
-owner’s current request reasonably includes those writes.
+An owner-requested assessment or review includes posting the concise
+disposition reply to each assessed PR thread; do not resolve threads unless
+the owner explicitly authorizes resolution.
 
 Cursor itself remains usable as a reviewer when the owner asks it to review a
 PR. This policy removes **automatic review monitoring**, not review quality.
@@ -106,8 +107,8 @@ PR. This policy removes **automatic review monitoring**, not review quality.
 When the owner explicitly authorizes a repair batch (for example, “fix the
 current review findings”), use the repair-batch procedure below: refresh,
 investigate as needed, consolidate by root cause, repair, validate, push/update
-the existing PR as needed, reply/update as appropriate when authorized, then
-stop.
+the existing PR as needed, post the PR-thread disposition replies after
+delivery, then stop.
 
 Do not require approval for every edit or debugging step inside that explicitly
 authorized batch. Conversely, the agent’s own recommendation that a finding
@@ -150,7 +151,7 @@ owner requests implementation
 
 owner requests review
     -> inspect current PR
-    -> report findings
+    -> report findings and post PR-thread dispositions
     -> STOP
 
 owner requests repair of findings
@@ -158,12 +159,12 @@ owner requests repair of findings
     -> repair coherent batch
     -> validate
     -> push/update PR
-    -> report
+    -> report and post PR-thread dispositions
     -> STOP
 
 owner requests another review
     -> review current state
-    -> report
+    -> report findings and post PR-thread dispositions
     -> STOP
 ```
 
@@ -181,13 +182,13 @@ itself continues the agent into the next operation.
 When the owner issues a request, choose one:
 
 - **Assess/review:** inspect the current PR and/or named findings; report
-  classifications and recommendations. Do not change code, resolve threads, or
-  request a review unless the request also authorizes those writes. Do not post
-  disposition replies unless the request reasonably includes that action.
+  classifications and recommendations, and post the disposition reply to each
+  assessed PR thread. Do not change code, resolve threads, or request a review
+  unless the request also authorizes those writes.
 - **Repair one batch:** investigate and fix the findings named or clearly
   included by the request and their directly affected behavior; validate,
-  deliver, and stop. Straightforward edits and debugging inside that batch
-  need no redundant approval.
+  deliver, post PR-thread disposition replies, and stop. Straightforward edits
+  and debugging inside that batch need no redundant approval.
 - **Request a review:** initiate only the explicitly named reviewer or
   checkpoint, once, through an authorized available tool. This operation
   does not authorize later repairs, waiting, or another request.
@@ -279,15 +280,15 @@ not permit indefinite architectural expansion.
 Use this sequence:
 
 ```text
-refresh -> investigate -> classify -> consolidate -> repair -> validate -> inspect -> deliver -> stop
+refresh -> investigate -> classify -> consolidate -> repair -> validate -> inspect -> deliver -> post PR-thread dispositions -> stop
 ```
 
 When delivery is authorized, prefer coherent/batched pushes for the repair.
 Allow additional pushes needed to finish the currently authorized repair
 correctly. Do not create an artificial commit when nothing changed. Thread
-replies and resolutions remain governed by
-`.cursor/skills/pr-review-comments/SKILL.md` and require authorization for
-external writes. Do not wait for or act on reviews or CI triggered by the push
+replies are part of authorized review/repair operations and remain governed by
+`.cursor/skills/pr-review-comments/SKILL.md`; resolutions still require explicit
+authorization. Do not wait for or act on reviews or CI triggered by the push
 as if they renewed repair or review authorization. Completing a repair does not
 authorize another review.
 

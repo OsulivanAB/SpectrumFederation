@@ -382,6 +382,9 @@ local function ValidateAndApply(record, ctx)
     if not member then
         return "rejected", authReason or "unauthorized"
     end
+    if member.guildKey ~= CurrentGuildKey() then
+        return "rejected", "wrong_guild"
+    end
 
     local guildRec = select(1, RS:EnsureGuildRecord(member.guildKey))
     if not guildRec then
@@ -390,17 +393,6 @@ local function ValidateAndApply(record, ctx)
 
     local status, detail
     if kind == "raidsignup-plan" then
-        local mayOfficer, officerReason = RS.SenderHasOfficerAuthority(member)
-        if not mayOfficer then
-            -- Stale/duplicate plan catch-up: if we already hold equal/newer, membership is enough.
-            local incoming = body.plan
-            local prev = incoming and guildRec.plans[incoming.planId]
-            if type(prev) == "table" and type(incoming) == "table"
-                and RS.CompareVer(incoming.ver, prev.ver) <= 0 then
-                return "duplicate", "stale_or_same"
-            end
-            return "rejected", officerReason or "unauthorized"
-        end
         status, detail = RS.MergePlan(guildRec, body.plan, { remote = true })
     else
         local entry = body.entry
@@ -416,18 +408,6 @@ local function ValidateAndApply(record, ctx)
             and not liveTombstoneConflict
             and RS.CompareVer(entry.ver, prev.ver) <= 0 then
             return "duplicate", "stale_or_same"
-        end
-        local creatorGuid = (prev and prev.creatorGuid) or entry.creatorGuid
-        local mayMutate, mutateReason = RS.SenderMayMutateEntry(member, creatorGuid)
-        if not mayMutate then
-            return "rejected", mutateReason or "relay_lacks_authority"
-        end
-        -- Non-creators who are not officers cannot mint a new creator identity.
-        if not prev and member.guid ~= entry.creatorGuid then
-            local officer = RS.SenderHasOfficerAuthority(member)
-            if not officer then
-                return "rejected", "relay_lacks_authority"
-            end
         end
         status, detail = RS.MergeEntry(guildRec, entry, { remote = true })
     end
