@@ -882,9 +882,11 @@ function LootProfile:ComputeAuthorCounts()
 end
 
 -- Function Rebuild log index and refresh max counters from the current log list
--- @param none
+-- @param opts table|nil { reuseVerifiedFingerprintScan = true } lets login/reload skip the
+--   per-log orphan-rewrite fingerprint recheck when this profile already completed it for
+--   the identical attributed-member candidate set. Every other caller rescans.
 -- @return nil
-function LootProfile:RebuildLogIndex()
+function LootProfile:RebuildLogIndex(opts)
     self._logIndex = {}
     self._logById = {}
     self._logPositionIndex = {}
@@ -907,9 +909,21 @@ function LootProfile:RebuildLogIndex()
     then
         local candidates = SF.LootHelperIdentity.AttributedMemberIds(self._lootLogs)
         if #candidates > 0 then
-            for _, log in ipairs(self._lootLogs or {}) do
-                SF.LootLog.TryNormalizeOrphanRewriteStaleFingerprint(log, candidates)
+            -- The scan recomputes every log's fingerprint, which dominated startup.
+            -- Its outcome depends only on the stored logs and this candidate set, so a
+            -- persisted signature of the set it last completed with lets reload skip it.
+            -- Logs added later are created or import-validated with correct fingerprints.
+            local signature = table.concat(candidates, "\n")
+            local skip = opts and opts.reuseVerifiedFingerprintScan
+                and self._orphanFingerprintScanSignature == signature
+            if not skip then
+                for _, log in ipairs(self._lootLogs or {}) do
+                    SF.LootLog.TryNormalizeOrphanRewriteStaleFingerprint(log, candidates)
+                end
+                self._orphanFingerprintScanSignature = signature
             end
+        else
+            self._orphanFingerprintScanSignature = nil
         end
     end
 
