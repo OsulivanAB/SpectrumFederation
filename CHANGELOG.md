@@ -2,7 +2,7 @@
 
 All notable changes to SpectrumFederation will be documented in this file.
 
-## [1.5.26-beta.1] - 2026-12-09
+## [1.5.26] - 2026-12-09
 
 ### Fixed
 - Fix Raid Signup sync stalls and catch-up (#498)
