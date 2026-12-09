@@ -1667,6 +1667,20 @@ do
     assertEq(UIPage._GetEditingForTests().draft.nickname, "typed", "typed text preserved across unrelated update")
     mk("KeepC", sample.mainClass, sample.mainSpec)
     assertTrue(UIPage._GetEditingForTests() ~= nil, "edit survives unrelated new row")
+    -- reconcile uses a direct lookup: no sheet enumeration, clone-all or sort
+    do
+        local origList, origSort, origClone = RS.ListEntries, table.sort, RS.CloneEntry
+        local lists, sorts, clones = 0, 0, 0
+        RS.ListEntries = function(...) lists = lists + 1; return origList(...) end
+        table.sort = function(...) sorts = sorts + 1 return origSort(...) end
+        RS.CloneEntry = function(...) clones = clones + 1; return origClone(...) end
+        UIPage._ReconcileForTests()
+        RS.ListEntries, table.sort, RS.CloneEntry = origList, origSort, origClone
+        assertEq(lists, 0, "reconcile does not enumerate the sheet")
+        assertEq(sorts, 0, "reconcile does not sort")
+        assertTrue(clones <= 1, "reconcile clones at most the one watched row")
+        assertTrue(UIPage._GetEditingForTests() ~= nil, "edit kept after direct-lookup reconcile")
+    end
     -- alt picker likewise
     UIPage._SetEditingForTests(nil)
     UIPage._SetAltDraftForTests({ entryId = idA, baseVer = find(idA).ver, draft = RS.MakeAltDraft(find(idA)) })

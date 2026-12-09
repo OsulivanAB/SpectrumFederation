@@ -229,20 +229,6 @@ local function DiscardEphemeral()
 	session.renamePlanName = ""
 end
 
-local function FindEntryById(entryId)
-	local rs = RS()
-	if not rs or not rs.GetSortedEntries then
-		return nil
-	end
-	local entries = rs:GetSortedEntries()
-	for i = 1, #entries do
-		if entries[i].entryId == entryId then
-			return entries[i]
-		end
-	end
-	return nil
-end
-
 -- Version an in-progress edit was opened against; commits send it as
 -- expectedVer so a draft can never overwrite a newer remote version.
 local function BaseVerFor(wrap, entry)
@@ -256,14 +242,18 @@ end
 local function ReconcileEphemeral()
 	local rs = RS()
 	local wraps = { "editing", "altDraft" }
+	local caps = (session.editing or session.altDraft) and Caps() or nil
 	for i = 1, #wraps do
 		local key = wraps[i]
 		local wrap = session[key]
 		if wrap then
-			local entry = rs and FindEntryById(wrap.entryId) or nil
-			if not entry or not CurrentPlanOpen() then
+			local entry, planOpen = nil, false
+			if rs then
+				entry, planOpen = rs:GetSelectedPlanEntry(wrap.entryId)
+			end
+			if not entry or not planOpen then
 				session[key] = nil
-			elseif not rs.CanEditEntry(Caps(), Caps().actorGuid, entry) then
+			elseif not rs.CanEditEntry(caps, caps.actorGuid, entry) then
 				session[key] = nil
 				SetStatus(Loc("RAID_SIGNUP_ERR_EDIT_ACCESS_LOST",
 					"You can no longer edit that signup. Your edit was not applied."), "error")
@@ -3361,6 +3351,10 @@ end
 
 function Page._TryPersistEditForTests()
 	return TryPersistEdit()
+end
+
+function Page._ReconcileForTests()
+	return ReconcileEphemeral()
 end
 
 function Page._GetStatusForTests()

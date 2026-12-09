@@ -675,6 +675,25 @@ function RS:GetSortedEntries(planId)
     return RS.ListEntries(record, planId)
 end
 
+--- Direct read-only lookup of one live entry on the selected sheet of the
+-- active guild (no enumeration, clone-all or sort). Returns a clone or nil,
+-- plus whether that sheet exists and is active (not archived).
+function RS:GetSelectedPlanEntry(entryId)
+    if type(entryId) ~= "string" then
+        return nil
+    end
+    local record = select(1, RS:GetActiveGuildRecord())
+    if not record or type(record.entries) ~= "table" or not record.selectedPlanId then
+        return nil
+    end
+    local entry = record.entries[entryId]
+    if type(entry) ~= "table" or entry.deleted or entry.planId ~= record.selectedPlanId then
+        return nil
+    end
+    local plan = type(record.plans) == "table" and record.plans[record.selectedPlanId] or nil
+    return RS.CloneEntry(entry), type(plan) == "table" and not plan.archived
+end
+
 function RS:GetPlanSummary(planId)
     local record = select(1, RS:GetActiveGuildRecord())
     if not record then

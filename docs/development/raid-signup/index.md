@@ -295,11 +295,11 @@ Not yet performed. Required before release:
 
 ### In-progress edit preservation
 
-The page records the entry version a row editor / alt picker was opened against (`baseVer`). A durable or remote change no longer discards the editor; `ReconcileEphemeral` keeps it while the row still exists on the open sheet, edit authority still holds, and the row version still equals `baseVer`. Commits send `expectedVer = baseVer`, so a draft can never overwrite a newer version. If the row itself changed, the editor closes with a UI status message (no chat output); deletion, an inactive sheet, or lost authority also end it.
+The page records the entry version a row editor / alt picker was opened against (`baseVer`). A durable or remote change no longer discards the editor; `ReconcileEphemeral` (one direct `RS:GetSelectedPlanEntry` lookup per open edit; no sheet enumeration or sort) keeps it while the row still exists on the open sheet, edit authority still holds, and the row version still equals `baseVer`. Commits send `expectedVer = baseVer`, so a draft can never overwrite a newer version. If the row itself changed, the editor closes with a UI status message (no chat output); deletion, an inactive sheet, or lost authority also end it.
 
 ### Known follow-up risks (not changed here)
 
-- Whole-record last-writer-wins: two people changing *different fields* of the same signup concurrently keep only the winning record's fields (the loser sees the conflict message above). Field-level merge is a separate design.
+- Whole-record last-writer-wins: two people changing *different fields* of the same signup concurrently keep only the winning record's fields. Only a still-open stale edit that sees the conflicting update gets the conflict message above; an already-committed losing edit is simply superseded. Field-level merge is a separate design.
 - The 512-entry cap (`MAX_ENTRIES`) counts tombstones for the guild lifetime and there is no tombstone compaction; a very long-lived guild could hit it. Compaction needs its own protocol design.
 
 ## Saved schema (`schemaVersion = 1`)
