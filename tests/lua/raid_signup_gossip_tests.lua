@@ -763,6 +763,13 @@ local function bootRaid(names, db)
         local SF = makeClient(n)
         stubOfficer(SF)
         SF.RaidSignup:Initialize(deepCopy(db))
+        -- Production mints a random per-install writer nonce; the harness RNG
+        -- is deterministic, so give each simulated client a distinct one or
+        -- equal-revision tie-breaks can never be exercised.
+        local nonce = ""
+        for i = 1, #n do nonce = nonce .. string.format("%02x", n:byte(i)) end
+        nonce = (nonce .. string.rep("0", 24)):sub(1, 24)
+        SF.RaidSignup.GetRoot().localWriter = { nonce = nonce, nextSeq = 1 }
         clients[n] = SF
     end
     return clients
@@ -876,6 +883,43 @@ do
     assertEq(#c.Bob.chat, 0, "incident: no normal-chat output on peers")
     -- Opt-in trace stays empty while debug is disabled.
     assertEq(#c.Bob.RaidSignup.GetTrace(), 0, "incident: trace empty when debug disabled")
+end
+
+-- 1b. Equal-revision, distinct-writer concurrent edits converge to one winner.
+do
+    local c = bootRaid({ "Alice", "Bob" }, raidDb(1, 0))
+    runSteps(600)
+    actAs("Alice")
+    local wa = c.Alice.RaidSignup.GetRoot().localWriter.nonce
+    actAs("Bob")
+    local wb = c.Bob.RaidSignup.GetRoot().localWriter.nonce
+    assertTrue(wa ~= wb, "tie: clients have distinct writer nonces")
+    -- Bob (member) owns an entry; both writers then edit it from the same base
+    -- revision before any sync (officer Alice may edit any entry).
+    actAs("Bob")
+    local sb, _, eid = c.Bob.RaidSignup:UpsertEntry({ planId = "plan-1", nickname = "Base", mainClass = "MAGE", mainSpec = 62 })
+    assertEq(sb, "accepted", "tie: Bob creates entry")
+    runSteps(900)
+    assertTrue(liveEntry(c, "Alice", eid), "tie: Alice received Bob's entry")
+    local base = recOf(c, "Alice").entries[eid]
+    local function edit(name, nick)
+        actAs(name)
+        local e = recOf(c, name).entries[eid]
+        return c[name].RaidSignup:UpsertEntry({ entryId = eid, planId = "plan-1", nickname = nick,
+            mainClass = e.mainClass, mainSpec = e.mainSpec, notes = "" }, { expectedVer = e.ver })
+    end
+    assertEq(edit("Alice", "AliceNick"), "accepted", "tie: Alice edit accepted")
+    assertEq(edit("Bob", "BobNick"), "accepted", "tie: Bob edit accepted")
+    local va, vb = recOf(c, "Alice").entries[eid].ver, recOf(c, "Bob").entries[eid].ver
+    assertEq(va.n, vb.n, "tie: concurrent edits share the same revision number")
+    assertTrue(va.w ~= vb.w, "tie: concurrent edits have distinct writers")
+    local winner = (va.w > vb.w) and "AliceNick" or "BobNick"
+    runSteps(900)
+    assertEq(recOf(c, "Alice").entries[eid].nickname, winner, "tie: Alice converges to the higher-writer edit")
+    assertEq(recOf(c, "Bob").entries[eid].nickname, winner, "tie: Bob converges to the higher-writer edit")
+    for _, n in ipairs({ "Alice", "Bob" }) do
+        assertTrue(engineIdle(c[n]), "tie: " .. n .. " idle once converged")
+    end
 end
 
 -- 2. Opt-in trace: bounded, hashed ids, no names/notes.

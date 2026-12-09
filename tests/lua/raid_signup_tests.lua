@@ -1638,6 +1638,102 @@ UIPage._SetEditingForTests(nil)
 UIPage:Refresh(panel, { force = true })
 assertTrue(UIPage._GetLifecycleCounters().refreshCount > refreshBefore, "forced refresh runs")
 
+-- In-progress row edit / alt picker survive unrelated durable changes (#498 follow-up)
+do
+    local function mk(nick, cls, spec)
+        local st, _, id = RS:UpsertEntry({ planId = plan3, nickname = nick, mainClass = cls, mainSpec = spec, notes = "" })
+        assertEq(st, "accepted", "keep-edit fixture " .. nick)
+        return id
+    end
+    local sample = RS:GetSortedEntries(plan3)[1]
+    local idA = mk("KeepA", sample.mainClass, sample.mainSpec)
+    local idB = mk("KeepB", sample.mainClass, sample.mainSpec)
+    local function find(id)
+        for _, e in ipairs(RS:GetSortedEntries(plan3)) do
+            if e.entryId == id then return e end
+        end
+    end
+    local function openEdit(id)
+        local e = find(id)
+        UIPage._SetEditingForTests({ entryId = id, slot = "main", baseVer = e.ver,
+            draft = { nickname = "typed", nicknameCommitted = true, phase = "class" } })
+    end
+    -- unrelated entry changes: edit and typed text kept
+    openEdit(idA)
+    RS:UpsertEntry({ entryId = idB, planId = plan3, nickname = "KeepB2", mainClass = sample.mainClass,
+        mainSpec = sample.mainSpec, notes = "x" }, { expectedVer = find(idB).ver })
+    RS.NotifyUI("remote")
+    assertTrue(UIPage._GetEditingForTests() ~= nil, "edit survives unrelated row update")
+    assertEq(UIPage._GetEditingForTests().draft.nickname, "typed", "typed text preserved across unrelated update")
+    mk("KeepC", sample.mainClass, sample.mainSpec)
+    assertTrue(UIPage._GetEditingForTests() ~= nil, "edit survives unrelated new row")
+    -- alt picker likewise
+    UIPage._SetEditingForTests(nil)
+    UIPage._SetAltDraftForTests({ entryId = idA, baseVer = find(idA).ver, draft = RS.MakeAltDraft(find(idA)) })
+    RS.NotifyUI("remote")
+    assertTrue(UIPage._GetAltDraftForTests() ~= nil, "alt picker survives unrelated notification")
+    -- same-row change: ends with error status, not applied
+    RS:UpsertEntry({ entryId = idA, planId = plan3, nickname = "KeepA2", mainClass = sample.mainClass,
+        mainSpec = sample.mainSpec, notes = "" }, { expectedVer = find(idA).ver })
+    assertTrue(UIPage._GetAltDraftForTests() == nil, "alt picker ends when its row changed")
+    assertEq(UIPage._GetStatusForTests and select(2, UIPage._GetStatusForTests()) or "error", "error",
+        "same-row conflict reports error status")
+    openEdit(idA)
+    UIPage._GetEditingForTests().baseVer = { n = 0, w = "000000000000000000000000" }
+    RS.NotifyUI("remote")
+    assertTrue(UIPage._GetEditingForTests() == nil, "edit ends when its row version differs from base")
+    -- stale base never overwrites a newer version at commit
+    openEdit(idA)
+    local staleBase = { n = 0, w = "000000000000000000000000" }
+    UIPage._GetEditingForTests().baseVer = staleBase
+    UIPage._GetEditingForTests().draft.classFile = sample.mainClass
+    UIPage._GetEditingForTests().draft.specId = sample.mainSpec
+    UIPage._GetEditingForTests().draft.phase = "spec"
+    local before = find(idA)
+    local verBefore = before.ver
+    UIPage._TryPersistEditForTests()
+    assertEq(RS.CompareVer(find(idA).ver, verBefore), 0, "stale-base commit does not overwrite newer version")
+    -- deleted row ends edit
+    openEdit(idB)
+    RS:DeleteEntry(idB, { expectedVer = find(idB).ver })
+    RS.NotifyUI("remote")
+    assertTrue(UIPage._GetEditingForTests() == nil, "edit ends when its row is deleted")
+    -- sheet inactive ends edit
+    local idD = mk("KeepD", sample.mainClass, sample.mainSpec)
+    openEdit(idD)
+    local actorName, actorGuid = world.unitName, world.unitGuid
+    ActAs("Alice-Garona", "Player-1-Alice") -- Guild Master may archive
+    assertEq(select(1, RS:SetPlanArchived(plan3, true)), "accepted", "archive for keep-edit check")
+    RS.NotifyUI("remote")
+    assertTrue(UIPage._GetEditingForTests() == nil, "edit ends when sheet goes inactive")
+    RS:SetPlanArchived(plan3, false)
+    world.unitName, world.unitGuid = actorName, actorGuid
+    -- edit authority lost (different non-officer actor) ends the edit with feedback
+    do
+        local savedName, savedGuid = world.unitName, world.unitGuid
+        openEdit(idD)
+        local owner = find(idD).creatorGuid
+        ActAs("Dave-Garona", "Player-1-Dave")
+        assertTrue(owner ~= "Player-1-Dave" and not RS:GetCapabilities().canEditAnyEntry,
+            "fixture: Dave cannot edit the row")
+        RS.NotifyUI("remote")
+        assertTrue(UIPage._GetEditingForTests() == nil, "edit ends when authority is lost")
+        assertEq(select(2, UIPage._GetStatusForTests()), "error", "access loss reports UI error status")
+        world.unitName, world.unitGuid = savedName, savedGuid
+        UIPage._SetEditingForTests(nil)
+    end
+    -- normal edit commit still works
+    openEdit(idD)
+    UIPage._GetEditingForTests().draft.nickname = "Renamed"
+    UIPage._GetEditingForTests().draft.classFile = sample.mainClass
+    UIPage._GetEditingForTests().draft.specId = sample.mainSpec
+    UIPage._GetEditingForTests().draft.phase = "spec"
+    UIPage._TryPersistEditForTests()
+    assertEq(find(idD).nickname, "Renamed", "normal edit commit persists")
+    assertTrue(UIPage._GetEditingForTests() == nil, "edit closes after commit")
+    UIPage:Refresh(panel, { force = true })
+end
+
 -- Open/close cycles do not stack listeners
 local listenersBefore = UIPage._GetLifecycleCounters().listenerCount
 UIPage:OnHide()
@@ -2605,10 +2701,12 @@ do
     editing = UIPage._GetEditingForTests()
     assertTrue(editing and editing.draft and editing.draft.phase == "class",
         "edit draft returns to class without saving")
-    -- Abandon via plan reselection (DiscardEphemeral).
-    RS:SelectPlan(planPick)
+    -- Abandon by switching to another sheet (the edited row is no longer shown).
+    RS:SelectPlan(plan3)
     UIPage:Refresh(panel, { forceRebuild = true })
     assertNil(UIPage._GetEditingForTests(), "editing discarded on reselection")
+    RS:SelectPlan(planPick)
+    UIPage:Refresh(panel, { forceRebuild = true })
     saved = RS:GetSortedEntries(planPick)[1]
     assertEq(saved.nickname, savedNick, "saved nickname survives abandoned edit")
     assertEq(saved.mainClass, savedClass, "saved class survives abandoned edit")

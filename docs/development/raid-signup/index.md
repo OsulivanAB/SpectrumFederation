@@ -290,6 +290,17 @@ Not yet performed. Required before release:
 5. A and B edit different members at once; all three converge to the same data.
 6. A deletes a member; it stays deleted on B and C after reload and after B relays.
 7. No chat output at any point; no frame-rate drop in a 25+ player raid during idle and during catch-up.
+8. In-progress edit preservation (page open on A and B): A opens a row's nickname/class editor (or alt picker) and types in the Name box without pressing Enter while B adds or edits a *different* row. A's editor, typed text and focus stay; pressing Enter or Done on A commits normally. Then B edits A's *same* row: A's editor closes and the page status line says the signup was changed by someone else and the edit was not applied; reopening the row and retrying works. Deleting the row on B, archiving the sheet, or losing edit rights ends A's editor.
+9. Normal feedback: adding a signup to a full sheet (128 live entries) and saving over-long or invalid notes each show a clear status message instead of a raw reason code; an inactive sheet says "inactive".
+
+### In-progress edit preservation
+
+The page records the entry version a row editor / alt picker was opened against (`baseVer`). A durable or remote change no longer discards the editor; `ReconcileEphemeral` keeps it while the row still exists on the open sheet, edit authority still holds, and the row version still equals `baseVer`. Commits send `expectedVer = baseVer`, so a draft can never overwrite a newer version. If the row itself changed, the editor closes with a UI status message (no chat output); deletion, an inactive sheet, or lost authority also end it.
+
+### Known follow-up risks (not changed here)
+
+- Whole-record last-writer-wins: two people changing *different fields* of the same signup concurrently keep only the winning record's fields (the loser sees the conflict message above). Field-level merge is a separate design.
+- The 512-entry cap (`MAX_ENTRIES`) counts tombstones for the guild lifetime and there is no tombstone compaction; a very long-lived guild could hit it. Compaction needs its own protocol design.
 
 ## Saved schema (`schemaVersion = 1`)
 

@@ -229,6 +229,53 @@ local function DiscardEphemeral()
 	session.renamePlanName = ""
 end
 
+local function FindEntryById(entryId)
+	local rs = RS()
+	if not rs or not rs.GetSortedEntries then
+		return nil
+	end
+	local entries = rs:GetSortedEntries()
+	for i = 1, #entries do
+		if entries[i].entryId == entryId then
+			return entries[i]
+		end
+	end
+	return nil
+end
+
+-- Version an in-progress edit was opened against; commits send it as
+-- expectedVer so a draft can never overwrite a newer remote version.
+local function BaseVerFor(wrap, entry)
+	return (wrap and wrap.baseVer) or (entry and entry.ver)
+end
+
+-- Revalidate in-progress row edit / alt picker after a durable change.
+-- Unrelated changes keep them (typed text and focus survive); an edit ends
+-- when its row was deleted, the sheet went inactive, edit authority was
+-- lost, or the row itself changed under it (UI status, no chat output).
+local function ReconcileEphemeral()
+	local rs = RS()
+	local wraps = { "editing", "altDraft" }
+	for i = 1, #wraps do
+		local key = wraps[i]
+		local wrap = session[key]
+		if wrap then
+			local entry = rs and FindEntryById(wrap.entryId) or nil
+			if not entry or not CurrentPlanOpen() then
+				session[key] = nil
+			elseif not rs.CanEditEntry(Caps(), Caps().actorGuid, entry) then
+				session[key] = nil
+				SetStatus(Loc("RAID_SIGNUP_ERR_EDIT_ACCESS_LOST",
+					"You can no longer edit that signup. Your edit was not applied."), "error")
+			elseif wrap.baseVer and rs.CompareVer(entry.ver, wrap.baseVer) ~= 0 then
+				session[key] = nil
+				SetStatus(Loc("RAID_SIGNUP_ERR_EDIT_CONFLICT",
+					"That signup was changed by someone else. Your edit was not applied; reopen the row to retry."), "error")
+			end
+		end
+	end
+end
+
 local function EnsureUIListener()
 	if uiHooked then
 		return
@@ -240,13 +287,6 @@ local function EnsureUIListener()
 	uiHooked = true
 	session.listenerCount = session.listenerCount + 1
 	rs.RegisterUIListener(function()
-		-- Remote/local durable changes: drop incomplete pickers so saved values win.
-		if session.editing then
-			session.editing = nil
-		end
-		if session.altDraft then
-			session.altDraft = nil
-		end
 		-- Guild data may arrive after the page opened: apply the opening
 		-- default once, unless the user already picked a sheet explicitly.
 		if session.openDefaultPending and not session.visitExplicitSelection then
@@ -257,6 +297,9 @@ local function EnsureUIListener()
 		if not CurrentPlanOpen() then
 			DiscardEphemeral()
 		end
+		-- Keep an in-progress row edit / alt picker across unrelated changes;
+		-- end it only when its own row changed, vanished, or lost authority.
+		ReconcileEphemeral()
 		QueueRefresh({ force = not HasTypingFocus() })
 	end)
 	local GO = SF.GuildOfficer
@@ -264,6 +307,7 @@ local function EnsureUIListener()
 		officerHooked = true
 		session.listenerCount = session.listenerCount + 1
 		GO.RegisterUIListener(function()
+			ReconcileEphemeral()
 			QueueRefresh()
 		end)
 	end
@@ -375,7 +419,7 @@ local function TryPersistAltDraft()
 		notes = entry.notes,
 		altClass = draft.classFile,
 		altSpec = draft.specId,
-	}, { expectedVer = entry.ver })
+	}, { expectedVer = BaseVerFor(wrap, entry) })
 	Report(status, reason)
 	if status == "accepted" then
 		session.altDraft = nil
@@ -419,7 +463,7 @@ local function TryPersistEdit()
 			fields.altClass = entry.altClass
 			fields.altSpec = entry.altSpec
 		end
-		local status, reason = rs:UpsertEntry(fields, { expectedVer = entry.ver })
+		local status, reason = rs:UpsertEntry(fields, { expectedVer = BaseVerFor(editing, entry) })
 		Report(status, reason)
 		if status == "accepted" then
 			session.editing = nil
@@ -442,7 +486,7 @@ local function TryPersistEdit()
 		notes = entry.notes,
 		altClass = draft.classFile,
 		altSpec = draft.specId,
-	}, { expectedVer = entry.ver })
+	}, { expectedVer = BaseVerFor(editing, entry) })
 	Report(status, reason)
 	if status == "accepted" then
 		session.editing = nil
@@ -2317,6 +2361,7 @@ PaintEntries = function(host, planId, planOpen, caps)
 				session.altDraft = nil
 				session.editing = {
 					entryId = entry.entryId,
+					baseVer = entry.ver,
 					slot = "main",
 					draft = {
 						nickname = entry.nickname,
@@ -2343,6 +2388,7 @@ PaintEntries = function(host, planId, planOpen, caps)
 					session.altDraft = nil
 					session.editing = {
 						entryId = entry.entryId,
+						baseVer = entry.ver,
 						slot = "alt",
 						draft = {
 							classFile = nil,
@@ -2378,6 +2424,7 @@ PaintEntries = function(host, planId, planOpen, caps)
 					session.editing = nil
 					session.altDraft = {
 						entryId = entry.entryId,
+						baseVer = entry.ver,
 						draft = RS().MakeAltDraft(entry),
 					}
 					QueueRefresh({ force = true })
@@ -3310,6 +3357,14 @@ end
 
 function Page._GetAltDraftForTests()
 	return session.altDraft
+end
+
+function Page._TryPersistEditForTests()
+	return TryPersistEdit()
+end
+
+function Page._GetStatusForTests()
+	return session.status, session.statusKind
 end
 
 function Page._SetAltDraftForTests(altDraft)
