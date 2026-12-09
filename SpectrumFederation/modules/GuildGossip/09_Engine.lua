@@ -390,6 +390,11 @@ function GG.SendGossip(msgType, payload, distribution, target, opts)
         if sendGeneration ~= GG._engine.generation or not GG.IsGuildReady() then
             return false
         end
+        if opts.controlAck then
+            -- Teardown ACK: the provider/scope that was just removed or made
+            -- ineligible is exactly why it is sent; do not gate it on that.
+            return true
+        end
         if not providerId then
             return GG.HasActiveProvider()
         end
@@ -416,7 +421,10 @@ function GG.SendGossip(msgType, payload, distribution, target, opts)
         callback = callback,
         proto = GG.PROTO_CURRENT,
         gossip = true,
-        gossipProviderId = providerId,
+        -- Teardown ACKs (opts.controlAck) must survive provider-scoped queue
+        -- cancellation: the invalidation that cancels stale pages is the same
+        -- event that makes the peer's slot release necessary.
+        gossipProviderId = (not opts.controlAck) and providerId or nil,
         gossipGeneration = e.generation,
         gossipCancel = releaseAdmission,
         gossipValid = gossipValid,
@@ -599,6 +607,24 @@ local function refreshPeerActiveExchange(peerName)
     peer.activeExchange = active and true or nil
 end
 
+-- Local aborts after the VIEW was submitted leave the serving peer's single
+-- served-pull slot (MAX_CONCURRENT_PULLS_IN) occupied until its idle lease
+-- expires (SERVED_VIEW_IDLE_TIMEOUT_SEC), during which every other requester is
+-- answered busy. Release the slot explicitly. Reasons that already ACKed done
+-- (complete/unresolved/stale_announcement), that came from the peer
+-- (peer_busy/scope_mismatch) or where the peer is unreachable are excluded.
+local ABORT_NOTIFY_REASONS = {
+    provider_gone = true,
+    provider_ineligible = true,
+    provider_removed = true,
+    provider_limit = true,
+    body_cursor_invalid = true,
+    peer_unauthorized = true,
+    stale_gen = true,
+    invalidated = true,
+    exhausted = true,
+}
+
 local function closeOutPull(reason)
     local e = GG._engine
     local pull = e.outPull
@@ -609,6 +635,16 @@ local function closeOutPull(reason)
     e.outPull = nil
     refreshPeerActiveExchange(closedPeer)
     GG._DVerbose("Out pull closed (%s)", tostring(reason))
+    -- Any phase, including wait_view: the peer may already have accepted the VIEW
+    -- and be serving. An ACK for a view the peer never admitted is ignored there.
+    if ABORT_NOTIFY_REASONS[reason] and pull.viewId and pull.peer
+        and GG.SendGossip and GG.IsGuildMemberOnline(pull.peer) then
+        GG.SendGossip(GG.MSG.ACK, {
+            viewId = pull.viewId,
+            done = true,
+            providerId = pull.providerId,
+        }, "WHISPER", pull.peer, { ignoreStreamBusy = true, controlAck = true })
+    end
     if reason == "exhausted" and pull.peer then
         e.peerCooldownUntil[peerKey(pull.peer)] = GG._Now() + GG.POST_EXHAUSTION_COOLDOWN_SEC
     elseif reason == "unresolved" and pull.peer and pull.providerId then
@@ -620,6 +656,22 @@ local function closeOutPull(reason)
     end
 end
 
+-- Provider/runtime-side invalidation of a served pull is invisible to the
+-- requester, which would otherwise wait for its full response timeout
+-- (VIEW_IDLE_TIMEOUT_SEC) before retrying. Tell it to restart now using the
+-- existing busy ACK (requester closes its pull and re-initiates after a short
+-- backoff). Requester-initiated closes (acked_done), unreachable peers, lease
+-- abandonment and runtime shutdown are excluded.
+local SERVED_INVALIDATION_NOTIFY_REASONS = {
+    index_epoch_changed = true,
+    stale_provider_view = true,
+    capture_invalidated = true,
+    body_unsettled = true,
+    export_filter_failed = true,
+    offer_admission_failed = true,
+    submission_failed = true,
+}
+
 local function closeInPull(reason)
     local e = GG._engine
     local pull = e.inPull
@@ -630,17 +682,27 @@ local function closeInPull(reason)
     e.inPull = nil
     refreshPeerActiveExchange(closedPeer)
     GG._DVerbose("In pull closed (%s)", tostring(reason))
+    if SERVED_INVALIDATION_NOTIFY_REASONS[reason] and pull.viewId and pull.peer
+        and GG.SendGossip and GG.IsGuildMemberOnline(pull.peer) then
+        GG.SendGossip(GG.MSG.ACK, {
+            viewId = pull.viewId,
+            busy = true,
+            providerId = pull.providerId,
+        }, "WHISPER", pull.peer, { ignoreStreamBusy = true, controlAck = true })
+    end
 end
 
 -- Index epoch bumps invalidate captured served views and cancel queued pages
 -- through Comm gossipValid/gossipCancel (admission/stream accounting released).
 GG.OnProviderIndexEpochChanged = function(providerId)
     local e = GG._engine
-    if e.inPull and e.inPull.providerId == providerId then
-        closeInPull("index_epoch_changed")
-    end
+    -- Cancel stale queued pages first: closeInPull queues the requester's
+    -- restart ACK for the same provider, which must survive this cancellation.
     if GG.CancelQueuedGossipForProvider then
         GG.CancelQueuedGossipForProvider(providerId)
+    end
+    if e.inPull and e.inPull.providerId == providerId then
+        closeInPull("index_epoch_changed")
     end
     GG.MarkWorkPending()
 end
@@ -650,7 +712,11 @@ local function scheduleOutPullRetry(pull, reason)
         return
     end
     pull.retries = (pull.retries or 0) + 1
-    if pull.retries > GG.PAGE_RETRY_MAX then
+    local retryMax = GG.PAGE_RETRY_MAX
+    if pull.phase == "wait_view" and GG.VIEW_RESPONSE_RETRY_MAX then
+        retryMax = math.min(retryMax, GG.VIEW_RESPONSE_RETRY_MAX)
+    end
+    if pull.retries > retryMax then
         closeOutPull("exhausted")
         return
     end
@@ -1398,15 +1464,35 @@ end
 -- Receive admission + dispatch
 ---------------------------------------------------------------------------
 
+-- A locally dropped pull response (receive queue/byte cap) is lost for good:
+-- the serving peer already counted it as submitted. If it came from the peer the
+-- local out pull is waiting on, retry the outstanding request on the existing
+-- bounded backoff instead of idling until the full response timeout.
+local function noteDroppedPullResponse(sender, msgType)
+    local pull = GG._engine.outPull
+    if not pull or not pull.outstanding or not pull.finalSubmitted or pull.retryAt then
+        return
+    end
+    if msgType ~= GG.MSG.VIEW and msgType ~= GG.MSG.MANIFEST and msgType ~= GG.MSG.BODY then
+        return
+    end
+    if peerKey(pull.peer) ~= peerKey(sender) then
+        return
+    end
+    scheduleOutPullRetry(pull, "response_dropped_locally")
+end
+
 local function enqueueReceive(sender, msgType, payloadStr, enc, bytes, distribution)
     local e = GG._engine
     bytes = tonumber(bytes) or 0
     if #(e.recvQueue) >= GG.MAX_RECV_QUEUE_MESSAGES then
         GG._DVerbose("Recv queue full; drop %s from %s", tostring(msgType), tostring(sender))
+        noteDroppedPullResponse(sender, msgType)
         return false
     end
     if (e.recvBytes or 0) + bytes > GG.MAX_RECV_QUEUE_BYTES then
         GG._DVerbose("Recv byte cap; drop %s from %s", tostring(msgType), tostring(sender))
+        noteDroppedPullResponse(sender, msgType)
         return false
     end
     e.recvQueue[#e.recvQueue + 1] = {
@@ -1507,7 +1593,29 @@ local function handleDisc(sender, payload)
         -- Still track peer briefly? Prefer only compatible peers in working set.
         return
     end
+    local e = GG._engine
+    -- First contact: no cached peer, or the per-load source token changed
+    -- (the peer logged in or reloaded since it last announced).
+    local src = caps.s or caps.src
+    local prior = e.peers[peerKey(sender)]
+    local isNewPeer = prior == nil or (src ~= nil and prior.discSrc ~= nil and prior.discSrc ~= src)
     touchPeer(sender, { caps = caps, proto = caps.proto })
+    local touched = e.peers[peerKey(sender)]
+    if touched then
+        touched.discSrc = src
+    end
+    if isNewPeer and touched then
+        local now = GG._Now()
+        local last = e.lastNewPeerReplyAt
+        if not last or (now - last) >= GG.NEW_PEER_REPLY_MIN_SEC then
+            e.lastNewPeerReplyAt = now
+            local st = GG._sched
+            local due = now + GG.RandomInRange(GG.NEW_PEER_REPLY_JITTER[1], GG.NEW_PEER_REPLY_JITTER[2])
+            if not st.changeDebounceAt or due < st.changeDebounceAt then
+                st.changeDebounceAt = due
+            end
+        end
+    end
     GG.MarkWorkPending()
 end
 
@@ -2584,7 +2692,8 @@ local function advanceOutPull(limits, now)
 
     if pull.finalSubmitted and pull.awaitingSince and pull.outstanding
         and now >= (pull.usableProgressAt or pull.awaitingSince)
-        and (now - (pull.usableProgressAt or pull.awaitingSince)) > GG.VIEW_IDLE_TIMEOUT_SEC then
+        and (now - (pull.usableProgressAt or pull.awaitingSince))
+            > ((pull.phase == "wait_view" and GG.VIEW_RESPONSE_TIMEOUT_SEC) or GG.VIEW_IDLE_TIMEOUT_SEC) then
         scheduleOutPullRetry(pull, "response_timeout")
         return true
     end

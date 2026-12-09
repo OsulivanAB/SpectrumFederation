@@ -26,6 +26,9 @@ end
 --- One log line per local user mutation API outcome. No nickname/notes payloads.
 local function LogMutation(op, status, reason, idHint)
     status = tostring(status or "rejected")
+    if RS.Trace then
+        RS.Trace("mutation:" .. op, idHint, nil, status)
+    end
     local idPart = idHint and (" id=" .. tostring(idHint)) or ""
     if status == "accepted" or status == "duplicate" then
         if reason ~= nil and reason ~= "" then

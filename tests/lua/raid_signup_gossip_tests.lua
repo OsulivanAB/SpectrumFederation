@@ -717,6 +717,586 @@ do
     assertEq(entryCount(bobReload), 1, "post-reload convergence keeps one live entry")
 end
 
+
+---------------------------------------------------------------------------
+-- #498: rename + add (and related) propagation through the production pipeline
+-- Production RS mutation APIs -> Guild Gossip announce/pull -> authenticated
+-- ValidateAndApply -> durable merge -> UI listener. Time is simulated; figures
+-- are harness figures, not Retail measurements.
+---------------------------------------------------------------------------
+
+local wireStats = { msgs = 0, bytes = 0, kinds = {}, drop = nil }
+do
+    local origDeliver = deliverWire
+    deliverWire = function()
+        local keep = {}
+        for _, m in ipairs(world.wire) do
+            local kind = m.text:match("GG_%u+") or "?"
+            if wireStats.drop and wireStats.drop(m, kind) then
+                -- dropped in transit
+            else
+                wireStats.msgs = wireStats.msgs + 1
+                wireStats.bytes = wireStats.bytes + #m.text
+                wireStats.kinds[kind] = (wireStats.kinds[kind] or 0) + 1
+                keep[#keep + 1] = m
+            end
+        end
+        world.wire = keep
+        return origDeliver()
+    end
+end
+local function wireReset()
+    wireStats.msgs, wireStats.bytes, wireStats.kinds, wireStats.drop = 0, 0, {}, nil
+end
+
+local function stubOfficer(SF)
+    -- Officer policy storage is out of scope here; ranks 1-2 are officers.
+    SF.GuildOfficer = { RankMeetsThreshold = function(_, rank) return rank <= 2 end }
+end
+
+local function bootRaid(names, db)
+    resetWorld()
+    wireReset()
+    local clients = {}
+    for _, n in ipairs(names) do
+        actAs(n)
+        local SF = makeClient(n)
+        stubOfficer(SF)
+        SF.RaidSignup:Initialize(deepCopy(db))
+        clients[n] = SF
+    end
+    return clients
+end
+
+local function raidDb(nPlans, nEntries)
+    local db = makeRaidDb(false)
+    local rec = db.raidSignup.guilds["club:42"]
+    rec.plans, rec.entries = {}, {}
+    for p = 1, nPlans do
+        local pid = "plan-" .. p
+        rec.plans[pid] = { planId = pid, name = "Sheet " .. p, archived = false, createdBy = "Player-1-Alice",
+            ver = { n = 1, w = "aaaaaaaaaaaaaaaaaaaaaaaa" }, at = 900, createdAt = 900 + p }
+        for e = 1, nEntries do
+            local eid = string.format("entry-%d-%03d", p, e)
+            rec.entries[eid] = { entryId = eid, planId = pid, nickname = "P" .. p .. "_" .. e, mainClass = "MAGE",
+                mainSpec = 62, notes = "", creatorGuid = "Player-1-Alice", deleted = false,
+                ver = { n = 1, w = "bbbbbbbbbbbbbbbbbbbbbbbb" }, at = 901 }
+        end
+    end
+    rec.selectedPlanId = "plan-1"
+    return db
+end
+
+local function recOf(clients, name)
+    actAs(name)
+    return raidGuild(clients[name])
+end
+
+local function planNameOf(clients, name, pid)
+    local p = recOf(clients, name).plans[pid]
+    return p and p.name
+end
+
+local function liveEntry(clients, name, eid)
+    local e = recOf(clients, name).entries[eid]
+    return e ~= nil and not e.deleted
+end
+
+local function setOnlineFlag(name, online)
+    for _, m in ipairs(world.guild.members) do
+        if m.name == name .. "-Garona" then m.online = online end
+    end
+    for cname, SF in pairs(world.clients) do
+        actAs(cname)
+        SF.GuildGossip.RefreshGuildState()
+    end
+    runSteps(5)
+end
+
+-- Returns seconds until every predicate holds (per key), nil when the limit passes.
+local function trackSeen(preds, limit)
+    local t0, seen, left = world.time, {}, 0
+    for _ in pairs(preds) do left = left + 1 end
+    while left > 0 and world.time - t0 < limit do
+        runSteps(1)
+        for k, f in pairs(preds) do
+            if seen[k] == nil and f() then
+                seen[k] = world.time - t0
+                left = left - 1
+            end
+        end
+    end
+    return seen
+end
+
+local function engineIdle(SF)
+    local e = SF.GuildGossip._engine
+    return e.outPull == nil and e.inPull == nil
+end
+
+-- 1. Exact incident: officer renames an existing sheet and adds a member while
+-- two healthy peers have the page open.
+do
+    local c = bootRaid({ "Alice", "Bob", "Carol" }, raidDb(1, 0))
+    local ui = { Bob = 0, Carol = 0 }
+    for _, n in ipairs({ "Bob", "Carol" }) do
+        actAs(n)
+        c[n].RaidSignup.RegisterUIListener(function() ui[n] = ui[n] + 1 end)
+    end
+    runSteps(600) -- peers settle (discovery)
+    wireReset()
+    for _, n in ipairs({ "Alice", "Bob", "Carol" }) do c[n].RaidSignup.ClearTrace() end
+    actAs("Alice")
+    local s1 = c.Alice.RaidSignup:RenamePlan("plan-1", "Mythic Night")
+    local s2, _, eid = c.Alice.RaidSignup:UpsertEntry({ planId = "plan-1", nickname = "Newbie", mainClass = "MAGE", mainSpec = 62 })
+    assertEq(s1, "accepted", "incident: officer rename accepted")
+    assertEq(s2, "accepted", "incident: officer add accepted")
+    local preds = {}
+    for _, n in ipairs({ "Bob", "Carol" }) do
+        preds[n] = function() return planNameOf(c, n, "plan-1") == "Mythic Night" and liveEntry(c, n, eid) end
+    end
+    local seen = trackSeen(preds, 60)
+    assertTrue(seen.Bob ~= nil and seen.Bob <= 15, "incident: Bob sees rename+add within 15s (got " .. tostring(seen.Bob) .. ")")
+    assertTrue(seen.Carol ~= nil and seen.Carol <= 15, "incident: Carol sees rename+add within 15s (got " .. tostring(seen.Carol) .. ")")
+    assertTrue(ui.Bob >= 1 and ui.Carol >= 1, "incident: open page was notified (stale-UI check)")
+    runSteps(200)
+    for _, n in ipairs({ "Alice", "Bob", "Carol" }) do
+        assertTrue(engineIdle(c[n]), "incident: " .. n .. " holds no pull slot once converged")
+    end
+    -- Saved state, not just the view: durable record on every peer.
+    for _, n in ipairs({ "Bob", "Carol" }) do
+        local e = recOf(c, n).entries[eid]
+        assertTrue(e ~= nil, "incident: " .. n .. " has the saved entry")
+        assertEq(e and e.nickname, "Newbie", "incident: " .. n .. " saved entry nickname")
+        assertEq(e and e.creatorGuid, "Player-1-Alice", "incident: " .. n .. " original author preserved")
+    end
+    -- Traffic bound: baseline main sent ~815 messages / ~895 KB for this change.
+    assertTrue(wireStats.msgs < 250, "incident: message volume bounded (" .. wireStats.msgs .. ")")
+    assertTrue(wireStats.bytes < 250000, "incident: byte volume bounded (" .. wireStats.bytes .. ")")
+    assertEq(#c.Bob.chat, 0, "incident: no normal-chat output on peers")
+    -- Opt-in trace stays empty while debug is disabled.
+    assertEq(#c.Bob.RaidSignup.GetTrace(), 0, "incident: trace empty when debug disabled")
+end
+
+-- 2. Opt-in trace: bounded, hashed ids, no names/notes.
+do
+    local c = bootRaid({ "Alice", "Bob" }, raidDb(1, 0))
+    for _, n in ipairs({ "Alice", "Bob" }) do c[n].debugEnabled = true end
+    runSteps(600)
+    actAs("Alice")
+    c.Alice.RaidSignup.ClearTrace(); c.Bob.RaidSignup.ClearTrace()
+    c.Alice.RaidSignup:RenamePlan("plan-1", "SecretSheetName")
+    c.Alice.RaidSignup:UpsertEntry({ planId = "plan-1", nickname = "SecretNickname", notes = "SecretNote", mainClass = "MAGE", mainSpec = 62 })
+    runSteps(200)
+    local at = c.Alice.RaidSignup.GetTrace()
+    local bt = c.Bob.RaidSignup.GetTrace()
+    assertTrue(#at >= 2 and #bt >= 2, "trace: local mutations and remote applies recorded")
+    local blob = {}
+    for _, row in ipairs(at) do blob[#blob + 1] = table.concat({ row.kind, tostring(row.id), tostring(row.detail) }, " ") end
+    for _, row in ipairs(bt) do blob[#blob + 1] = table.concat({ row.kind, tostring(row.id), tostring(row.detail) }, " ") end
+    local text = table.concat(blob, "\n")
+    assertTrue(not text:find("Secret", 1, true), "trace: no names or notes")
+    assertTrue(not text:find("plan-1", 1, true), "trace: record ids hashed")
+    for i = 1, 300 do c.Alice.RaidSignup.Trace("synthetic", "x" .. i, { n = i }, "d") end
+    assertEq(#c.Alice.RaidSignup.GetTrace(), 64, "trace: ring is bounded")
+end
+
+-- 3. Burst: rename, several adds, delete, edit, archive.
+do
+    local c = bootRaid({ "Alice", "Bob", "Carol" }, raidDb(2, 40))
+    runSteps(600); wireReset()
+    actAs("Alice")
+    local A = c.Alice.RaidSignup
+    A:RenamePlan("plan-1", "Burst Night")
+    local ids = {}
+    for i = 1, 5 do
+        local _, _, eid = A:UpsertEntry({ planId = "plan-1", nickname = "Add" .. i, mainClass = "MAGE", mainSpec = 62 })
+        ids[i] = eid
+    end
+    A:DeleteEntry("entry-1-001")
+    A:UpsertEntry({ entryId = "entry-1-002", planId = "plan-1", nickname = "Edited", mainClass = "MAGE", mainSpec = 62, notes = "n" })
+    A:SetPlanArchived("plan-2", true)
+    local preds = {}
+    for _, n in ipairs({ "Bob", "Carol" }) do
+        preds[n] = function()
+            local r = recOf(c, n)
+            if r.plans["plan-1"].name ~= "Burst Night" or not r.plans["plan-2"].archived then return false end
+            for i = 1, 5 do if not liveEntry(c, n, ids[i]) then return false end end
+            return r.entries["entry-1-001"].deleted == true and r.entries["entry-1-002"].nickname == "Edited"
+        end
+    end
+    local seen = trackSeen(preds, 90)
+    assertTrue(seen.Bob ~= nil and seen.Bob <= 60, "burst: Bob converges within 60s (got " .. tostring(seen.Bob) .. ")")
+    assertTrue(seen.Carol ~= nil and seen.Carol <= 60, "burst: Carol converges within 60s (got " .. tostring(seen.Carol) .. ")")
+    runSteps(600)
+    for _, n in ipairs({ "Bob", "Carol" }) do
+        local t = recOf(c, n).entries["entry-1-001"]
+        assertTrue(t ~= nil and t.deleted == true, "burst: " .. n .. " deletion persists")
+    end
+end
+
+-- 4. New sheet plus entries (entry may arrive before its plan).
+do
+    local c = bootRaid({ "Alice", "Bob", "Carol" }, raidDb(1, 5))
+    runSteps(600)
+    actAs("Alice")
+    local st, _, planId = c.Alice.RaidSignup:CreatePlan("Fresh Sheet")
+    assertEq(st, "accepted", "new sheet: created")
+    local ids = {}
+    for i = 1, 3 do
+        local _, _, eid = c.Alice.RaidSignup:UpsertEntry({ planId = planId, nickname = "New" .. i, mainClass = "MAGE", mainSpec = 62 })
+        ids[i] = eid
+    end
+    local preds = {}
+    for _, n in ipairs({ "Bob", "Carol" }) do
+        preds[n] = function()
+            if not recOf(c, n).plans[planId] then return false end
+            for i = 1, 3 do if not liveEntry(c, n, ids[i]) then return false end end
+            return true
+        end
+    end
+    local seen = trackSeen(preds, 90)
+    assertTrue(seen.Bob ~= nil and seen.Bob <= 30, "new sheet: Bob within 30s (got " .. tostring(seen.Bob) .. ")")
+    assertTrue(seen.Carol ~= nil and seen.Carol <= 30, "new sheet: Carol within 30s (got " .. tostring(seen.Carol) .. ")")
+end
+
+-- 5. Dropped announcement heals at the next periodic reconciliation, no re-edit.
+do
+    local c = bootRaid({ "Alice", "Bob", "Carol" }, raidDb(1, 0))
+    runSteps(600)
+    local dropUntil = world.time + 60
+    wireStats.drop = function(m, kind) return kind == "GG_DISC" and m.sender == "Alice-Garona" and world.time < dropUntil end
+    actAs("Alice")
+    c.Alice.RaidSignup:RenamePlan("plan-1", "Dropped Night")
+    local _, _, eid = c.Alice.RaidSignup:UpsertEntry({ planId = "plan-1", nickname = "Newbie", mainClass = "MAGE", mainSpec = 62 })
+    local preds = {}
+    for _, n in ipairs({ "Bob", "Carol" }) do
+        preds[n] = function() return planNameOf(c, n, "plan-1") == "Dropped Night" and liveEntry(c, n, eid) end
+    end
+    -- Bound: next periodic discovery (<= DISCOVERY_INTERVAL max) plus pull time.
+    local bound = c.Alice.GuildGossip.DISCOVERY_INTERVAL[2] + 30
+    local seen = trackSeen(preds, bound + 60)
+    assertTrue(seen.Bob ~= nil and seen.Bob <= bound, "dropped announcement: Bob heals within " .. bound .. "s (got " .. tostring(seen.Bob) .. ")")
+    assertTrue(seen.Carol ~= nil and seen.Carol <= bound, "dropped announcement: Carol heals within " .. bound .. "s (got " .. tostring(seen.Carol) .. ")")
+end
+
+-- 6. Offline client logs back in; author offline, ordinary member relays.
+do
+    local c = bootRaid({ "Alice", "Bob", "Carol" }, raidDb(1, 3))
+    runSteps(600)
+    actAs("Carol")
+    local carolRoot = deepCopy(c.Carol.RaidSignup.GetRoot())
+    world.clients.Carol = nil
+    setOnlineFlag("Carol", false)
+    actAs("Alice")
+    c.Alice.RaidSignup:RenamePlan("plan-1", "Relay Night")
+    local _, _, eid = c.Alice.RaidSignup:UpsertEntry({ planId = "plan-1", nickname = "Newbie", mainClass = "MAGE", mainSpec = 62 })
+    local s1 = trackSeen({ Bob = function() return planNameOf(c, "Bob", "plan-1") == "Relay Night" and liveEntry(c, "Bob", eid) end }, 60)
+    assertTrue(s1.Bob ~= nil and s1.Bob <= 15, "offline peer: healthy peer unaffected (got " .. tostring(s1.Bob) .. ")")
+    -- Author logs off; Carol returns and can only learn from Bob.
+    world.clients.Alice = nil
+    setOnlineFlag("Alice", false)
+    runSteps(3000)
+    setOnlineFlag("Carol", true)
+    actAs("Carol")
+    local carol = makeClient("Carol")
+    stubOfficer(carol)
+    carol.RaidSignup:Initialize({ raidSignup = carolRoot })
+    c.Carol = carol
+    local s2 = trackSeen({ Carol = function() return planNameOf(c, "Carol", "plan-1") == "Relay Night" and liveEntry(c, "Carol", eid) end }, 120)
+    assertTrue(s2.Carol ~= nil and s2.Carol <= 45, "relay: late client converges from an ordinary member within 45s (got " .. tostring(s2.Carol) .. ")")
+    local relayed = recOf(c, "Carol").entries[eid]
+    assertEq(relayed and relayed.creatorGuid, "Player-1-Alice", "relay: original author preserved")
+end
+
+-- 7. A peer that vanished but is still listed online must not stall healthy peers.
+do
+    math.randomseed(1) -- deterministic peer rotation (main: 383s with this seed)
+    local c = bootRaid({ "Alice", "Bob", "Carol" }, raidDb(1, 3))
+    runSteps(600)
+    world.clients.Carol = nil -- reload/logout before the roster notices
+    wireReset()
+    actAs("Alice")
+    c.Alice.RaidSignup:RenamePlan("plan-1", "Ghost Night")
+    local _, _, eid = c.Alice.RaidSignup:UpsertEntry({ planId = "plan-1", nickname = "Newbie", mainClass = "MAGE", mainSpec = 62 })
+    local seen = trackSeen({ Bob = function() return planNameOf(c, "Bob", "plan-1") == "Ghost Night" and liveEntry(c, "Bob", eid) end }, 200)
+    assertTrue(seen.Bob ~= nil and seen.Bob <= 60, "ghost peer: healthy peer converges within 60s (got " .. tostring(seen.Bob) .. "; main: ~383s)")
+end
+
+-- 8. Fresh client catch-up of a realistically sized roster stays bounded.
+do
+    local c = bootRaid({ "Alice", "Bob" }, raidDb(4, 100))
+    runSteps(600)
+    actAs("Dave")
+    local dave = makeClient("Dave")
+    stubOfficer(dave)
+    dave.RaidSignup:Initialize(makeRaidDb(false))
+    local drec = raidGuild(dave)
+    drec.plans, drec.entries = {}, {}
+    c.Dave = dave
+    dave.RaidSignup.ResetExportPerfCounters()
+    wireReset()
+    local function daveCount() local n = 0 for _ in pairs(recOf(c, "Dave").entries) do n = n + 1 end return n end
+    local seen = trackSeen({ Dave = function() return daveCount() >= 400 end }, 150)
+    assertTrue(seen.Dave ~= nil and seen.Dave <= 90, "catch-up: 400 entries within 90s (got " .. tostring(seen.Dave) .. "; main: not converged in 600s)")
+    actAs("Dave")
+    local perf = dave.RaidSignup.GetExportPerfCounters()
+    assertTrue(perf.bumps <= 5, "catch-up: appends do not bump the index epoch per page (bumps=" .. perf.bumps .. ", main: 87)")
+    assertTrue(wireStats.bytes < 900000, "catch-up: transfer bounded (" .. wireStats.bytes .. " bytes)")
+    runSteps(600)
+    assertTrue(engineIdle(dave), "catch-up: idle afterwards")
+end
+
+-- 9. Concurrent edits/deletes converge deterministically; deletes stay deleted.
+do
+    local c = bootRaid({ "Alice", "Bob", "Carol" }, raidDb(1, 6))
+    runSteps(600)
+    actAs("Alice"); c.Alice.RaidSignup:RenamePlan("plan-1", "Alice Name")
+    actAs("Bob")
+    local bobRename = c.Bob.RaidSignup:RenamePlan("plan-1", "Bob Name")
+    assertEq(bobRename, "rejected", "concurrent: ordinary member cannot rename a sheet")
+    actAs("Alice"); c.Alice.RaidSignup:DeleteEntry("entry-1-001")
+    actAs("Bob")
+    local resurrect = c.Bob.RaidSignup:UpsertEntry({ entryId = "entry-1-001", planId = "plan-1", nickname = "Resurrect", mainClass = "MAGE", mainSpec = 62 })
+    assertEq(resurrect, "rejected", "concurrent: deleted entry cannot be re-edited")
+    actAs("Carol"); c.Carol.RaidSignup:UpsertEntry({ planId = "plan-1", nickname = "CarolNew", mainClass = "MAGE", mainSpec = 62 })
+    local function signature(n)
+        local r = recOf(c, n)
+        local ids = {}
+        for id, e in pairs(r.entries) do ids[#ids + 1] = id .. ":" .. (e.deleted and "D" or e.nickname) .. ":" .. e.ver.n end
+        table.sort(ids)
+        return r.plans["plan-1"].name .. "|" .. table.concat(ids, ",")
+    end
+    local seen = trackSeen({ all = function()
+        local a = signature("Alice")
+        return a == signature("Bob") and a == signature("Carol") and a:find("Alice Name", 1, true) ~= nil and a:find("CarolNew", 1, true) ~= nil
+    end }, 90)
+    assertTrue(seen.all ~= nil and seen.all <= 30, "concurrent: all peers identical within 30s (got " .. tostring(seen.all) .. ")")
+    local tomb = recOf(c, "Bob").entries["entry-1-001"]
+    assertTrue(tomb ~= nil and tomb.deleted == true, "concurrent: tombstone persists")
+end
+
+-- 10. Idle means idle: converged peers exchange only periodic discovery.
+do
+    local c = bootRaid({ "Alice", "Bob", "Carol" }, raidDb(2, 20))
+    runSteps(900)
+    wireReset()
+    local ui = 0
+    for _, n in ipairs({ "Bob" }) do actAs(n); c[n].RaidSignup.RegisterUIListener(function() ui = ui + 1 end) end
+    runSteps(3000) -- 300s idle
+    assertEq(wireStats.kinds["GG_VIEW"] or 0, 0, "idle: no VIEW traffic")
+    assertEq(wireStats.kinds["GG_BODY"] or 0, 0, "idle: no BODY traffic")
+    assertTrue(wireStats.msgs <= 12, "idle: only discovery messages (" .. wireStats.msgs .. ")")
+    assertEq(ui, 0, "idle: no UI notifications")
+    for _, n in ipairs({ "Alice", "Bob", "Carol" }) do assertTrue(engineIdle(c[n]), "idle: " .. n .. " has no active pull") end
+end
+
+-- 11. Mass login does not amplify discovery (first-contact reply is rate limited).
+do
+    local c = bootRaid({ "Alice", "Bob", "Carol", "Dave" }, raidDb(1, 3))
+    runSteps(600)
+    wireReset()
+    for _, n in ipairs({ "Alice", "Bob", "Carol", "Dave" }) do
+        actAs(n)
+        local old = deepCopy(c[n].RaidSignup.GetRoot())
+        world.clients[n] = nil
+        local fresh = makeClient(n)
+        stubOfficer(fresh)
+        fresh.RaidSignup:Initialize({ raidSignup = old })
+        c[n] = fresh
+    end
+    runSteps(600) -- 60s
+    local discs = wireStats.kinds["GG_DISC"] or 0
+    assertTrue(discs <= 4 * 4, "mass login: discovery bounded (" .. discs .. " in 60s for 4 clients)")
+end
+
+-- 12. Engine: aborting a pull releases the serving peer's single served slot.
+do
+    local c = bootRaid({ "Alice", "Bob" }, raidDb(1, 40))
+    runSteps(600)
+    actAs("Alice")
+    c.Alice.RaidSignup:RenamePlan("plan-1", "Abort Night")
+    local bobPull = false
+    for _ = 1, 80 do
+        runSteps(1)
+        actAs("Bob")
+        local pull = c.Bob.GuildGossip._engine.outPull
+        if pull and pull.phase ~= "wait_view" and pull.peer == "Alice-Garona" then bobPull = true; break end
+    end
+    assertTrue(bobPull, "abort: Bob's pull reached a post-VIEW phase while Alice served it")
+    actAs("Alice")
+    local servedBefore = c.Alice.GuildGossip._engine.inPull
+    assertTrue(servedBefore ~= nil and servedBefore.peer == "Bob-Garona", "abort: Alice is serving Bob before the abort")
+    actAs("Bob")
+    local entry = c.Bob.GuildGossip.GetProvider("sf.raidsignup.roster")
+    c.Bob.GuildGossip.BumpIndexEpoch(entry.index) -- same invalidation a replaced record triggers
+    runSteps(30)
+    actAs("Alice")
+    local served = c.Alice.GuildGossip._engine.inPull
+    assertTrue(served == nil or served.peer ~= "Bob-Garona" or served.viewId ~= servedBefore.viewId,
+        "abort: Alice's served slot is released within 3s of Bob's abort (main holds it ~120s)")
+end
+
+-- 13. Exact incident with the page CLOSED on one peer (no UI listener) and open
+-- on the other: no manual action, no re-edit, and opening the page later shows
+-- the saved data.
+do
+    local c = bootRaid({ "Alice", "Bob", "Carol" }, raidDb(1, 0))
+    local carolUi = 0
+    actAs("Carol")
+    c.Carol.RaidSignup.RegisterUIListener(function() carolUi = carolUi + 1 end)
+    runSteps(600)
+    actAs("Alice")
+    c.Alice.RaidSignup:RenamePlan("plan-1", "Closed Page Night")
+    local _, _, eid = c.Alice.RaidSignup:UpsertEntry({ planId = "plan-1", nickname = "Newbie", mainClass = "MAGE", mainSpec = 62 })
+    local preds = {}
+    for _, n in ipairs({ "Bob", "Carol" }) do
+        preds[n] = function() return planNameOf(c, n, "plan-1") == "Closed Page Night" and liveEntry(c, n, eid) end
+    end
+    local seen = trackSeen(preds, 60)
+    assertTrue(seen.Bob ~= nil and seen.Bob <= 15, "closed page: Bob (no listener) converges within 15s (got " .. tostring(seen.Bob) .. ")")
+    assertTrue(seen.Carol ~= nil and seen.Carol <= 15, "closed page: Carol (page open) converges within 15s")
+    assertTrue(carolUi >= 1, "closed page: open page notified")
+    -- Opening the page later registers a listener and reads durable state: nothing to re-fetch.
+    actAs("Bob")
+    local lateUi = 0
+    c.Bob.RaidSignup.RegisterUIListener(function() lateUi = lateUi + 1 end)
+    assertEq(planNameOf(c, "Bob", "plan-1"), "Closed Page Night", "closed page: rename present when page opens")
+    assertTrue(liveEntry(c, "Bob", eid), "closed page: added member present when page opens")
+end
+
+-- 14. Reload before first sync: a peer reloads (saved state only) after the
+-- change was announced and catches up with no manual action.
+do
+    local c = bootRaid({ "Alice", "Bob" }, raidDb(1, 0))
+    runSteps(600)
+    actAs("Alice")
+    c.Alice.RaidSignup:RenamePlan("plan-1", "Reload Night")
+    local _, _, eid = c.Alice.RaidSignup:UpsertEntry({ planId = "plan-1", nickname = "Newbie", mainClass = "MAGE", mainSpec = 62 })
+    actAs("Bob")
+    local persisted = deepCopy(c.Bob.RaidSignup.GetRoot())
+    world.clients.Bob = nil
+    local B2 = makeClient("Bob")
+    stubOfficer(B2)
+    B2.RaidSignup:Initialize({ raidSignup = persisted })
+    c.Bob = B2
+    local seen = trackSeen({ Bob = function()
+        return planNameOf(c, "Bob", "plan-1") == "Reload Night" and liveEntry(c, "Bob", eid)
+    end }, 120)
+    assertTrue(seen.Bob ~= nil and seen.Bob <= 30, "reload: Bob converges within 30s of reload (got " .. tostring(seen.Bob) .. ")")
+    -- Deletion persists across a second reload and a member relay.
+    actAs("Alice")
+    c.Alice.RaidSignup:DeleteEntry(eid)
+    local gone = trackSeen({ Bob = function() return not liveEntry(c, "Bob", eid) end }, 60)
+    assertTrue(gone.Bob ~= nil and gone.Bob <= 15, "reload: deletion reaches the reloaded peer")
+    actAs("Bob")
+    local persisted2 = deepCopy(c.Bob.RaidSignup.GetRoot())
+    world.clients.Bob = nil
+    local B3 = makeClient("Bob")
+    stubOfficer(B3)
+    B3.RaidSignup:Initialize({ raidSignup = persisted2 })
+    c.Bob = B3
+    runSteps(900)
+    assertTrue(not liveEntry(c, "Bob", eid), "reload: deleted entry is not resurrected after reload and later sync")
+    assertTrue(not liveEntry(c, "Alice", eid), "reload: deleted entry stays deleted on the author")
+end
+
+-- 15. Retry: VIEW replies are lost in transit for 20s (peer answered, requester
+-- never saw it). The requester retries on the short wait_view bound instead of
+-- idling for the long page timeout, and no pull slot stays held.
+do
+    local c = bootRaid({ "Alice", "Bob" }, raidDb(1, 0))
+    runSteps(600)
+    local dropped = 0
+    local dropUntil = world.time + 20
+    wireStats.drop = function(m, kind)
+        if kind == "GG_VIEW" and m.sender == "Alice-Garona" and world.time < dropUntil then
+            dropped = dropped + 1
+            return true
+        end
+        return false
+    end
+    actAs("Alice")
+    c.Alice.RaidSignup:RenamePlan("plan-1", "Retry Night")
+    local _, _, eid = c.Alice.RaidSignup:UpsertEntry({ planId = "plan-1", nickname = "Newbie", mainClass = "MAGE", mainSpec = 62 })
+    local seen = trackSeen({ Bob = function()
+        return planNameOf(c, "Bob", "plan-1") == "Retry Night" and liveEntry(c, "Bob", eid)
+    end }, 120)
+    wireStats.drop = nil
+    assertTrue(dropped >= 1, "retry: at least one VIEW reply was dropped")
+    assertTrue(seen.Bob ~= nil and seen.Bob <= 60, "retry: Bob converges within 60s despite a lost VIEW reply (got " .. tostring(seen.Bob) .. ")")
+    runSteps(200)
+    for _, n in ipairs({ "Alice", "Bob" }) do
+        assertTrue(engineIdle(c[n]), "retry: " .. n .. " holds no pull slot afterwards")
+    end
+end
+
+-- 16. Abort because the local provider was removed mid-pull: the teardown ACK
+-- must still reach the serving peer (it is not gated on the removed provider's
+-- eligibility), so the server's single served slot is released promptly.
+do
+    local c = bootRaid({ "Alice", "Bob" }, raidDb(1, 40))
+    actAs("Bob")
+    c.Bob.GuildGossip:EnableSynthetic({ id = "sf.synthetic.keepalive", instanceKey = "keep-b" }) -- keeps Bob's engine active
+    runSteps(600)
+    actAs("Alice")
+    c.Alice.RaidSignup:RenamePlan("plan-1", "Removed Provider Night")
+    local reached = false
+    for _ = 1, 80 do
+        runSteps(1)
+        actAs("Bob")
+        local pull = c.Bob.GuildGossip._engine.outPull
+        if pull and pull.phase ~= "wait_view" and pull.peer == "Alice-Garona" then reached = true; break end
+    end
+    assertTrue(reached, "provider removal: Bob's pull reached a post-VIEW phase")
+    actAs("Alice")
+    local before = c.Alice.GuildGossip._engine.inPull
+    assertTrue(before ~= nil and before.peer == "Bob-Garona", "provider removal: Alice is serving Bob")
+    actAs("Bob")
+    local ackBefore = wireStats.kinds["GG_ACK"] or 0
+    c.Bob.GuildGossip.UnregisterProvider("sf.raidsignup.roster")
+    runSteps(30)
+    assertTrue((wireStats.kinds["GG_ACK"] or 0) - ackBefore <= 2,
+        "provider removal: teardown ACKs bounded (" .. ((wireStats.kinds["GG_ACK"] or 0) - ackBefore) .. ")")
+    actAs("Alice")
+    local after = c.Alice.GuildGossip._engine.inPull
+    assertTrue(after == nil or after.peer ~= "Bob-Garona" or after.viewId ~= before.viewId,
+        "provider removal: Alice's served slot is released within 3s (main holds it ~120s)")
+end
+
+-- 17. Teardown ACK route keeps the transport gates: same-guild target, known
+-- online, guild ready, unchanged send generation; and it is bounded to one ACK
+-- per closed pull even when the provider is gone.
+do
+    local c = bootRaid({ "Alice", "Bob" }, raidDb(1, 5))
+    actAs("Bob")
+    c.Bob.GuildGossip:EnableSynthetic({ id = "sf.synthetic.keepalive", instanceKey = "keep-b" })
+    runSteps(600)
+    actAs("Bob")
+    local GG = c.Bob.GuildGossip
+    -- Non-member and offline targets are refused at admission (same-guild gate unchanged).
+    local okNon, errNon = GG.SendGossip(GG.MSG.ACK, { viewId = "x", done = true, providerId = "sf.raidsignup.roster" },
+        "WHISPER", "Mallory-Garona", { ignoreStreamBusy = true, controlAck = true })
+    assertTrue(okNon == false and errNon == "target_not_member", "teardown ACK: non-guild target refused (" .. tostring(errNon) .. ")")
+    setOnlineFlag("Alice", false)
+    actAs("Bob")
+    local okOff, errOff = GG.SendGossip(GG.MSG.ACK, { viewId = "x", done = true, providerId = "sf.raidsignup.roster" },
+        "WHISPER", "Alice-Garona", { ignoreStreamBusy = true, controlAck = true })
+    assertTrue(okOff == false and errOff == "target_offline", "teardown ACK: offline target refused (" .. tostring(errOff) .. ")")
+    setOnlineFlag("Alice", true)
+    runSteps(50)
+    -- A queued teardown ACK is dropped if the send generation changes before it drains.
+    actAs("Bob")
+    local before = wireStats.kinds["GG_ACK"] or 0
+    local sent = GG.SendGossip(GG.MSG.ACK, { viewId = "gen-test", done = true, providerId = "sf.raidsignup.roster" },
+        "WHISPER", "Alice-Garona", { ignoreStreamBusy = true, controlAck = true })
+    assertTrue(sent == true, "teardown ACK: accepted for queueing while healthy")
+    c.Bob.GuildGossip._engine.generation = (c.Bob.GuildGossip._engine.generation or 0) + 1
+    runSteps(30)
+    local after = wireStats.kinds["GG_ACK"] or 0
+    assertEq(after - before, 0, "teardown ACK: queued ACK dropped after generation change")
+end
+
 io.stdout:write(string.format("%d passed, %d failed\n", passes, failures))
 if failures > 0 then
     os.exit(1)

@@ -189,7 +189,16 @@ local function makeAceComm()
     local AceComm = { embeds = {}, multipart_spool = {}, callbacks_by_prefix = {} }
     function AceComm:Embed(target)
         target.SendCommMessage = function(self, prefix, text, distribution, targetName, prio, callbackFn, callbackArg)
-            return AceComm:SendCommMessage(prefix, text, distribution, targetName, prio, callbackFn, callbackArg)
+            -- Attribute the wire sender to the Comm instance that sends (as the
+            -- real client does), not to whichever client a shared timer or the
+            -- test body last selected via world._unitName.
+            local prev = world._sendAs
+            if type(self) == "table" and self._simClientName then
+                world._sendAs = self._simClientName .. "-Garona"
+            end
+            local r = AceComm:SendCommMessage(prefix, text, distribution, targetName, prio, callbackFn, callbackArg)
+            world._sendAs = prev
+            return r
         end
         target.RegisterComm = function(self, prefix, method)
             return AceComm:RegisterComm(self, prefix, method)
@@ -272,6 +281,7 @@ local function makeClient(name)
     for _, path in ipairs(MODULES) do
         assert(loadfile(path))("SpectrumFederation", SF)
     end
+    SF.LootHelperComm._simClientName = name
     SF.LootHelperComm:Init()
     -- Register before provider activation so GuildRoster auto-settle can see us.
     world.clients[name] = SF

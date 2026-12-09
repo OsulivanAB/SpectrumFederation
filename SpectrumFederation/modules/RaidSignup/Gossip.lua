@@ -84,6 +84,47 @@ local function HashParts(...)
     return string.format("%08x", g.Hash32(table.concat({ ... }, "\0")))
 end
 
+-- Opt-in diagnostic trace (#498): bounded ring, only recorded while SF.Debug is
+-- enabled, hashed record ids and version numbers only (never names or notes).
+-- Separate from durable state: nothing here drives recovery.
+local TRACE_MAX = 64
+local traceRing = {}
+local traceHead = 0
+local traceCount = 0
+
+function RS.Trace(kind, recordId, ver, detail)
+    if not (SF.Debug and SF.Debug.IsEnabled and SF.Debug:IsEnabled()) then
+        return
+    end
+    traceHead = (traceHead % TRACE_MAX) + 1
+    traceRing[traceHead] = {
+        at = (GetServerTime and GetServerTime()) or 0,
+        kind = tostring(kind),
+        id = recordId ~= nil and HashParts(tostring(recordId)) or nil,
+        n = type(ver) == "table" and tonumber(ver.n) or nil,
+        detail = detail ~= nil and tostring(detail) or nil,
+    }
+    if traceCount < TRACE_MAX then
+        traceCount = traceCount + 1
+    end
+end
+
+--- Oldest-first copy of the trace ring.
+function RS.GetTrace()
+    local out = {}
+    local first = traceCount < TRACE_MAX and 1 or (traceHead % TRACE_MAX) + 1
+    for i = 0, traceCount - 1 do
+        out[#out + 1] = traceRing[((first + i - 1) % TRACE_MAX) + 1]
+    end
+    return out
+end
+
+function RS.ClearTrace()
+    traceRing = {}
+    traceHead = 0
+    traceCount = 0
+end
+
 local function PlanVersionFp(plan)
     return HashParts(
         tostring(plan.planId or ""),
@@ -158,20 +199,36 @@ function RS.RecordWithinGossipCap(record)
     return true
 end
 
+--- Rebuild the export snapshot from durable state.
+-- Returns true when a previously exported record was replaced (new versionFp) or
+-- disappeared. Pure appends return false: the Guild Gossip index appends in
+-- place and in-flight views keep their fixed finish line, so only replacement
+-- needs the physical index epoch bumped. Bumping on every append aborted the
+-- local node's own pulls (provider_gone) once per applied page.
 local function RebuildExportIndex()
     exportRebuildCount = exportRebuildCount + 1
+    local previous = exportState.byId
     exportState.order = {}
     exportState.byId = {}
     exportState.enumPos = nil
     local guildKey = CurrentGuildKey()
     exportState.guildKey = guildKey
     exportDirty = false
+    local function replacedSince()
+        for id, old in pairs(previous or {}) do
+            local now = exportState.byId[id]
+            if not now or now.versionFp ~= old.versionFp then
+                return true
+            end
+        end
+        return false
+    end
     if not guildKey then
-        return
+        return replacedSince()
     end
     local record = select(1, RS:EnsureGuildRecord(guildKey))
     if not record then
-        return
+        return replacedSince()
     end
 
     local plans = {}
@@ -207,6 +264,7 @@ local function RebuildExportIndex()
             exportState.byId[wire.id] = wire
         end
     end
+    return replacedSince()
 end
 
 local function ProviderEntry()
@@ -237,15 +295,11 @@ local function EnsureExportFresh()
     if not exportDirty then
         return false
     end
-    local needBump = exportDirtyNeedsBump
-    RebuildExportIndex()
-    if needBump then
-        exportDirtyNeedsBump = false
+    exportDirtyNeedsBump = false
+    if RebuildExportIndex() then
         if BumpPhysicalIndex(nil) then
             exportBumpCount = exportBumpCount + 1
         end
-    else
-        exportDirtyNeedsBump = false
     end
     return true
 end
@@ -412,6 +466,9 @@ local function ValidateAndApply(record, ctx)
         status, detail = RS.MergeEntry(guildRec, entry, { remote = true })
     end
 
+    local traced = kind == "raidsignup-plan" and body.plan or body.entry
+    RS.Trace("apply:" .. (kind == "raidsignup-plan" and "plan" or "entry"), record.id, type(traced) == "table" and traced.ver or nil,
+        tostring(status) .. "/" .. tostring(detail))
     if status == "accepted" then
         if RS.NotifyLocalDurableChange then
             RS.NotifyLocalDurableChange("remote")
@@ -494,6 +551,7 @@ function RS.NotifyUI(reason)
     if #uiListeners == 0 then
         return
     end
+    RS.Trace("ui", nil, nil, reason)
     if uiNotifying then
         uiNotifyQueuedReason = reason
         uiNotifyQueued = true
@@ -524,12 +582,13 @@ function RS.NotifyLocalDurableChange(reason)
         else
             exportDirty = false
             exportDirtyNeedsBump = false
-            RebuildExportIndex()
-            if exportState.guildKey ~= guildKey or reason == "local" then
+            if RebuildExportIndex() then
                 if BumpPhysicalIndex(nil) then
                     exportBumpCount = exportBumpCount + 1
+                    RS.Trace("index_bump", nil, nil, "local_replace")
                 end
             end
+            RS.Trace("announce", nil, nil, "local")
             local g = Gossip()
             if g and g.NotifyProviderChanged then
                 g.NotifyProviderChanged(RS.PROVIDER_ID)
