@@ -1110,6 +1110,41 @@ do
     assertEq(dave.selectedPlanId, "plan-2", "sheet delete: selection falls back")
 end
 
+-- Rollback coexistence (Devin r4860824405): a save that holds a deletion marker
+-- AND the stale sheet, rows and selection (an older build ignored the marker and
+-- re-synced them) is reconciled once on load, before UI/export read it.
+do
+    local seed = raidDb(2, 3)
+    local rec = seed.raidSignup.guilds["club:42"]
+    rec.deletedPlans = { ["plan-1"] = true }      -- marker coexists with stale payloads
+    rec.selectedPlanId = "plan-1"
+    local c = bootRaid({ "Alice" }, seed)
+    actAs("Alice")
+    local RSm = c.Alice.RaidSignup
+    local plans = RSm:GetSortedPlans(true)
+    local ids = {}
+    for _, p in ipairs(plans) do ids[#ids + 1] = p.planId end
+    assertEq(table.concat(ids, ","), "plan-2", "rollback: stale deleted sheet hidden on reopen")
+    assertEq(#RSm:GetSortedEntries("plan-1"), 0, "rollback: stale rows of deleted sheet purged")
+    assertEq(RSm:GetSelectedPlanId(), "plan-2", "rollback: selection falls back off the deleted sheet")
+    assertEq(#RSm:GetSortedEntries("plan-2"), 3, "rollback: unrelated sheet and rows preserved")
+    assertEq(raidGuild(c.Alice).deletedPlans["plan-1"], true, "rollback: marker kept")
+    -- Confirming deletion again must not report a stale no-op: nothing left to purge.
+    c.Alice.GuildGossip.RefreshGuildState()
+    runSteps(60)
+    assertEq(table.concat({RSm:DeletePlan("plan-1")}, ":"), "duplicate:plan_deleted", "rollback: repeat delete is an idempotent duplicate")
+    -- A marker plus a stale copy that appears at runtime is purged by the idempotent path.
+    local g = raidGuild(c.Alice)
+    g.plans["plan-1"] = { planId = "plan-1", name = "Back", archived = false, createdBy = "Player-1-Alice",
+        ver = { n = 1, w = "aaaaaaaaaaaaaaaaaaaaaaaa" }, at = 900, createdAt = 901 }
+    g.entries["entry-1-x"] = { entryId = "entry-1-x", planId = "plan-1", nickname = "X", mainClass = "MAGE",
+        mainSpec = 62, notes = "", creatorGuid = "Player-1-Alice", ver = { n = 1, w = "b" }, at = 1 }
+    assertEq(RSm.ApplyPlanDeletion(g, "plan-1"), "accepted", "rollback: marker + stale copy purges and reports accepted")
+    assertEq(g.plans["plan-1"], nil, "rollback: stale sheet removed")
+    assertEq(g.entries["entry-1-x"], nil, "rollback: stale row removed")
+    assertEq(RSm.ApplyPlanDeletion(g, "plan-1"), "duplicate", "rollback: second apply is duplicate")
+end
+
 -- 7. A peer that vanished but is still listed online must not stall healthy peers.
 do
     math.randomseed(1) -- deterministic peer rotation (main: 383s with this seed)

@@ -314,6 +314,11 @@ The page records the entry version a row editor / alt picker was opened against 
 
 - Whole-record last-writer-wins: two people changing *different fields* of the same signup concurrently keep only the winning record's fields. Only a still-open stale edit that sees the conflicting update gets the conflict message above; an already-committed losing edit is simply superseded. Field-level merge is a separate design.
 - The 512-entry cap (`MAX_ENTRIES`) counts entry tombstones on retained sheets and there is no entry-level tombstone compaction; a very long-lived guild could hit it. Compaction needs its own protocol design.
+- A member who relayed an officer's sheet deletion is ignored as a delete source (`officer_relay_required`) until a different announcement identity or officer relay appears. If that member is promoted without `/reload`, a late peer that already pulled from them reconsiders after the next Raid Signup change by anyone, a reload, an officer coming online, or periodic re-discovery (about 10 minutes in the simulated harness, not a Retail measurement). An event-driven fix needs a rank-transition hook in the shared Guild Gossip roster adapter and is deferred.
+
+### Saved deletion markers and older builds
+
+A build that predates sheet deletion ignores `deletedPlans`, so a save can hold both a marker and re-synced stale sheet rows and selection. `EnsureGuildRecord` reconciles each guild record once per session (bounded by `MAX_PLANS` markers and `MAX_ENTRIES` rows) before UI or export reads it, and `RS.ApplyPlanDeletion` purges stale payloads when a marker already exists (`accepted` if something was removed, `duplicate` otherwise). Unrelated sheets are untouched.
 
 ## Saved schema (`schemaVersion = 1`)
 

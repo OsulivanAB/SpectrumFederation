@@ -483,6 +483,7 @@ function RS:EnsureGuildRecord(guildKey)
         if type(rec.entries) ~= "table" then rec.entries = {} end
         if type(rec.deletedPlans) ~= "table" then rec.deletedPlans = {} end
     end
+    RS.ReconcileDeletedPlans(rec)
     return rec, root, nil
 end
 
@@ -603,13 +604,44 @@ function RS.IsPlanDeleted(record, planId)
     return type(record.deletedPlans) == "table" and record.deletedPlans[planId] == true
 end
 
+-- Remove a deleted sheet's payloads (plan, rows) and any selection of it.
+-- Idempotent; returns true when anything was removed.
+local function PurgeDeletedPlan(record, planId)
+    local purged = false
+    if type(record.plans) == "table" and record.plans[planId] ~= nil then
+        record.plans[planId] = nil
+        purged = true
+    end
+    if type(record.entries) == "table" then
+        local removed = {}
+        for entryId, entry in pairs(record.entries) do
+            if type(entry) == "table" and entry.planId == planId then
+                removed[#removed + 1] = entryId
+            end
+        end
+        for i = 1, #removed do record.entries[removed[i]] = nil end
+        purged = purged or #removed > 0
+    end
+    if record.selectedPlanId == planId then
+        record.selectedPlanId = RS.PickDefaultPlanId(record)
+        purged = true
+    end
+    return purged
+end
+
 -- Admission callers must verify officer authority before applying this marker.
 -- It contains only the immutable plan ID; repeated deletions are identical.
+-- A marker that coexists with stale payloads (e.g. a build that ignored it
+-- re-synced them) is honoured by purging them: accepted if anything was
+-- removed, duplicate otherwise.
 function RS.ApplyPlanDeletion(record, planId)
     if type(planId) ~= "string" or ClampString(planId, RS.MAX_ID) ~= planId then
         return "rejected", "malformed"
     end
     if RS.IsPlanDeleted(record, planId) then
+        if PurgeDeletedPlan(record, planId) then
+            return "accepted", "plan_deleted"
+        end
         return "duplicate", "plan_deleted"
     end
     record.deletedPlans = record.deletedPlans or {}
@@ -619,18 +651,25 @@ function RS.ApplyPlanDeletion(record, planId)
         return "rejected", "plans_overflow"
     end
     record.deletedPlans[planId] = true
-    record.plans[planId] = nil
-    local removed = {}
-    for entryId, entry in pairs(record.entries) do
-        if type(entry) == "table" and entry.planId == planId then
-            removed[#removed + 1] = entryId
-        end
-    end
-    for i = 1, #removed do record.entries[removed[i]] = nil end
-    if record.selectedPlanId == planId then
-        record.selectedPlanId = RS.PickDefaultPlanId(record)
-    end
+    PurgeDeletedPlan(record, planId)
     return "accepted", "plan_deleted"
+end
+
+-- One-time-per-session reconciliation of saved markers against saved plans,
+-- rows and selection (bounded by MAX_PLANS markers and MAX_ENTRIES rows).
+-- Run before any UI/export read of a guild record. Transient flag only; the
+-- saved record is not modified beyond the purge itself.
+local reconciledRecords = setmetatable({}, { __mode = "k" })
+function RS.ReconcileDeletedPlans(record)
+    if reconciledRecords[record] or type(record.deletedPlans) ~= "table" then
+        return false
+    end
+    reconciledRecords[record] = true
+    local any = false
+    for planId, deleted in pairs(record.deletedPlans) do
+        if deleted == true and PurgeDeletedPlan(record, planId) then any = true end
+    end
+    return any
 end
 
 function RS.MergePlan(record, plan, opts)
