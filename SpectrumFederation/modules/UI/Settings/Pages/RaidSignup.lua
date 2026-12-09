@@ -52,6 +52,7 @@ local session = {
 	view = "signup", -- "signup" | "manage" (manage is officer-only)
 	newPlanName = "",
 	renamePlanName = "",
+	lastNotifiedSelection = nil,
 	-- Default-selection state for the page-opening boundary (session-only).
 	openDefaultPending = false,
 	visitExplicitSelection = false,
@@ -229,6 +230,43 @@ local function DiscardEphemeral()
 	session.renamePlanName = ""
 end
 
+-- Version an in-progress edit was opened against; commits send it as
+-- expectedVer so a draft can never overwrite a newer remote version.
+local function BaseVerFor(wrap, entry)
+	return (wrap and wrap.baseVer) or (entry and entry.ver)
+end
+
+-- Revalidate in-progress row edit / alt picker after a durable change.
+-- Unrelated changes keep them (typed text and focus survive); an edit ends
+-- when its row was deleted, the sheet went inactive, edit authority was
+-- lost, or the row itself changed under it (UI status, no chat output).
+local function ReconcileEphemeral()
+	local rs = RS()
+	local wraps = { "editing", "altDraft" }
+	local caps = (session.editing or session.altDraft) and Caps() or nil
+	for i = 1, #wraps do
+		local key = wraps[i]
+		local wrap = session[key]
+		if wrap then
+			local entry, planOpen = nil, false
+			if rs then
+				entry, planOpen = rs:GetSelectedPlanEntry(wrap.entryId)
+			end
+			if not entry or not planOpen then
+				session[key] = nil
+			elseif not rs.CanEditEntry(caps, caps.actorGuid, entry) then
+				session[key] = nil
+				SetStatus(Loc("RAID_SIGNUP_ERR_EDIT_ACCESS_LOST",
+					"You can no longer edit that signup. Your edit was not applied."), "error")
+			elseif wrap.baseVer and rs.CompareVer(entry.ver, wrap.baseVer) ~= 0 then
+				session[key] = nil
+				SetStatus(Loc("RAID_SIGNUP_ERR_EDIT_CONFLICT",
+					"That signup was changed by someone else. Your edit was not applied; reopen the row to retry."), "error")
+			end
+		end
+	end
+end
+
 local function EnsureUIListener()
 	if uiHooked then
 		return
@@ -240,13 +278,6 @@ local function EnsureUIListener()
 	uiHooked = true
 	session.listenerCount = session.listenerCount + 1
 	rs.RegisterUIListener(function()
-		-- Remote/local durable changes: drop incomplete pickers so saved values win.
-		if session.editing then
-			session.editing = nil
-		end
-		if session.altDraft then
-			session.altDraft = nil
-		end
 		-- Guild data may arrive after the page opened: apply the opening
 		-- default once, unless the user already picked a sheet explicitly.
 		if session.openDefaultPending and not session.visitExplicitSelection then
@@ -254,16 +285,23 @@ local function EnsureUIListener()
 		end
 		-- A sheet that became inactive locks immediately: end any editing
 		-- state and discard unsaved drafts (saved entries stay untouched).
-		if not CurrentPlanOpen() then
+		local selectedId = CurrentSelectedId()
+		local selectionChanged = session.lastNotifiedSelection ~= selectedId
+		session.lastNotifiedSelection = selectedId
+		if selectionChanged or not CurrentPlanOpen() or (session.draft and session.draft.planId ~= selectedId) then
 			DiscardEphemeral()
 		end
-		QueueRefresh({ force = not HasTypingFocus() })
+		-- Keep an in-progress row edit / alt picker across unrelated changes;
+		-- end it only when its own row changed, vanished, or lost authority.
+		ReconcileEphemeral()
+		QueueRefresh({ force = selectionChanged or not HasTypingFocus() })
 	end)
 	local GO = SF.GuildOfficer
 	if GO and GO.RegisterUIListener and not officerHooked then
 		officerHooked = true
 		session.listenerCount = session.listenerCount + 1
 		GO.RegisterUIListener(function()
+			ReconcileEphemeral()
 			QueueRefresh()
 		end)
 	end
@@ -375,7 +413,7 @@ local function TryPersistAltDraft()
 		notes = entry.notes,
 		altClass = draft.classFile,
 		altSpec = draft.specId,
-	}, { expectedVer = entry.ver })
+	}, { expectedVer = BaseVerFor(wrap, entry) })
 	Report(status, reason)
 	if status == "accepted" then
 		session.altDraft = nil
@@ -419,7 +457,7 @@ local function TryPersistEdit()
 			fields.altClass = entry.altClass
 			fields.altSpec = entry.altSpec
 		end
-		local status, reason = rs:UpsertEntry(fields, { expectedVer = entry.ver })
+		local status, reason = rs:UpsertEntry(fields, { expectedVer = BaseVerFor(editing, entry) })
 		Report(status, reason)
 		if status == "accepted" then
 			session.editing = nil
@@ -442,7 +480,7 @@ local function TryPersistEdit()
 		notes = entry.notes,
 		altClass = draft.classFile,
 		altSpec = draft.specId,
-	}, { expectedVer = entry.ver })
+	}, { expectedVer = BaseVerFor(editing, entry) })
 	Report(status, reason)
 	if status == "accepted" then
 		session.editing = nil
@@ -1106,6 +1144,9 @@ ApplyDefaultSelection = function()
 		DiscardEphemeral()
 		mod:SelectPlan(defaultId)
 	end
+	-- Seed the notification baseline from the sheet now shown, so the first
+	-- unrelated update is not mistaken for a selection change.
+	session.lastNotifiedSelection = CurrentSelectedId()
 	return true
 end
 
@@ -1360,6 +1401,29 @@ local function SubmitCreatePlan(text)
 	end
 end
 
+local function ConfirmDeletePlan()
+	local mod, caps, plan = RS(), Caps(), CurrentSelectedPlan()
+	local dialogs = SF.SettingsUI and SF.SettingsUI.Dialogs
+	if session.view ~= VIEW_MANAGE or not mod or not caps.canManagePlans
+		or not plan or not dialogs or not dialogs.Confirm then
+		return
+	end
+	local options = {
+		expectedGuildKey = caps.guildKey,
+		expectedActorGuid = caps.actorGuid,
+		expectedHandleGeneration = caps.handleGeneration,
+		expectedVer = plan.ver,
+		requireSelected = true,
+	}
+	local message = Loc("RAID_SIGNUP_PLAN_DELETE_CONFIRM",
+		"Delete ‘%s’ and all its signups for everyone? This can’t be undone."):format(plan.name)
+	dialogs:Confirm(message, Loc("RAID_SIGNUP_PLAN_DELETE_ALL", "Delete for everyone"), function()
+		local status, reason = mod:DeletePlan(plan.planId, options)
+		if status == "accepted" then DiscardEphemeral() end
+		Report(status, reason)
+	end)
+end
+
 local function Definition()
 	return {
 		id = "raidSignupBoard",
@@ -1469,6 +1533,16 @@ local function Definition()
 							-- Usable for the selected sheet whether active or inactive.
 							return Caps().canManagePlans and CurrentSelectedPlan() ~= nil
 						end,
+					},
+					{
+						type = "button",
+						id = "raidSignupDeletePlan",
+						buttonText = Loc("RAID_SIGNUP_PLAN_DELETE_ALL", "Delete for everyone"),
+						width = 168,
+						visible = function()
+							return Caps().canManagePlans and CurrentSelectedId() ~= nil
+						end,
+						onClick = ConfirmDeletePlan,
 					},
 				},
 			},
@@ -2317,6 +2391,7 @@ PaintEntries = function(host, planId, planOpen, caps)
 				session.altDraft = nil
 				session.editing = {
 					entryId = entry.entryId,
+					baseVer = entry.ver,
 					slot = "main",
 					draft = {
 						nickname = entry.nickname,
@@ -2343,6 +2418,7 @@ PaintEntries = function(host, planId, planOpen, caps)
 					session.altDraft = nil
 					session.editing = {
 						entryId = entry.entryId,
+						baseVer = entry.ver,
 						slot = "alt",
 						draft = {
 							classFile = nil,
@@ -2378,6 +2454,7 @@ PaintEntries = function(host, planId, planOpen, caps)
 					session.editing = nil
 					session.altDraft = {
 						entryId = entry.entryId,
+						baseVer = entry.ver,
 						draft = RS().MakeAltDraft(entry),
 					}
 					QueueRefresh({ force = true })
@@ -3201,6 +3278,7 @@ function Page._ResetSessionForTests()
 	session.view = VIEW_SIGNUP
 	session.newPlanName = ""
 	session.renamePlanName = ""
+	session.lastNotifiedSelection = nil
 	session.openDefaultPending = false
 	session.visitExplicitSelection = false
 	session.noActiveNotice = false
@@ -3310,6 +3388,18 @@ end
 
 function Page._GetAltDraftForTests()
 	return session.altDraft
+end
+
+function Page._TryPersistEditForTests()
+	return TryPersistEdit()
+end
+
+function Page._ReconcileForTests()
+	return ReconcileEphemeral()
+end
+
+function Page._GetStatusForTests()
+	return session.status, session.statusKind
 end
 
 function Page._SetAltDraftForTests(altDraft)

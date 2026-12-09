@@ -136,6 +136,14 @@ Locked architecture is unchanged: C1/D1, uncompressed `B64CBOR`, raid independen
 
 Providers maintain a 64-bucket read index. A pull captures per-bucket end markers (last sequence, count, fingerprint). Manifests seek `afterSeq < seq ≤ endSeq` with direct position lookup. Appends update the live index and set one follow-up dirty flag; they do not restart the current pass or force a full history re-list. Bookmarks are scoped by peer/provider/scope/bucket and invalidated on epoch/scope/eligibility changes.
 
+## Pull abort/restart notification and first-contact reply (#498)
+
+- An aborted outgoing pull (`provider_gone`, `provider_ineligible`, `provider_removed`, `provider_limit`, `body_cursor_invalid`, `peer_unauthorized`, `stale_gen`, `invalidated`, `exhausted`) sends the existing `ACK{done}` so the serving peer releases its slot. A served pull closed by an invalidation (`index_epoch_changed`, `stale_provider_view`, `capture_invalidated`, `body_unsettled`, `export_filter_failed`, `offer_admission_failed`, `submission_failed`) sends `ACK{busy}` so the requester restarts. Both use `controlAck`: they are not cancelled with provider-scoped queued pages and are not gated on the (possibly just removed) provider's eligibility at queue drain.
+- A receive-queue drop of a response from the active peer schedules the existing bounded outgoing retry.
+- `wait_view` uses `VIEW_RESPONSE_TIMEOUT_SEC` / `VIEW_RESPONSE_RETRY_MAX`.
+- First DISC from a peer (or a changed per-load source token) arms one jittered reply DISC through the change debounce, limited by `NEW_PEER_REPLY_MIN_SEC`.
+- Providers should bump the index epoch only when an already-exported record is replaced or removed; an append must not cancel in-flight pulls.
+
 ## Retail smoke test (human)
 
 Automated tests do **not** replace Retail QA.

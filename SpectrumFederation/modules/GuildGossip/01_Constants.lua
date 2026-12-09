@@ -28,6 +28,11 @@ GG.ACE_PRIO = "BULK"
 -- C1
 GG.BUCKET_COUNT = 64
 GG.VIEW_IDLE_TIMEOUT_SEC = 120
+-- A live peer answers a VIEW request (offer or busy) promptly. A peer that
+-- vanished (reload/logout before the roster notices) would otherwise hold the
+-- single outgoing pull slot for VIEW_IDLE_TIMEOUT_SEC per attempt.
+GG.VIEW_RESPONSE_TIMEOUT_SEC = 15
+GG.VIEW_RESPONSE_RETRY_MAX = 1
 GG.PAGE_RETRY_MAX = 2
 GG.PAGE_RETRY_BACKOFF = { 5, 15 }
 GG.POST_EXHAUSTION_COOLDOWN_SEC = 60
@@ -78,6 +83,13 @@ GG.MAX_RECV_QUEUE_BYTES = 16384
 
 GG.CHANGE_DEBOUNCE_SEC = 2
 GG.CHANGE_DEBOUNCE_MAX_SEC = 5
+
+-- First contact with a compatible peer (login, reload, roster return) is
+-- answered with one jittered discovery so the newcomer learns our state
+-- without waiting for the next periodic announcement. Rate limited per client
+-- so a mass login costs at most one discovery per client per window.
+GG.NEW_PEER_REPLY_JITTER = { 1, 4 }
+GG.NEW_PEER_REPLY_MIN_SEC = 30
 
 GG.DISCOVERY_INITIAL_JITTER = { 3, 10 }
 GG.DISCOVERY_INTERVAL = { 120, 180 }

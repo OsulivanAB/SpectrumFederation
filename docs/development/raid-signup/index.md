@@ -38,7 +38,19 @@ Transport dependency: Guild Gossip ([#378](https://github.com/OsulivanAB/Spectru
   never changes another's. Newly created sheets start active and become
   selected for their creator. There is no second persisted active flag and no
   guild-wide `activePlanId`.
-- Deletions use versioned tombstones. There is no restore: live never overwrites a
+- Officers can select an active or inactive sheet on **Manage** and choose
+  **Delete for everyone**. The confirmation names the sheet and makes clear
+  it cannot be undone. Confirmation rechecks current guild, actor, sheet
+  selection, revision and officer permission. There is no personal hide.
+- Sheet deletion removes its signup payloads and keeps a compact, irreversible
+  per-guild sheet ID marker. It wins over delayed copies of the sheet and its
+  rows, regardless of revision or delivery order. On the existing Guild
+  Gossip provider, only a verified same-guild officer can supply the marker
+  to another client; a different informed officer can relay it. An updated
+  late client that missed the deletion can still see the old sheet until it
+  syncs with an informed officer. Older addon versions ignore the new record
+  and should be upgraded before relying on deletion.
+- Entry deletions use versioned tombstones. There is no restore: live never overwrites a
   tombstone, and an authorized incoming tombstone wins over live for the same entry even
   when its `(n, w)` tuple is equal or lower. New Add Row uses new IDs.
 - `planId` is immutable for an existing `entryId` (no move). `MergeEntry` rejects
@@ -50,8 +62,8 @@ Transport dependency: Guild Gossip ([#378](https://github.com/OsulivanAB/Spectru
   `MAX_ENTRIES_PER_PLAN`. Deleting an already-retained live entry at capacity remains
   allowed. Remote revisions must stay advanceable (`n < MAX_REV`) and within
   `MAX_REV_CATCHUP` of the local revision.
-- `MAX_PLANS = 32` is a lifetime creation cap that includes inactive history. There is no
-  automatic plan deletion/compaction; overflow returns `plans_overflow`. Revisit
+- `MAX_PLANS = 32` is a lifetime creation cap that includes inactive sheets and deleted sheet
+  IDs. Deleting a sheet keeps its lifetime slot; overflow returns `plans_overflow`. Revisit
   reclamation only when real usage approaches the cap or the owner requests it.
 - Coverage summary uses ability/utility category icons (not class-icon stand-ins) with
   greyed missing state; the selected main-spec icon sits next to the nickname (notes do
@@ -191,6 +203,123 @@ Local mutation permissions are unchanged. Members create entries and edit/delete
 
 The wire schema remains `1`, so no SavedVariables or record migration is required. Mixed-version behavior is asymmetric: updated clients accept member relays, while older clients keep the previous creator/officer admission gates and may reject an ordinary member's relay of someone else's newer or previously unseen record until they receive it from the author or an officer.
 
+## Sync pipeline and recovery (#498)
+
+Raid Signup replication is a Guild Gossip provider (`sf.raidsignup.roster`); there is no second transport.
+
+| Stage | Owner | Notes |
+| --- | --- | --- |
+| Durable commit | `RaidSignup/State.lua` / `Operations.lua` | Saved record gets `ver = {n, w}` before anything is announced. Rename = plan record; add = entry record; each is its own version. |
+| Announce | `RaidSignup/Gossip.lua` -> `NotifyLocalDurableChange` -> engine change debounce | One coalesced DISC (2-5 s debounce). An *append* does not bump the index epoch; only a replaced/removed exported record does. |
+| Pull | Guild Gossip VIEW / MANIFEST / BODY / ACK | Compact digest + missing-delta; one outgoing and one served pull per client. |
+| Admission | `ValidateAndApply` | Sender must be a same-guild member; version ordering, tombstone finality, `creatorGuid` immutability and per-record validation are unchanged. |
+| Persist + UI | Apply -> SavedVariables -> `NotifyUI` | The Settings page registers its listener once and coalesces refreshes. |
+
+### Root causes fixed
+
+1. **Orphaned pulls hold the peer slot.** An aborted or invalidated pull closed locally without telling the other side, so the requester waited for a long idle timeout and the server kept a slot held. Aborts now send the existing `ACK{done}` and restarts send the existing `ACK{busy}` (`controlAck`, so provider-scoped queue cancellation cannot swallow them). No wire-format change.
+2. **Per-append epoch bump livelock.** Every local append bumped the physical index epoch, killing the node's own in-flight served pull, so a busy officer starved catch-up. Only replaced/removed records bump now.
+3. **Locally dropped responses.** A reply dropped by the receive queue/byte cap is now retried on the existing bounded backoff instead of idling to the full timeout.
+4. **Waiting for a VIEW that never comes** (peer offline/ghost) uses a short `VIEW_RESPONSE_TIMEOUT_SEC` and `VIEW_RESPONSE_RETRY_MAX`.
+5. **One-directional first contact.** A DISC from a never-seen peer (or a peer whose per-load source token changed, i.e. reload) now schedules one jittered reply DISC through the existing change debounce, rate-limited (`NEW_PEER_REPLY_MIN_SEC`). It is not a periodic broadcast.
+
+Remaining bound: a peer that misses the announcement entirely (dropped DISC) recovers on the periodic DISC (120-180 s) plus pull. That is the existing safe fallback; no hash-only comparison is used to decide what is missing.
+
+### Diagnostics
+
+With `SF.Debug` enabled, `RS.GetTrace()` returns a bounded ring (64 entries; hashed record ids, version, outcome) covering mutation, announce/bump, remote apply result, and UI notification. It is off when debug is off and never writes to chat.
+
+### Measurement (harness, simulated time)
+
+Figures come from the Lua 5.1 simulated world in `tests/lua/raid_signup_gossip_tests.lua` (virtual clock, lossless wire, throttled roster). They are **not** Retail measurements. Median over 12 seeds, main `12a7793` vs this candidate:
+
+| Scenario | main | candidate |
+| --- | --- | --- |
+| Rename + add, healthy peers (incident) | rename 2.6-5 s, add ~124 s | rename 2.6-4.9 s, add 3.4-5.3 s |
+| Incident traffic | 815 msgs / 0.90 MB | 87 msgs / 0.08 MB |
+| Author offline, member relays | ~183 s | ~1.4-3.1 s |
+| Reload | ~183 s | ~3.1 s |
+| Burst of edits | not converged (12/12) | 14 s |
+| Concurrent edits converge | 245 s, 7/12 never | 4.5 s, 0/12 never |
+| New sheet | ~367 s, 5/12 never | 4-7 s |
+| Late joiner full catch-up | not converged (12/12) | 30 s, 630 msgs / 0.5 MB |
+| Idle (per minute) | 12 msgs / 2.3 KB | unchanged |
+| Idle CPU / step | 0.134 ms | 0.110 ms |
+| Late-joiner CPU / step | 0.40 ms (never completes) | 4.3 ms (catch-up actually runs, bounded by the existing step budgets) |
+
+Comparable work counters (same harness, seeds 1-3, production-module Lua VM instructions sampled with `debug.sethook`, harness/mock-codec work excluded; "k" = thousand instructions, summed over all simulated clients). These are deterministic, machine-independent proxies, **not** milliseconds and **not** Retail CPU:
+
+| Scenario (window) | main | candidate |
+| --- | --- | --- |
+| Idle, 600 s | 42.0M total, 12 msgs | 41.5M total, 12 msgs |
+| Incident (rename + add), 600 s window | ~26.7M total, peak step 46-66k | ~11.8M total, peak step 45-47k |
+| Late joiner, fresh client, 4 sheets x 100 entries | 60M over a 600 s window, **never converges**, 1565 msgs | 31M, converges in 26-30 s, 640 msgs |
+| Late joiner peak single step (all clients) | 568k | 664-675k (+17-19%) |
+
+Limits: the harness does not define `debugprofilestop`, so the engine's per-step `CPU_TARGET_MS` time cap is not exercised (only the per-step record/index/body count caps are). On Retail the time cap also applies, so catch-up there is paced by the cap and may take longer than the harness figure. Hashing (`GG.Hash32`, pure Lua) is the largest production cost during catch-up and main also peaks at 568k in the same scenario, but the peak step was not isolated to a single cause; the candidate's peak is about 18% higher in the harness and was not reduced here. A dropped announcement waits for the periodic DISC (120-180 s) before the pull starts; this is the unchanged fallback.
+
+Dropped-DISC and some offline-return cases still depend on the periodic DISC (dropped-DISC median 76-99 s depending on seed set, max ~150 s; offline-return 10-62 s median). Millisecond rows above were taken under parallel machine load and are noisy; use the instruction counters for comparisons.
+
+### Populated-sheet trace and budgeted-harness findings (reviewer follow-up)
+
+Targeted trace (3 sheets x 40 entries, peers settled 600 s, officer renames then adds, 6 seeds, harness time). Ordinary conditions only; nothing was forced to last five minutes:
+
+| Variant | main (max over seeds) | candidate (max) |
+| --- | --- | --- |
+| Populated, peers already known | rename 2.6-6.5 s typical, add ~125 s | rename ~6 s, add ~8 s |
+| Fresh client logs in and pulls from the officer at the same moment | add 129-253 s | add 17 s |
+| Officer's VIEW replies lost for 20 s | rename 124-248 s, add 244-248 s | 27 s |
+| First BODY reply lost | add ~125 s | 7 s |
+| Officer reloads right after editing | add ~126 s | 8.5 s |
+| Contention + lost VIEW replies together | rename 124-127 s, add ~245 s in 4 of 6 seeds; in the other 2 one peer saw it at 366 s and the other not within 400 s | 32 s |
+
+On main the add waits a full 120 s idle timeout (`VIEW_IDLE_TIMEOUT_SEC`) behind an aborted pull whose peer was never told, and two such waits stack. A state where **both** the rename and the add stay absent for more than 300 s was **not** reproduced; the longest rename-absent time seen was ~248 s and the longest add-absent time exceeded 300 s only when contention and lost replies were combined. This shows credible mechanisms; it does not establish the cause of the live report.
+
+Late-join peak step: both trees peak at 715-720k instructions in a steady-state single change on a 400-entry store (`GG.Hash32` over every record inside `RebuildExportIndex`, ~51-68% of the step). The candidate's +17-19% late-join peak is the final apply steps, where `State.CountEntries` (the O(N) per-entry cap check in `MergeEntry`, unchanged) adds ~14% on top of the same rebuild. Main never reaches that point because its catch-up does not complete. Remote applies mark the export dirty and the rebuild runs lazily once per engine use; local edits rebuild eagerly (unchanged).
+
+Time-budget branch (deterministic virtual clock for `debugprofilestop` that advances only with production-module instructions; 35M instr/s measured for this container, and a 5x slower sensitivity of 7M instr/s; neither is a Retail estimate):
+
+| Scenario | main | candidate @35M | candidate @7M |
+| --- | --- | --- | --- |
+| Idle, 600 s | 60.0M instr, 12 msgs | 60.5M, 12 msgs | 60.5M, 12 msgs |
+| Incident visible | add 125-128 s | 2.6-5.4 s | 5.7-8.4 s |
+| Late joiner | never converges, 1560-1575 msgs | 28 s, 642 msgs, 45M instr, peak step 969k | 76 s, 1937 msgs / 1.07 MB, 183M instr, peak step 817k |
+
+With a tight budget the engine serves smaller pages: BODY messages rose from 210 to 948 and total production work about 4x for the same data. Catch-up still completes and idle is unchanged. The atomic `RebuildExportIndex` (~0.7M instructions at 400 entries) is not interruptible by the per-step budget; at 5x slower than this container that single call alone would be ~100 ms. That cost exists on main and was not changed. Rosters are capped at 512 entries (`RS.MAX_ENTRIES`); real rosters are usually far smaller.
+
+### Mixed-version note
+
+All changes reuse existing message fields. Older clients ignore the extra ACKs and the extra first-contact DISC, so they keep their old (slow) recovery; updated peers do not depend on older peers behaving differently.
+
+### Human Retail QA (last rollout gate, 3 clients: Officer A, Member B, Member C, same guild)
+
+Not yet performed. Required before release:
+
+1. A renames an existing sheet and adds a member; B and C reflect both within ~10 s with no page reopen.
+2. B `/reload`s while A edits; B shows both edits without reopening the page.
+3. C offline during A's edits, then logs in; C converges without manual refresh or re-editing.
+4. A offline; B (who has A's edits) is online with C: C receives A's edits via B.
+5. A and B edit different members at once; all three converge to the same data.
+6. A deletes a member; it stays deleted on B and C after reload and after B relays.
+7. No chat output at any point; no frame-rate drop in a 25+ player raid during idle and during catch-up.
+8. In-progress edit preservation (page open on A and B): A opens a row's nickname/class editor (or alt picker) and types in the Name box without pressing Enter while B adds or edits a *different* row. A's editor, typed text and focus stay; pressing Enter or Done on A commits normally. Then B edits A's *same* row: A's editor closes and the page status line says the signup was changed by someone else and the edit was not applied; reopening the row and retrying works. Deleting the row on B, archiving the sheet, or losing edit rights ends A's editor.
+9. Sheet deletion: with two officers and one member on the candidate, verify cancel and stale confirmation do not delete anything, then confirm a disposable sheet. After the deleting officer logs out, the other informed officer catches the missed client up; reload and stale peers cannot restore the sheet or its rows. Check an unrelated sheet still syncs.
+10. Normal feedback: adding a signup to a full sheet (128 live entries) and saving over-long or invalid notes each show a clear status message instead of a raw reason code; an inactive sheet says "inactive".
+
+### In-progress edit preservation
+
+The page records the entry version a row editor / alt picker was opened against (`baseVer`). A durable or remote change no longer discards the editor; `ReconcileEphemeral` (one direct `RS:GetSelectedPlanEntry` lookup per open edit; no sheet enumeration or sort) keeps it while the row still exists on the open sheet, edit authority still holds, and the row version still equals `baseVer`. Commits send `expectedVer = baseVer`, so a draft can never overwrite a newer version. If the row itself changed, the editor closes with a UI status message (no chat output); deletion, an inactive sheet, or lost authority also end it.
+
+### Known follow-up risks (not changed here)
+
+- Whole-record last-writer-wins: two people changing *different fields* of the same signup concurrently keep only the winning record's fields. Only a still-open stale edit that sees the conflicting update gets the conflict message above; an already-committed losing edit is simply superseded. Field-level merge is a separate design.
+- The 512-entry cap (`MAX_ENTRIES`) counts entry tombstones on retained sheets and there is no entry-level tombstone compaction; a very long-lived guild could hit it. Compaction needs its own protocol design.
+- A member who relayed an officer's sheet deletion is ignored as a delete source (`officer_relay_required`) until a different announcement identity or officer relay appears. If that member is promoted without `/reload`, a late peer that already pulled from them reconsiders after the next Raid Signup change by anyone, a reload, an officer coming online, or periodic re-discovery (about 10 minutes in the simulated harness, not a Retail measurement). An event-driven fix needs a rank-transition hook in the shared Guild Gossip roster adapter and is deferred.
+
+### Saved deletion markers and older builds
+
+A build that predates sheet deletion ignores `deletedPlans`, so a save can hold both a marker and re-synced stale sheet rows and selection. `EnsureGuildRecord` reconciles each guild record once per session (bounded by `MAX_PLANS` markers and `MAX_ENTRIES` rows) before UI or export reads it, and `RS.ApplyPlanDeletion` purges stale payloads when a marker already exists (`accepted` if something was removed, `duplicate` otherwise). Unrelated sheets are untouched.
+
 ## Saved schema (`schemaVersion = 1`)
 
 ```lua
@@ -203,6 +332,7 @@ SpectrumFederationDB.raidSignup = {
       guildKey = "club:<id>",
       clubId = "<id>",
       selectedPlanId = "<planId>" | nil, -- local UI preference; not gossiped
+      deletedPlans = { ["<planId>"] = true }, -- permanent guild sheet markers
       plans = { -- [planId] = { planId, name, archived, createdBy, ver={n,w}, at, createdAt } },
       entries = { -- [entryId] = { entryId, planId, nickname, mainClass, mainSpec,
                   --   altClass?, altSpec?, notes, creatorGuid, deleted?, ver, at } },

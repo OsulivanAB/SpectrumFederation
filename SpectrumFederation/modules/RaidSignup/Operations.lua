@@ -26,6 +26,9 @@ end
 --- One log line per local user mutation API outcome. No nickname/notes payloads.
 local function LogMutation(op, status, reason, idHint)
     status = tostring(status or "rejected")
+    if RS.Trace then
+        RS.Trace("mutation:" .. op, idHint, nil, status)
+    end
     local idPart = idHint and (" id=" .. tostring(idHint)) or ""
     if status == "accepted" or status == "duplicate" then
         if reason ~= nil and reason ~= "" then
@@ -206,7 +209,7 @@ function RS.FormatMutationFeedback(status, reason)
         policy_invalid = Loc("RAID_SIGNUP_ERR_POLICY_INVALID", "Officer rank needs Guild Master recovery."),
         preview_non_admin = Loc("RAID_SIGNUP_ERR_PREVIEW", "Preview as Non-Admin is active for officer actions."),
         not_ready = Loc("RAID_SIGNUP_ERR_NOT_READY", "Guild membership is not ready yet."),
-        plan_archived = Loc("RAID_SIGNUP_ERR_ARCHIVED", "That roster plan is archived and read-only."),
+        plan_archived = Loc("RAID_SIGNUP_ERR_ARCHIVED", "That signup sheet is inactive and read-only."),
         plan_missing = Loc("RAID_SIGNUP_ERR_PLAN_MISSING", "That roster plan no longer exists."),
         incomplete = Loc("RAID_SIGNUP_ERR_INCOMPLETE", "Nickname, class, and spec are all required."),
         invalid_class = Loc("RAID_SIGNUP_ERR_CLASS", "Choose a valid class."),
@@ -216,6 +219,8 @@ function RS.FormatMutationFeedback(status, reason)
         stale_plan = Loc("RAID_SIGNUP_ERR_STALE_PLAN", "That plan changed remotely. Your edit was not applied."),
         wrong_guild = Loc("RAID_SIGNUP_ERR_WRONG_GUILD", "Guild context changed; the action was not applied."),
         missing_entry = Loc("RAID_SIGNUP_ERR_MISSING_ENTRY", "That signup entry no longer exists."),
+        plan_entries_overflow = Loc("RAID_SIGNUP_ERR_PLAN_ENTRIES_OVERFLOW", "This signup sheet is full. Remove a signup before adding another."),
+        invalid_notes = Loc("RAID_SIGNUP_ERR_INVALID_NOTES", "Notes are too long or contain invalid text."),
         plans_overflow = Loc("RAID_SIGNUP_ERR_PLANS_OVERFLOW", "The maximum number of roster plans has been reached."),
         entries_overflow = Loc("RAID_SIGNUP_ERR_ENTRIES_OVERFLOW", "The maximum number of signup entries has been reached."),
         empty_name = Loc("RAID_SIGNUP_ERR_EMPTY_NAME", "A non-blank name is required."),
@@ -363,6 +368,28 @@ function RS:SetPlanArchived(planId, archived, opts)
         Notify("local")
     end
     LogMutation("SetPlanArchived", status, detail, planId)
+    return status, detail
+end
+
+function RS:DeletePlan(planId, opts)
+    opts = opts or {}
+    local okAuth, authReason, ctx = RS:_AuthorizeOfficer(opts)
+    if not okAuth then
+        LogMutation("DeletePlan", "rejected", authReason, planId)
+        return "rejected", authReason
+    end
+    local record, _, err = RS:EnsureGuildRecord(ctx.guildKey)
+    if not record then return "rejected", err or "not_ready" end
+    if RS.IsPlanDeleted(record, planId) then return "duplicate", "plan_deleted" end
+    local target = record.plans[planId]
+    if type(target) ~= "table" then return "rejected", "plan_missing" end
+    if (opts.requireSelected and record.selectedPlanId ~= planId)
+        or (opts.expectedVer and RS.CompareVer(target.ver, opts.expectedVer) ~= 0) then
+        return "rejected", "stale_plan"
+    end
+    local status, detail = RS.ApplyPlanDeletion(record, planId)
+    if status == "accepted" then Notify("local") end
+    LogMutation("DeletePlan", status, detail, planId)
     return status, detail
 end
 
@@ -668,6 +695,25 @@ function RS:GetSortedEntries(planId)
         return {}
     end
     return RS.ListEntries(record, planId)
+end
+
+--- Direct read-only lookup of one live entry on the selected sheet of the
+-- active guild (no enumeration, clone-all or sort). Returns a clone or nil,
+-- plus whether that sheet exists and is active (not archived).
+function RS:GetSelectedPlanEntry(entryId)
+    if type(entryId) ~= "string" then
+        return nil
+    end
+    local record = select(1, RS:GetActiveGuildRecord())
+    if not record or type(record.entries) ~= "table" or not record.selectedPlanId then
+        return nil
+    end
+    local entry = record.entries[entryId]
+    if type(entry) ~= "table" or entry.deleted or entry.planId ~= record.selectedPlanId then
+        return nil
+    end
+    local plan = type(record.plans) == "table" and record.plans[record.selectedPlanId] or nil
+    return RS.CloneEntry(entry), type(plan) == "table" and not plan.archived
 end
 
 function RS:GetPlanSummary(planId)
