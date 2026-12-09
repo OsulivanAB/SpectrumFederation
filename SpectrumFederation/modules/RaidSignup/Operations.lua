@@ -371,6 +371,28 @@ function RS:SetPlanArchived(planId, archived, opts)
     return status, detail
 end
 
+function RS:DeletePlan(planId, opts)
+    opts = opts or {}
+    local okAuth, authReason, ctx = RS:_AuthorizeOfficer(opts)
+    if not okAuth then
+        LogMutation("DeletePlan", "rejected", authReason, planId)
+        return "rejected", authReason
+    end
+    local record, _, err = RS:EnsureGuildRecord(ctx.guildKey)
+    if not record then return "rejected", err or "not_ready" end
+    if RS.IsPlanDeleted(record, planId) then return "duplicate", "plan_deleted" end
+    local target = record.plans[planId]
+    if type(target) ~= "table" then return "rejected", "plan_missing" end
+    if (opts.requireSelected and record.selectedPlanId ~= planId)
+        or (opts.expectedVer and RS.CompareVer(target.ver, opts.expectedVer) ~= 0) then
+        return "rejected", "stale_plan"
+    end
+    local status, detail = RS.ApplyPlanDeletion(record, planId)
+    if status == "accepted" then Notify("local") end
+    LogMutation("DeletePlan", status, detail, planId)
+    return status, detail
+end
+
 function RS:SelectPlan(planId, opts)
     opts = opts or {}
     local okAuth, authReason, ctx = RS:_AuthorizeMembership(opts)

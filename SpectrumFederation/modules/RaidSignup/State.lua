@@ -344,7 +344,7 @@ function RS.IsCompleteEntryPayload(nickname, classFile, specId)
     return err == nil and c ~= nil and s ~= nil
 end
 
-local function CountLivePlans(record)
+local function CountRetainedPlans(record)
     local n = 0
     if type(record.plans) ~= "table" then
         return 0
@@ -353,6 +353,9 @@ local function CountLivePlans(record)
         if type(plan) == "table" and type(plan.planId) == "string" then
             n = n + 1
         end
+    end
+    for _, deleted in pairs(record.deletedPlans or {}) do
+        if deleted == true then n = n + 1 end
     end
     return n
 end
@@ -381,6 +384,7 @@ local function EmptyGuildRecord(guildKey, clubId)
         clubId = clubId,
         plans = {},
         entries = {},
+        deletedPlans = {},
         selectedPlanId = nil,
     }
 end
@@ -477,6 +481,7 @@ function RS:EnsureGuildRecord(guildKey)
         rec.clubId = clubId
         if type(rec.plans) ~= "table" then rec.plans = {} end
         if type(rec.entries) ~= "table" then rec.entries = {} end
+        if type(rec.deletedPlans) ~= "table" then rec.deletedPlans = {} end
     end
     return rec, root, nil
 end
@@ -594,11 +599,48 @@ function RS.SanitizeEntry(entry)
     return out, nil
 end
 
+function RS.IsPlanDeleted(record, planId)
+    return type(record.deletedPlans) == "table" and record.deletedPlans[planId] == true
+end
+
+-- Admission callers must verify officer authority before applying this marker.
+-- It contains only the immutable plan ID; repeated deletions are identical.
+function RS.ApplyPlanDeletion(record, planId)
+    if type(planId) ~= "string" or ClampString(planId, RS.MAX_ID) ~= planId then
+        return "rejected", "malformed"
+    end
+    if RS.IsPlanDeleted(record, planId) then
+        return "duplicate", "plan_deleted"
+    end
+    record.deletedPlans = record.deletedPlans or {}
+    local count = 0
+    for _ in pairs(record.deletedPlans) do count = count + 1 end
+    if count >= RS.MAX_PLANS then
+        return "rejected", "plans_overflow"
+    end
+    record.deletedPlans[planId] = true
+    record.plans[planId] = nil
+    local removed = {}
+    for entryId, entry in pairs(record.entries) do
+        if type(entry) == "table" and entry.planId == planId then
+            removed[#removed + 1] = entryId
+        end
+    end
+    for i = 1, #removed do record.entries[removed[i]] = nil end
+    if record.selectedPlanId == planId then
+        record.selectedPlanId = RS.PickDefaultPlanId(record)
+    end
+    return "accepted", "plan_deleted"
+end
+
 function RS.MergePlan(record, plan, opts)
     opts = opts or {}
     local clean, err = RS.SanitizePlan(plan)
     if not clean then
         return "rejected", err or "malformed"
+    end
+    if RS.IsPlanDeleted(record, clean.planId) then
+        return "duplicate", "plan_deleted"
     end
     local prev = record.plans[clean.planId]
     -- Creation time is immutable once known: metadata updates (rename,
@@ -626,7 +668,7 @@ function RS.MergePlan(record, plan, opts)
             return "duplicate", "same_ver"
         end
     else
-        if CountLivePlans(record) >= RS.MAX_PLANS then
+        if CountRetainedPlans(record) >= RS.MAX_PLANS then
             return "rejected", "plans_overflow"
         end
     end
@@ -642,6 +684,10 @@ function RS.MergeEntry(record, entry, opts)
     local clean, err = RS.SanitizeEntry(entry)
     if not clean then
         return "rejected", err or "malformed"
+    end
+
+    if RS.IsPlanDeleted(record, clean.planId) then
+        return "duplicate", "plan_deleted"
     end
 
     -- Plan membership is immutable once an entryId is retained. Enforce before

@@ -1053,6 +1053,63 @@ do
     assertEq(relayed and relayed.creatorGuid, "Player-1-Alice", "relay: original author preserved")
 end
 
+-- A verified officer can propagate sheet deletion, including after the
+-- original author logs off. Stale clients and other sheets are independent.
+do
+    local seed = raidDb(2, 3)
+    local c = bootRaid({ "Alice", "Bob", "Carol" }, seed)
+    world.guild.members[2].rankOrder = 2
+    for name, sf in pairs(c) do
+        actAs(name)
+        sf.GuildGossip.RefreshGuildState()
+    end
+    runSteps(60)
+    actAs("Carol")
+    local memberResult = c.Carol.RaidSignup.DeletePlan
+        and c.Carol.RaidSignup:DeletePlan("plan-1")
+    assertEq(memberResult, "rejected", "sheet delete: member cannot delete")
+    actAs("Alice")
+    local result = c.Alice.RaidSignup.DeletePlan
+        and c.Alice.RaidSignup:DeletePlan("plan-1")
+    assertEq(result, "accepted", "sheet delete: officer can delete")
+    local seen = trackSeen({
+        Bob = function() return planNameOf(c, "Bob", "plan-1") == nil end,
+        Carol = function() return planNameOf(c, "Carol", "plan-1") == nil end,
+    }, 100)
+    assertTrue(seen.Bob ~= nil and seen.Carol ~= nil, "sheet delete: officer propagates to officer and member")
+    assertEq(recOf(c, "Carol").entries["entry-1-001"], nil, "sheet delete: signup payload removed")
+    assertEq(planNameOf(c, "Carol", "plan-2"), "Sheet 2", "sheet delete: other sheet unchanged")
+    world.clients.Alice = nil
+    setOnlineFlag("Alice", false)
+    setOnlineFlag("Bob", false)
+    setOnlineFlag("Dave", true)
+    actAs("Dave")
+    c.Dave = makeClient("Dave")
+    stubOfficer(c.Dave)
+    c.Dave.RaidSignup:Initialize(deepCopy(seed))
+    runSteps(210)
+    assertEq(planNameOf(c, "Dave", "plan-1"), "Sheet 1",
+        "sheet delete: regular relay cannot authorize permanent deletion")
+    setOnlineFlag("Bob", true)
+    local relay = trackSeen({ Dave = function() return planNameOf(c, "Dave", "plan-1") == nil end }, 120)
+    assertTrue(relay.Dave ~= nil, "sheet delete: a different officer relays to stale late client")
+    assertEq(planNameOf(c, "Bob", "plan-1"), nil, "sheet delete: stale client never resurrects sheet")
+    actAs("Dave")
+    local saved = deepCopy(c.Dave.RaidSignup.GetRoot())
+    c.Dave = makeClient("Dave")
+    stubOfficer(c.Dave)
+    c.Dave.RaidSignup:Initialize({ raidSignup = saved })
+    local stale = seed.raidSignup.guilds["club:42"]
+    local dave = recOf(c, "Dave")
+    local rs = c.Dave.RaidSignup
+    assertEq(rs.MergePlan(dave, stale.plans["plan-1"], { remote = true }), "duplicate",
+        "sheet delete: reloaded client ignores stale plan")
+    assertEq(rs.MergeEntry(dave, stale.entries["entry-1-001"], { remote = true }), "duplicate",
+        "sheet delete: reloaded client ignores stale signup")
+    assertEq(dave.plans["plan-1"], nil, "sheet delete: reload persists marker")
+    assertEq(dave.selectedPlanId, "plan-2", "sheet delete: selection falls back")
+end
+
 -- 7. A peer that vanished but is still listed online must not stall healthy peers.
 do
     math.randomseed(1) -- deterministic peer rotation (main: 383s with this seed)

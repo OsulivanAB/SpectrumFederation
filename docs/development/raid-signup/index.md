@@ -38,7 +38,19 @@ Transport dependency: Guild Gossip ([#378](https://github.com/OsulivanAB/Spectru
   never changes another's. Newly created sheets start active and become
   selected for their creator. There is no second persisted active flag and no
   guild-wide `activePlanId`.
-- Deletions use versioned tombstones. There is no restore: live never overwrites a
+- Officers can select an active or inactive sheet on **Manage** and choose
+  **Delete for everyone**. The confirmation names the sheet and makes clear
+  it cannot be undone. Confirmation rechecks current guild, actor, sheet
+  selection, revision and officer permission. There is no personal hide.
+- Sheet deletion removes its signup payloads and keeps a compact, irreversible
+  per-guild sheet ID marker. It wins over delayed copies of the sheet and its
+  rows, regardless of revision or delivery order. On the existing Guild
+  Gossip provider, only a verified same-guild officer can supply the marker
+  to another client; a different informed officer can relay it. An updated
+  late client that missed the deletion can still see the old sheet until it
+  syncs with an informed officer. Older addon versions ignore the new record
+  and should be upgraded before relying on deletion.
+- Entry deletions use versioned tombstones. There is no restore: live never overwrites a
   tombstone, and an authorized incoming tombstone wins over live for the same entry even
   when its `(n, w)` tuple is equal or lower. New Add Row uses new IDs.
 - `planId` is immutable for an existing `entryId` (no move). `MergeEntry` rejects
@@ -50,8 +62,8 @@ Transport dependency: Guild Gossip ([#378](https://github.com/OsulivanAB/Spectru
   `MAX_ENTRIES_PER_PLAN`. Deleting an already-retained live entry at capacity remains
   allowed. Remote revisions must stay advanceable (`n < MAX_REV`) and within
   `MAX_REV_CATCHUP` of the local revision.
-- `MAX_PLANS = 32` is a lifetime creation cap that includes inactive history. There is no
-  automatic plan deletion/compaction; overflow returns `plans_overflow`. Revisit
+- `MAX_PLANS = 32` is a lifetime creation cap that includes inactive sheets and deleted sheet
+  IDs. Deleting a sheet keeps its lifetime slot; overflow returns `plans_overflow`. Revisit
   reclamation only when real usage approaches the cap or the owner requests it.
 - Coverage summary uses ability/utility category icons (not class-icon stand-ins) with
   greyed missing state; the selected main-spec icon sits next to the nickname (notes do
@@ -291,7 +303,8 @@ Not yet performed. Required before release:
 6. A deletes a member; it stays deleted on B and C after reload and after B relays.
 7. No chat output at any point; no frame-rate drop in a 25+ player raid during idle and during catch-up.
 8. In-progress edit preservation (page open on A and B): A opens a row's nickname/class editor (or alt picker) and types in the Name box without pressing Enter while B adds or edits a *different* row. A's editor, typed text and focus stay; pressing Enter or Done on A commits normally. Then B edits A's *same* row: A's editor closes and the page status line says the signup was changed by someone else and the edit was not applied; reopening the row and retrying works. Deleting the row on B, archiving the sheet, or losing edit rights ends A's editor.
-9. Normal feedback: adding a signup to a full sheet (128 live entries) and saving over-long or invalid notes each show a clear status message instead of a raw reason code; an inactive sheet says "inactive".
+9. Sheet deletion: with two officers and one member on the candidate, verify cancel and stale confirmation do not delete anything, then confirm a disposable sheet. After the deleting officer logs out, the other informed officer catches the missed client up; reload and stale peers cannot restore the sheet or its rows. Check an unrelated sheet still syncs.
+10. Normal feedback: adding a signup to a full sheet (128 live entries) and saving over-long or invalid notes each show a clear status message instead of a raw reason code; an inactive sheet says "inactive".
 
 ### In-progress edit preservation
 
@@ -300,7 +313,7 @@ The page records the entry version a row editor / alt picker was opened against 
 ### Known follow-up risks (not changed here)
 
 - Whole-record last-writer-wins: two people changing *different fields* of the same signup concurrently keep only the winning record's fields. Only a still-open stale edit that sees the conflicting update gets the conflict message above; an already-committed losing edit is simply superseded. Field-level merge is a separate design.
-- The 512-entry cap (`MAX_ENTRIES`) counts tombstones for the guild lifetime and there is no tombstone compaction; a very long-lived guild could hit it. Compaction needs its own protocol design.
+- The 512-entry cap (`MAX_ENTRIES`) counts entry tombstones on retained sheets and there is no entry-level tombstone compaction; a very long-lived guild could hit it. Compaction needs its own protocol design.
 
 ## Saved schema (`schemaVersion = 1`)
 
@@ -314,6 +327,7 @@ SpectrumFederationDB.raidSignup = {
       guildKey = "club:<id>",
       clubId = "<id>",
       selectedPlanId = "<planId>" | nil, -- local UI preference; not gossiped
+      deletedPlans = { ["<planId>"] = true }, -- permanent guild sheet markers
       plans = { -- [planId] = { planId, name, archived, createdBy, ver={n,w}, at, createdAt } },
       entries = { -- [entryId] = { entryId, planId, nickname, mainClass, mainSpec,
                   --   altClass?, altSpec?, notes, creatorGuid, deleted?, ver, at } },

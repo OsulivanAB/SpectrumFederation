@@ -52,6 +52,7 @@ local session = {
 	view = "signup", -- "signup" | "manage" (manage is officer-only)
 	newPlanName = "",
 	renamePlanName = "",
+	lastNotifiedSelection = nil,
 	-- Default-selection state for the page-opening boundary (session-only).
 	openDefaultPending = false,
 	visitExplicitSelection = false,
@@ -284,13 +285,16 @@ local function EnsureUIListener()
 		end
 		-- A sheet that became inactive locks immediately: end any editing
 		-- state and discard unsaved drafts (saved entries stay untouched).
-		if not CurrentPlanOpen() then
+		local selectedId = CurrentSelectedId()
+		local selectionChanged = session.lastNotifiedSelection ~= selectedId
+		session.lastNotifiedSelection = selectedId
+		if selectionChanged or not CurrentPlanOpen() or (session.draft and session.draft.planId ~= selectedId) then
 			DiscardEphemeral()
 		end
 		-- Keep an in-progress row edit / alt picker across unrelated changes;
 		-- end it only when its own row changed, vanished, or lost authority.
 		ReconcileEphemeral()
-		QueueRefresh({ force = not HasTypingFocus() })
+		QueueRefresh({ force = selectionChanged or not HasTypingFocus() })
 	end)
 	local GO = SF.GuildOfficer
 	if GO and GO.RegisterUIListener and not officerHooked then
@@ -1394,6 +1398,29 @@ local function SubmitCreatePlan(text)
 	end
 end
 
+local function ConfirmDeletePlan()
+	local mod, caps, plan = RS(), Caps(), CurrentSelectedPlan()
+	local dialogs = SF.SettingsUI and SF.SettingsUI.Dialogs
+	if session.view ~= VIEW_MANAGE or not mod or not caps.canManagePlans
+		or not plan or not dialogs or not dialogs.Confirm then
+		return
+	end
+	local options = {
+		expectedGuildKey = caps.guildKey,
+		expectedActorGuid = caps.actorGuid,
+		expectedHandleGeneration = caps.handleGeneration,
+		expectedVer = plan.ver,
+		requireSelected = true,
+	}
+	local message = Loc("RAID_SIGNUP_PLAN_DELETE_CONFIRM",
+		"Delete ‘%s’ and all its signups for everyone? This can’t be undone."):format(plan.name)
+	dialogs:Confirm(message, Loc("RAID_SIGNUP_PLAN_DELETE_ALL", "Delete for everyone"), function()
+		local status, reason = mod:DeletePlan(plan.planId, options)
+		if status == "accepted" then DiscardEphemeral() end
+		Report(status, reason)
+	end)
+end
+
 local function Definition()
 	return {
 		id = "raidSignupBoard",
@@ -1503,6 +1530,16 @@ local function Definition()
 							-- Usable for the selected sheet whether active or inactive.
 							return Caps().canManagePlans and CurrentSelectedPlan() ~= nil
 						end,
+					},
+					{
+						type = "button",
+						id = "raidSignupDeletePlan",
+						buttonText = Loc("RAID_SIGNUP_PLAN_DELETE_ALL", "Delete for everyone"),
+						width = 168,
+						visible = function()
+							return Caps().canManagePlans and CurrentSelectedId() ~= nil
+						end,
+						onClick = ConfirmDeletePlan,
 					},
 				},
 			},
@@ -3238,6 +3275,7 @@ function Page._ResetSessionForTests()
 	session.view = VIEW_SIGNUP
 	session.newPlanName = ""
 	session.renamePlanName = ""
+	session.lastNotifiedSelection = nil
 	session.openDefaultPending = false
 	session.visitExplicitSelection = false
 	session.noActiveNotice = false

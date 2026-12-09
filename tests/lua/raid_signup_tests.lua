@@ -5971,6 +5971,62 @@ end
     RS.NotifyLocalDurableChange("remote")
 end)()
 
+-- Use the actual Manage control callback and existing dialog seam.
+do
+    local savedDb, name, guid = RS._db, world.unitName, world.unitGuid
+    ActAs("Alice-Garona", "Player-1-Alice")
+    RS:Initialize({})
+    local _, _, other = RS:CreatePlan("Keep this sheet")
+    local _, _, target = RS:CreatePlan("Disposable sheet")
+    RS:SetPlanArchived(target, true)
+    local controls = SF.SettingsUI.Controls
+    local oldAdd, oldDialog = controls.AddButton, SF.SettingsUI.Dialogs
+    local deleteControl, accept
+    controls.AddButton = function(_, section, opts)
+        if opts.id == "raidSignupDeletePlan" then
+            assertEq(section.__sfRaidSignupView, "manage", "sheet delete: button lives on Manage")
+            deleteControl = opts
+        end
+    end
+    SF.SettingsUI.Dialogs = {
+        Confirm = function(_, prompt, label, onAccept)
+            assertTrue(prompt:find("Disposable sheet", 1, true) ~= nil
+                and prompt:find("undone", 1, true) ~= nil, "sheet delete: named irreversible confirmation")
+            assertEq(label, "Delete for everyone", "sheet delete: explicit confirmation label")
+            accept = onAccept
+            return true
+        end,
+    }
+    UIPage._SetViewForTests("manage")
+    UIPage:Refresh(panel, { force = true, forceRebuild = true })
+    assertTrue(deleteControl ~= nil and deleteControl.visible(), "sheet delete: selected inactive sheet eligible")
+    if deleteControl then
+        deleteControl.onClick()
+        local function exists(id)
+            local rec = select(1, RS:EnsureGuildRecord("club:42"))
+            return rec.plans[id] ~= nil
+        end
+        assertTrue(exists(target), "sheet delete: opening and canceling do not mutate")
+        RS:SelectPlan(other)
+        if accept then accept() end
+        assertTrue(exists(target) and exists(other), "sheet delete: changed selection cannot delete any sheet")
+        RS:SelectPlan(target)
+        deleteControl.onClick()
+        ActAs("Carol-Garona", "Player-1-Carol")
+        assertTrue(not deleteControl.visible(), "sheet delete: regular member does not see action")
+        if accept then accept() end
+        assertTrue(exists(target), "sheet delete: rechecks authority at confirmation")
+        ActAs("Alice-Garona", "Player-1-Alice")
+        UIPage._SetViewForTests("manage")
+        deleteControl.onClick()
+        if accept then accept() end
+        assertTrue(not exists(target) and exists(other), "sheet delete: confirm removes only target")
+    end
+    controls.AddButton, SF.SettingsUI.Dialogs = oldAdd, oldDialog
+    ActAs(name, guid)
+    RS:Initialize(savedDb)
+end
+
 io.stdout:write(string.format("\n%d passed, %d failed\n", passes, failures))
 if failures > 0 then
     os.exit(1)

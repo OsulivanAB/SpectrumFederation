@@ -237,11 +237,24 @@ local function RebuildExportIndex()
             plans[#plans + 1] = plan
         end
     end
+    for planId, deleted in pairs(record.deletedPlans or {}) do
+        if deleted == true then plans[#plans + 1] = { planId = planId, sheetDeleted = true } end
+    end
     table.sort(plans, function(a, b)
         return tostring(a.planId) < tostring(b.planId)
     end)
     for i = 1, #plans do
-        local wire = WireForPlan(plans[i])
+        local plan = plans[i]
+        local wire
+        if plan.sheetDeleted then
+            wire = {
+                id = RS.PlanRecordId(plan.planId),
+                versionFp = HashParts("raidsignup-plan-deletion", plan.planId),
+                body = { kind = "raidsignup-plan-deletion", schema = RS.PROVIDER_SCHEMA, planId = plan.planId },
+            }
+        else
+            wire = WireForPlan(plan)
+        end
         if wire and RS.RecordWithinGossipCap(wire) then
             exportState.order[#exportState.order + 1] = wire.id
             exportState.byId[wire.id] = wire
@@ -424,7 +437,7 @@ local function ValidateAndApply(record, ctx)
     end
     local body = record.body
     local kind = body.kind
-    if kind ~= "raidsignup-plan" and kind ~= "raidsignup-entry" then
+    if kind ~= "raidsignup-plan" and kind ~= "raidsignup-entry" and kind ~= "raidsignup-plan-deletion" then
         return "rejected", "unsupported_kind"
     end
     if tonumber(body.schema) and tonumber(body.schema) ~= RS.PROVIDER_SCHEMA then
@@ -446,7 +459,25 @@ local function ValidateAndApply(record, ctx)
     end
 
     local status, detail
-    if kind == "raidsignup-plan" then
+    if kind == "raidsignup-plan-deletion" then
+        if type(body.planId) ~= "string" or record.id ~= RS.PlanRecordId(body.planId) then
+            return "rejected", "malformed"
+        end
+        if RS.IsPlanDeleted(guildRec, body.planId) then return "duplicate", "plan_deleted" end
+        -- The authenticated transport hop, not an author field in the body,
+        -- must be an officer. Another officer may relay established history.
+        local g = Gossip()
+        local ranks = g and g.GetGuildRanks and g.GetGuildRanks()
+        local allowed, why = RS.RankIsOfficer(member.rankOrder, ranks and ranks.count)
+        if not allowed then
+            -- An ordinary member's copy cannot authorize a delete. Ignore this
+            -- hop without queuing the same immutable body indefinitely; an
+            -- authorized peer is reconciled separately.
+            if why == "unauthorized" then return "duplicate", "officer_relay_required" end
+            return "pending", why or "officer_relay_required"
+        end
+        status, detail = RS.ApplyPlanDeletion(guildRec, body.planId)
+    elseif kind == "raidsignup-plan" then
         status, detail = RS.MergePlan(guildRec, body.plan, { remote = true })
     else
         local entry = body.entry
@@ -467,7 +498,8 @@ local function ValidateAndApply(record, ctx)
     end
 
     local traced = kind == "raidsignup-plan" and body.plan or body.entry
-    RS.Trace("apply:" .. (kind == "raidsignup-plan" and "plan" or "entry"), record.id, type(traced) == "table" and traced.ver or nil,
+    RS.Trace("apply:" .. (kind == "raidsignup-plan-deletion" and "plan_delete"
+        or (kind == "raidsignup-plan" and "plan" or "entry")), record.id, type(traced) == "table" and traced.ver or nil,
         tostring(status) .. "/" .. tostring(detail))
     if status == "accepted" then
         if RS.NotifyLocalDurableChange then
