@@ -1144,6 +1144,9 @@ ApplyDefaultSelection = function()
 		DiscardEphemeral()
 		mod:SelectPlan(defaultId)
 	end
+	-- Seed the notification baseline from the sheet now shown, so the first
+	-- unrelated update is not mistaken for a selection change.
+	session.lastNotifiedSelection = CurrentSelectedId()
 	return true
 end
 

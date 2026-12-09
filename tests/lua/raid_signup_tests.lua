@@ -1748,6 +1748,42 @@ do
     UIPage:Refresh(panel, { force = true })
 end
 
+-- Opening an already-selected sheet seeds the selection baseline (Codex r4860825884)
+do
+    local function actorOk() return RS:GetCapabilities().canCreateEntry end
+    assertTrue(actorOk(), "fixture: actor can create entries")
+    UIPage._ResetSessionForTests() -- baseline starts unset, as on a fresh page visit
+    local onShow = panel._scripts and panel._scripts.OnShow
+    assertTrue(onShow ~= nil, "panel OnShow hook available")
+    onShow() -- genuine open; selected sheet is already the default
+    local sel = RS:GetSelectedPlanId()
+    assertTrue(sel ~= nil, "a sheet is selected on open")
+    UIPage._SetDraftForTests(RS.MakeDraft(sel))
+    UIPage._GetDraftForTests().nickname = "Unfinished"
+    -- first notification is unrelated (a peer adds a signup on the same sheet)
+    local sample = RS:GetSortedEntries(sel)[1]
+    local st = RS:UpsertEntry({ planId = sel, nickname = "PeerAdd", mainClass = sample and sample.mainClass or "MAGE",
+        mainSpec = sample and sample.mainSpec or 62, notes = "" })
+    assertEq(st, "accepted", "unrelated signup added")
+    RS.NotifyUI("remote")
+    assertTrue(UIPage._GetDraftForTests() ~= nil, "unfinished Add Row draft survives first unrelated update")
+    assertEq(UIPage._GetDraftForTests().nickname, "Unfinished", "draft text intact")
+    RS.NotifyUI("remote")
+    assertTrue(UIPage._GetDraftForTests() ~= nil, "draft survives repeated unrelated updates")
+    -- real selection change still discards the draft
+    local otherId
+    for _, p in ipairs(RS:GetSortedPlans(true)) do
+        if p.planId ~= sel then otherId = p.planId break end
+    end
+    assertTrue(otherId ~= nil, "fixture: second sheet exists")
+    assertEq(RS:SelectPlan(otherId), "accepted", "real selection change")
+    assertTrue(UIPage._GetDraftForTests() == nil, "draft discarded on real selection change")
+    -- restore
+    RS:SelectPlan(sel)
+    UIPage._SetDraftForTests(nil)
+    UIPage:Refresh(panel, { force = true })
+end
+
 -- Open/close cycles do not stack listeners
 local listenersBefore = UIPage._GetLifecycleCounters().listenerCount
 UIPage:OnHide()
