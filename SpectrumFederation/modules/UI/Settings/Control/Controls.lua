@@ -3901,6 +3901,7 @@ function Controls:AddLogTable(section, opts)
 					cell.Text = text
 					cell:EnableMouse(true)
 					cell:SetScript("OnEnter", function()
+						cell.__sfHovered = true
 						dataRow.Hover:Show()
 						if cell.hyperlink and GameTooltip and GameTooltip.SetHyperlink then
 							GameTooltip:SetOwner(cell, "ANCHOR_RIGHT")
@@ -3911,6 +3912,7 @@ function Controls:AddLogTable(section, opts)
 						end
 					end)
 					cell:SetScript("OnLeave", function()
+						cell.__sfHovered = false
 						dataRow.Hover:Hide()
 						if GameTooltip and GameTooltip.Hide then
 							GameTooltip:Hide()
@@ -3931,6 +3933,20 @@ function Controls:AddLogTable(section, opts)
 
 			rows[index] = dataRow
 			return dataRow
+		end
+
+		-- Hiding a pooled row ends any hover on it (WoW may not deliver OnLeave),
+		-- so a stale flag cannot open a tooltip when the frame is rebound later.
+		local function HideDataRow(dataRow)
+			for _, cell in ipairs(dataRow.Cells or {}) do
+				if cell.__sfHovered then
+					cell.__sfHovered = false
+					if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(cell) and GameTooltip.Hide then
+						GameTooltip:Hide()
+					end
+				end
+			end
+			dataRow:Hide()
 		end
 
 		local function BindRow(dataRow, rowData, enabled, availableWidth)
@@ -3993,17 +4009,26 @@ function Controls:AddLogTable(section, opts)
 					cell.itemRef = itemRef
 					cell.itemLinkText = hyperlink and value or nil
 					-- A recycled cell under a stationary cursor must not keep
-					-- describing its previous item. Only act when this cell owns
-					-- the tooltip and its link actually changed.
-					if previousHyperlink ~= hyperlink
-						and GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(cell)
-					then
-						if hyperlink and GameTooltip.SetHyperlink then
+					-- describing its previous item. Act only when the link changed
+					-- and the pointer is on this cell: replace or hide a tooltip
+					-- this cell owns, or open one when nothing else is showing
+					-- (e.g. item -> plain text -> item, with no new OnEnter).
+					if previousHyperlink ~= hyperlink and GameTooltip then
+						local owned = GameTooltip.IsOwned and GameTooltip:IsOwned(cell)
+						if owned then
+							if hyperlink and GameTooltip.SetHyperlink then
+								GameTooltip:SetOwner(cell, "ANCHOR_RIGHT")
+								GameTooltip:SetHyperlink(hyperlink)
+								GameTooltip:Show()
+							elseif GameTooltip.Hide then
+								GameTooltip:Hide()
+							end
+						elseif hyperlink and cell.__sfHovered and GameTooltip.SetHyperlink
+							and not (GameTooltip.IsShown and GameTooltip:IsShown())
+						then
 							GameTooltip:SetOwner(cell, "ANCHOR_RIGHT")
 							GameTooltip:SetHyperlink(hyperlink)
 							GameTooltip:Show()
-						elseif GameTooltip.Hide then
-							GameTooltip:Hide()
 						end
 					end
 				end
@@ -4116,7 +4141,7 @@ function Controls:AddLogTable(section, opts)
 				BindRow(dataRow, dataRows[dataIndex], cachedEnabled, availableWidth)
 			end
 			for index = poolIndex + 1, #rows do
-				rows[index]:Hide()
+				HideDataRow(rows[index])
 			end
 		end
 
@@ -4164,7 +4189,7 @@ function Controls:AddLogTable(section, opts)
 					yOffset = yOffset + stride
 				end
 				for index = #dataRows + 1, #rows do
-					rows[index]:Hide()
+					HideDataRow(rows[index])
 				end
 				contentHeight = (#dataRows > 0) and (yOffset - rowSpacing) or 1
 				content:SetHeight(math.max(1, contentHeight))

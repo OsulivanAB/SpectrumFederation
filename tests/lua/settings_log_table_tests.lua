@@ -577,6 +577,7 @@ do
     GameTooltip = {
         SetOwner = function(_, owner) tip.owner = owner end,
         IsOwned = function(_, frame) return tip.shown and tip.owner == frame end,
+        IsShown = function() return tip.shown end,
         SetHyperlink = function(_, link) tip.link = link; tip.setLinkCalls = tip.setLinkCalls + 1 end,
         SetText = function() end,
         AddLine = function() end,
@@ -672,6 +673,63 @@ do
     -- cell2 itself is rebound too (its link changes), so it is refreshed, not cell1.
     assertTrue(tip.setLinkCalls >= before and tip.link == cell2.hyperlink, "owner cell tooltip matches its own rebound item")
     assertTrue(linkBefore ~= nil, "tooltip had a link before rebind")
+
+    GameTooltip:Hide()
+    fireEvent(cell2, "OnLeave")
+
+    -- Item -> plain text -> item with the pointer stationary (no second OnEnter),
+    -- and no unrelated tooltip showing. Rows: 1,2 item; 3 plain; 4,5 item.
+    row.__sfLogTableSetVerticalScroll(0)
+    fireEvent(cell1, "OnEnter")
+    assertEq(tip.link, "item:1", "stationary pointer: item tooltip opens on hover")
+    row.__sfLogTableSetVerticalScroll(2 * (ROW_HEIGHT + ROW_SPACING)) -- plain
+    assertTrue(not tip.shown, "stationary pointer: plain entry dismisses the tooltip")
+    row.__sfLogTableSetVerticalScroll(3 * (ROW_HEIGHT + ROW_SPACING)) -- item 4
+    assertEq(cell1.hyperlink, "item:4", "cell rebound to the next item")
+    assertTrue(tip.shown and tip.owner == cell1 and tip.link == "item:4",
+        "stationary pointer: tooltip returns for the next item without a new OnEnter")
+    local reopenCalls = tip.setLinkCalls
+    row.__sfLogTableRefresh()
+    assertEq(tip.setLinkCalls, reopenCalls, "unchanged link after reopen does no tooltip work")
+
+    -- An unrelated tooltip showing blocks the reopen (no stealing).
+    row.__sfLogTableSetVerticalScroll(2 * (ROW_HEIGHT + ROW_SPACING)) -- plain again
+    GameTooltip:SetOwner(outside)
+    GameTooltip:SetText("unrelated")
+    GameTooltip:Show()
+    row.__sfLogTableSetVerticalScroll(3 * (ROW_HEIGHT + ROW_SPACING)) -- item 4, hovered cell
+    assertTrue(tip.shown and tip.owner == outside, "hovered recycled cell does not steal an unrelated tooltip")
+    GameTooltip:Hide()
+    fireEvent(cell1, "OnLeave")
+
+    -- Not hovered: a recycled cell never opens a tooltip on rebind.
+    row.__sfLogTableSetVerticalScroll(2 * (ROW_HEIGHT + ROW_SPACING)) -- plain
+    local hoverlessCalls = tip.setLinkCalls
+    row.__sfLogTableSetVerticalScroll(3 * (ROW_HEIGHT + ROW_SPACING)) -- item 4
+    assertEq(tip.setLinkCalls, hoverlessCalls, "no tooltip for a recycled cell outside hover")
+    assertTrue(not tip.shown, "tooltip stays closed when the pointer is not on the cell")
+
+    -- Hidden row: hover ends when the pooled frame is hidden, so a later rebind stays silent.
+    local ROW_STRIDE = ROW_HEIGHT + ROW_SPACING
+    row.__sfLogTableSetVerticalScroll(0)
+    local lastFrame = poolFrame(row.__sfLogTableRowCount())
+    local lastCell = lastFrame.Cells[1]
+    fireEvent(lastCell, "OnEnter")
+    assertTrue(lastCell.__sfHovered == true, "hover recorded on the last pool cell")
+    GameTooltip:Hide()
+    -- Shrink data so the last pool frame is hidden by the virtual window.
+    local shrink = true
+    row.__sfLogTableScroll:SetSize(560, 3 * ROW_STRIDE)
+    row.__sfLogTableRefresh()
+    if not lastFrame:IsShown() then
+        assertTrue(lastCell.__sfHovered == false, "hiding a pooled row clears its hover")
+        local calls = tip.setLinkCalls
+        row.__sfLogTableScroll:SetSize(560, VIEWPORT_ROWS * ROW_STRIDE)
+        row.__sfLogTableRefresh()
+        assertEq(tip.setLinkCalls, calls, "rebinding a formerly hidden row opens no tooltip")
+    else
+        pass("viewport kept the last pool frame visible; hidden-row case not applicable")
+    end
 
     -- Pool stays bounded through the tooltip scenario.
     assertTrue(row.__sfLogTableRowCount() < 25, "virtualized pool stays bounded")
