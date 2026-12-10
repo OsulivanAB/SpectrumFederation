@@ -2,6 +2,11 @@
 
 All notable changes to SpectrumFederation will be documented in this file.
 
+## [1.5.27-beta.2] - 2026-12-10
+
+### Changed
+- Skip hidden Att./Prep. text in roster refresh (SF-PERF-002, #488)
+
 ## [1.5.27-beta.1] - 2026-12-10
 
 ### Changed
