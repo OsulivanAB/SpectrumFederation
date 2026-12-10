@@ -67,7 +67,8 @@ function View.GlanceColumns(model)
     end
     return {
         points = model.showPoints and true or false,
-        -- Temporarily hide Att./Prep. glance columns; history still computes.
+        -- Temporarily hide Att./Prep. glance columns; history still projects on the
+        -- profile, but RosterModel no longer formats row text for them.
         attendance = false,
         preparedness = false,
         bis = true,
