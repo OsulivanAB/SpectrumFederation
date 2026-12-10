@@ -403,7 +403,10 @@ def test_github_create_uses_prerelease_for_beta(monkeypatch, tmp_path):
 
     def fake_run(cmd, **kwargs):
         commands.append(list(cmd))
-        return type("Result", (), {"stdout": "created", "returncode": 0})()
+        out = "created"
+        if list(cmd)[:3] == ["gh", "release", "view"]:
+            out = "true" if any("--prerelease" in c for c in commands) else "false"
+        return type("Result", (), {"stdout": out, "returncode": 0})()
 
     monkeypatch.setattr(publish, "release_exists", lambda tag_name, env: False)
     monkeypatch.setattr(publish, "resolve_release_target_sha", lambda repo_path=".": "abc123def")
@@ -438,7 +441,10 @@ def test_github_create_targets_checkout_head_sha(monkeypatch, tmp_path):
 
     def fake_run(cmd, **kwargs):
         commands.append(list(cmd))
-        return type("Result", (), {"stdout": "created", "returncode": 0})()
+        out = "created"
+        if list(cmd)[:3] == ["gh", "release", "view"]:
+            out = "true" if any("--prerelease" in c for c in commands) else "false"
+        return type("Result", (), {"stdout": out, "returncode": 0})()
 
     monkeypatch.setattr(publish, "release_exists", lambda tag_name, env: False)
     monkeypatch.setattr(
@@ -495,7 +501,10 @@ def test_github_stable_release_is_not_prerelease(monkeypatch, tmp_path):
 
     def fake_run(cmd, **kwargs):
         commands.append(list(cmd))
-        return type("Result", (), {"stdout": "created", "returncode": 0})()
+        out = "created"
+        if list(cmd)[:3] == ["gh", "release", "view"]:
+            out = "true" if any("--prerelease" in c for c in commands) else "false"
+        return type("Result", (), {"stdout": out, "returncode": 0})()
 
     monkeypatch.setattr(publish, "release_exists", lambda tag_name, env: False)
     monkeypatch.setattr(publish, "resolve_release_target_sha", lambda repo_path=".": "stable-sha")
@@ -527,7 +536,10 @@ def test_github_existing_release_is_updated(monkeypatch, tmp_path):
 
     def fake_run(cmd, **kwargs):
         commands.append(list(cmd))
-        return type("Result", (), {"stdout": "", "returncode": 0})()
+        out = ""
+        if list(cmd)[:3] == ["gh", "release", "view"]:
+            out = "true"
+        return type("Result", (), {"stdout": out, "returncode": 0})()
 
     monkeypatch.setattr(publish, "release_exists", lambda tag_name, env: True)
     monkeypatch.setattr(publish, "resolve_release_target_sha", lambda repo_path=".": "existing-sha")
@@ -1628,3 +1640,152 @@ def test_unexpected_curseforge_error_still_attempts_wago(tmp_path, monkeypatch, 
     assert order == ["github", "curseforge-upload", "wago-plan", "wago-upload"]
     assert "CurseForge publication failed unexpectedly" in output
     assert "CurseForge failed, Wago succeeded" in output
+
+
+class FakeGh:
+    """Mock `gh` that records commands and reports the prerelease flag it was last given."""
+
+    def __init__(self, existing_prerelease=None, report=None):
+        self.commands = []
+        self.prerelease = existing_prerelease
+        self.report = report  # force what `gh release view` reports
+
+    def __call__(self, cmd, **kwargs):
+        cmd = list(cmd)
+        self.commands.append(cmd)
+        out = ""
+        if cmd[:3] == ["gh", "release", "create"]:
+            self.prerelease = "--prerelease" in cmd
+        elif cmd[:3] == ["gh", "release", "edit"]:
+            if "--prerelease" in cmd or "--prerelease=true" in cmd:
+                self.prerelease = True
+            elif "--prerelease=false" in cmd:
+                self.prerelease = False
+        elif cmd[:3] == ["gh", "release", "view"]:
+            out = self.report if self.report is not None else ("true" if self.prerelease else "false")
+        return type("Result", (), {"stdout": out, "returncode": 0})()
+
+    def of(self, verb):
+        return [c for c in self.commands if c[:3] == ["gh", "release", verb]]
+
+
+def _release_files(tmp_path):
+    zip_path = tmp_path / "addon.zip"
+    json_path = tmp_path / "release.json"
+    notes_path = tmp_path / "notes.md"
+    zip_path.write_bytes(b"zip")
+    json_path.write_text("{}", encoding="utf-8")
+    notes_path.write_text("notes", encoding="utf-8")
+    return zip_path, json_path, notes_path
+
+
+def _publish_github(monkeypatch, tmp_path, version, gh, exists):
+    monkeypatch.setenv("GITHUB_TOKEN", "github-token")
+    zip_path, json_path, notes_path = _release_files(tmp_path)
+    monkeypatch.setattr(publish, "release_exists", lambda tag_name, env: exists)
+    monkeypatch.setattr(publish, "resolve_release_target_sha", lambda repo_path=".": "sha")
+    monkeypatch.setattr(publish.subprocess, "run", gh)
+    return publish.create_github_release(
+        version,
+        zip_path,
+        json_path,
+        "OsulivanAB/SpectrumFederation",
+        publish.classify_release(version),
+        notes_path,
+        dry_run=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("version", "exists", "start", "expected_prerelease"),
+    [
+        ("1.5.27-beta.2", False, None, True),
+        ("1.5.26", False, None, False),
+        ("1.5.27-beta.2", True, False, True),  # rerun repairs an unflagged beta
+        ("1.5.26", True, True, False),  # rerun repairs a stale prerelease flag on stable
+        ("1.5.27-beta.2", True, True, True),
+        ("1.5.26", True, False, False),
+    ],
+)
+def test_github_release_ends_with_expected_prerelease_flag(
+    monkeypatch, tmp_path, version, exists, start, expected_prerelease
+):
+    gh = FakeGh(existing_prerelease=start)
+    result = _publish_github(monkeypatch, tmp_path, version, gh, exists)
+    assert result == ("updated" if exists else "created")
+    assert gh.prerelease is expected_prerelease
+    assert gh.of("view"), "published state must be verified"
+
+
+def test_github_release_fails_closed_when_reported_state_differs(monkeypatch, tmp_path, capsys):
+    gh = FakeGh(report="false")  # GitHub claims the beta is a normal release
+    result = _publish_github(monkeypatch, tmp_path, "1.5.27-beta.2", gh, exists=False)
+    assert result is None
+    assert "isPrerelease=false" in capsys.readouterr().out
+
+
+def test_github_release_fails_closed_when_state_unreadable(monkeypatch, tmp_path):
+    def fake(cmd, **kwargs):
+        if list(cmd)[:3] == ["gh", "release", "view"]:
+            raise subprocess.CalledProcessError(1, cmd, output="", stderr="boom")
+        return type("Result", (), {"stdout": "", "returncode": 0})()
+
+    monkeypatch.setenv("GITHUB_TOKEN", "github-token")
+    zip_path, json_path, notes_path = _release_files(tmp_path)
+    monkeypatch.setattr(publish, "release_exists", lambda tag_name, env: False)
+    monkeypatch.setattr(publish, "resolve_release_target_sha", lambda repo_path=".": "sha")
+    monkeypatch.setattr(publish.subprocess, "run", fake)
+    result = publish.create_github_release(
+        "1.5.27-beta.2",
+        zip_path,
+        json_path,
+        "OsulivanAB/SpectrumFederation",
+        publish.classify_release("1.5.27-beta.2"),
+        notes_path,
+    )
+    assert result is None
+
+
+@pytest.mark.parametrize(
+    ("version", "channel", "ok"),
+    [
+        ("1.5.27-beta.2", "beta", True),
+        ("1.5.26", "stable", True),
+        ("1.5.26", "beta", False),  # stable-looking version from the beta workflow
+        ("1.5.27-beta.2", "stable", False),  # beta leaking into a stable run
+        ("1.5.27-rc.1", "stable", False),
+        ("1.5.27-alpha.1", "beta", False),
+        ("1.5.27-rc.1", "beta", False),
+        ("1.5", "stable", False),
+        ("1.5.26", None, True),
+        ("1.5.27-beta.2", None, True),
+    ],
+)
+def test_release_channel_guard(version, channel, ok):
+    assert (publish.release_channel_mismatch(version, channel) is None) is ok
+
+
+def test_main_refuses_wrong_channel_before_any_work(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    touched = []
+    monkeypatch.setattr(publish, "create_release_json", lambda *a, **k: touched.append("json"))
+    monkeypatch.setattr(publish, "create_addon_zip", lambda *a, **k: touched.append("zip"))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["publish_release.py", "1.5.26", "--interface", "120107", "--expect-channel", "beta", "--dry-run"],
+    )
+    with pytest.raises(SystemExit) as exc:
+        publish.main()
+    assert exc.value.code == 1
+    assert touched == []
+    assert "must publish a beta release" in capsys.readouterr().out
+
+
+def test_release_workflows_declare_expected_channel():
+    beta = Path(".github/workflows/post-merge-beta.yml").read_text(encoding="utf-8")
+    promote = Path(".github/workflows/promote-beta-to-main.yml").read_text(encoding="utf-8")
+    beta_calls = [l for l in beta.splitlines() if "publish_release.py" in l and "python3" in l]
+    promote_calls = [l for l in promote.splitlines() if "publish_release.py" in l and "python3" in l]
+    assert beta_calls and all("--expect-channel beta" in l for l in beta_calls)
+    assert len(promote_calls) == 2 and all("--expect-channel stable" in l for l in promote_calls)
