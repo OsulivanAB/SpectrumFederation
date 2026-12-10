@@ -2,6 +2,11 @@
 
 All notable changes to SpectrumFederation will be documented in this file.
 
+## [1.5.27-beta.1] - 2026-12-10
+
+### Changed
+- Skip verified fingerprint rescan on reload (#487)
+
 ## [1.5.26] - 2026-12-09
 
 ### Fixed
