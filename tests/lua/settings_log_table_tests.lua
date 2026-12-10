@@ -557,6 +557,129 @@ do
     assertTrue(poolAfter < 25, "pool is far smaller than a 40-row history")
 end
 
+-- Devin review on #502: a recycled cell must not keep showing its previous item
+-- tooltip when scrolling rebinds it (link changed or removed). Only a tooltip
+-- owned by that cell is touched, and unchanged links cause no tooltip work.
+do
+    local savedTooltip = GameTooltip
+    local savedLootLog = SF.LootLog
+    SF.LootLog = {
+        ExtractItemHyperlink = function(text)
+            if type(text) == "string" and text:match("^item:%d+$") then return text end
+            return nil
+        end,
+        ExtractItemRef = function(text)
+            if type(text) == "string" and text:match("^item:%d+$") then return text end
+            return nil
+        end,
+    }
+    local tip = { owner = nil, link = nil, shown = false, setLinkCalls = 0, hideCalls = 0 }
+    GameTooltip = {
+        SetOwner = function(_, owner) tip.owner = owner end,
+        IsOwned = function(_, frame) return tip.shown and tip.owner == frame end,
+        SetHyperlink = function(_, link) tip.link = link; tip.setLinkCalls = tip.setLinkCalls + 1 end,
+        SetText = function() end,
+        AddLine = function() end,
+        Show = function() tip.shown = true end,
+        Hide = function() tip.shown = false; tip.owner = nil; tip.hideCalls = tip.hideCalls + 1 end,
+    }
+
+    local panel = CreateFrame("Frame")
+    panel:SetSize(600, 400)
+    panel.__sfPageLayout = { disablePageScroll = true }
+    local pageBuilder = SF.SettingsUI:CreatePage(panel)
+    local section = pageBuilder:AddSection("Tooltip rebind")
+    section.Content:SetWidth(560)
+    local function rowsFor()
+        local rows = {}
+        for i = 1, 40 do
+            rows[i] = { text = (i == 3 or i == 7) and ("plain " .. i) or ("item:" .. i) }
+        end
+        return rows
+    end
+    SF.SettingsUI.Controls:AddLogTable(section, {
+        columns = { { key = "text", label = "Log" } },
+        rowHeight = ROW_HEIGHT,
+        rowSpacing = ROW_SPACING,
+        headerHeight = HEADER_HEIGHT,
+        height = 180,
+        fillHeight = true,
+        virtualize = true,
+        getRows = rowsFor,
+    })
+    local row = findLogTableRow(section)
+    row.__sfLogTableScroll:SetSize(560, VIEWPORT_ROWS * (ROW_HEIGHT + ROW_SPACING))
+    pageBuilder:Finalize()
+    row.__sfLogTableRefresh()
+
+    local function poolFrame(index)
+        local n = 0
+        for _, child in ipairs(row.__sfLogTableScroll.scrollChild.children) do
+            if child.kind == "Button" and child.Cells then
+                n = n + 1
+                if n == index then return child end
+            end
+        end
+    end
+    local frame1 = poolFrame(1)
+    local cell1 = frame1.Cells[1]
+    local cell2 = poolFrame(2).Cells[1]
+    assertEq(cell1.hyperlink, "item:1", "pool frame 1 starts bound to row 1")
+
+    -- Hover once, then scroll so the same frame is rebound to row 2.
+    fireEvent(cell1, "OnEnter")
+    assertEq(tip.link, "item:1", "hover shows the bound item")
+    assertTrue(tip.owner == cell1 and tip.shown, "tooltip is owned by the hovered cell")
+    row.__sfLogTableSetVerticalScroll(ROW_HEIGHT + ROW_SPACING)
+    assertEq(cell1.hyperlink, "item:2", "hovered cell was rebound to the next row")
+    assertEq(tip.link, "item:2", "tooltip follows the rebound item instead of the previous one")
+    assertTrue(tip.shown and tip.owner == cell1, "tooltip stays owned by the same cell")
+    assertEq(cell1.itemRef, "item:2", "click target is the rebound item")
+
+    -- Rebinding with the same link does no tooltip work (refresh, same data).
+    local callsBefore, hidesBefore = tip.setLinkCalls, tip.hideCalls
+    row.__sfLogTableRefresh()
+    row.__sfLogTableRefresh()
+    assertEq(tip.setLinkCalls, callsBefore, "unchanged links do not reset the tooltip")
+    assertEq(tip.hideCalls, hidesBefore, "unchanged links do not hide the tooltip")
+
+    -- Link removal: rebinding to a row with no item hides the tooltip.
+    row.__sfLogTableSetVerticalScroll(2 * (ROW_HEIGHT + ROW_SPACING))
+    assertEq(cell1.hyperlink, nil, "cell rebound to a row without an item link")
+    assertTrue(not tip.shown, "tooltip is dismissed when the link is removed")
+    assertEq(cell1.itemRef, nil, "click target is cleared with the link")
+
+    -- Unrelated tooltip owner is left alone when a different cell is rebound.
+    local outside = CreateFrame("Frame")
+    GameTooltip:SetOwner(outside)
+    GameTooltip:SetText("unrelated")
+    GameTooltip:Show()
+    local setBefore, hideBefore = tip.setLinkCalls, tip.hideCalls
+    row.__sfLogTableSetVerticalScroll(3 * (ROW_HEIGHT + ROW_SPACING))
+    assertTrue(tip.shown and tip.owner == outside, "an unrelated tooltip owner is untouched by rebinds")
+    assertEq(tip.setLinkCalls, setBefore, "no hyperlink is pushed onto an unrelated tooltip")
+    assertEq(tip.hideCalls, hideBefore, "an unrelated tooltip is not hidden")
+    GameTooltip:Hide()
+
+    -- A hovered cell that is NOT the tooltip owner (tooltip owned by another cell) is untouched.
+    fireEvent(cell2, "OnEnter")
+    local owned = tip.owner
+    assertTrue(owned == cell2, "second cell owns the tooltip")
+    local before = tip.setLinkCalls
+    local linkBefore = tip.link
+    row.__sfLogTableSetVerticalScroll(0) -- rebinds cell1 (not the owner)
+    assertTrue(tip.owner == cell2, "rebinding another cell keeps the owner's tooltip")
+    -- cell2 itself is rebound too (its link changes), so it is refreshed, not cell1.
+    assertTrue(tip.setLinkCalls >= before and tip.link == cell2.hyperlink, "owner cell tooltip matches its own rebound item")
+    assertTrue(linkBefore ~= nil, "tooltip had a link before rebind")
+
+    -- Pool stays bounded through the tooltip scenario.
+    assertTrue(row.__sfLogTableRowCount() < 25, "virtualized pool stays bounded")
+
+    GameTooltip = savedTooltip
+    SF.LootLog = savedLootLog
+end
+
 io.stdout:write(string.format("%d passed, %d failed\n", passes, failures))
 if failures > 0 then
     os.exit(1)

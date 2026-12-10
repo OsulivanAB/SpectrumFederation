@@ -3988,9 +3988,24 @@ function Controls:AddLogTable(section, opts)
 					if SF.LootLog and SF.LootLog.ExtractItemRef then
 						itemRef = SF.LootLog.ExtractItemRef(value)
 					end
+					local previousHyperlink = cell.hyperlink
 					cell.hyperlink = hyperlink
 					cell.itemRef = itemRef
 					cell.itemLinkText = hyperlink and value or nil
+					-- A recycled cell under a stationary cursor must not keep
+					-- describing its previous item. Only act when this cell owns
+					-- the tooltip and its link actually changed.
+					if previousHyperlink ~= hyperlink
+						and GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(cell)
+					then
+						if hyperlink and GameTooltip.SetHyperlink then
+							GameTooltip:SetOwner(cell, "ANCHOR_RIGHT")
+							GameTooltip:SetHyperlink(hyperlink)
+							GameTooltip:Show()
+						elseif GameTooltip.Hide then
+							GameTooltip:Hide()
+						end
+					end
 				end
 			end
 			if availableWidth and availableWidth > 0 then
