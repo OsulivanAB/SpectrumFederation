@@ -4121,10 +4121,12 @@ function Controls:AddLogTable(section, opts)
 			if visibleCount < 4 then
 				visibleCount = 4
 			end
-			-- Hard cap so repeated refreshes cannot allocate unbounded frames.
-			local maxPool = opts.maxVirtualRows or 48
-			if visibleCount > maxPool then
-				visibleCount = maxPool
+			-- The pool is sized from the viewport (never from history length), so
+			-- frames stay bounded by window height while every row stays reachable.
+			-- A fixed default cap would hide the oldest rows in tall windows;
+			-- maxVirtualRows is an explicit per-table opt-in only.
+			if opts.maxVirtualRows and visibleCount > opts.maxVirtualRows then
+				visibleCount = opts.maxVirtualRows
 			end
 			if firstIndex > total then
 				firstIndex = math.max(1, total - visibleCount + 1)

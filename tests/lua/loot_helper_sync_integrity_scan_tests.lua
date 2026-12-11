@@ -745,7 +745,8 @@ local function heartbeatOnce(localLogs, remoteLogs, useOracle)
     Sync.QueueRepairRanges = savedQueue
     Sync.cfg.catchupOnHeartbeatCooldownSec = prevCooldown
     PLAYER = "Owner-Garona"
-    return total, canon(queued), payload
+    local queuedRaw = queued
+    return total, canon(queued), payload, queuedRaw
 end
 
 local function mismatchVisits(localLogs, remoteLogs, useOracle)
@@ -766,13 +767,23 @@ for _, total in ipairs({ 20, 50, 200, 1000, 5000, 20000 }) do
     local bv, bn = mismatchVisits(localLogs, remoteLogs, true)
     local av, an = mismatchVisits(localLogs, remoteLogs, false)
     local hbBefore, queuedBefore = heartbeatOnce(localLogs, remoteLogs, true)
-    local hbAfter, queuedAfter = heartbeatOnce(localLogs, remoteLogs, false)
+    local hbAfter, queuedAfter, _, rawAfter = heartbeatOnce(localLogs, remoteLogs, false)
     local windows = 0
     for _, ws in pairs(summaryOf(remoteLogs)) do windows = windows + #ws end
     io.stdout:write(string.format("%8d %8d | %14d %14d | %14d %14d\n", #localLogs, windows, bv, av, hbBefore, hbAfter))
     assertEq(an, bn, "heartbeat size " .. total .. ": same number of integrity ranges")
     assertEq(queuedAfter, queuedBefore, "heartbeat size " .. total .. ": QueueRepairRanges receives identical ranges")
-    assertTrue(#queuedAfter > 0 or total == 0, "heartbeat size " .. total .. ": integrity repair was actually queued")
+    -- Inspect the raw queue (the serialized string is "{}" when empty, so its length proves nothing).
+    local integrityCalls, integrityRangeCount = 0, 0
+    for _, call in ipairs(rawAfter) do
+        if call.mode == "integrity" and call.reason == "heartbeat-integrity" then
+            integrityCalls = integrityCalls + 1
+            integrityRangeCount = integrityRangeCount + #(call.ranges or {})
+        end
+    end
+    assertTrue(integrityCalls >= 1 and integrityRangeCount >= 1,
+        "heartbeat size " .. total .. ": a non-empty integrity repair queue with ranges was produced (" .. integrityCalls .. " calls, " .. integrityRangeCount .. " ranges)")
+    assertEq(integrityRangeCount, an, "heartbeat size " .. total .. ": queued integrity ranges equal the computed mismatches")
     assertTrue(av <= #localLogs, "size " .. total .. ": integrity pass visits each log at most once (" .. av .. " <= " .. #localLogs .. ")")
     assertTrue(bv >= windows * 1 and (windows < 2 or bv > av), "size " .. total .. ": original grows with windows x logs")
 end

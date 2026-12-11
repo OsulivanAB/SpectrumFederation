@@ -615,6 +615,10 @@ local function stateFilters(ctx)
     }
 end
 
+local function maxFramesFor(viewportRows)
+    return math.ceil((viewportRows * STRIDE - 2) / STRIDE) + 2
+end
+
 local function checkWindow(ctx, profile, label, expected)
     local bound = boundRows(ctx.row)
     local offset = ctx.row.__sfLogTableGetVerticalScroll()
@@ -624,12 +628,18 @@ local function checkWindow(ctx, profile, label, expected)
         if bound[1] and expected[i].date == bound[1].date then first = i break end
     end
     local expectedFirst = math.floor(offset / STRIDE) + 1
-    local ok = (#expected == 0 and #bound == 0) or (#bound > 0 and #bound <= 48 and first > 0)
-    -- The window covers the rows at the scroll offset (the last page may start earlier).
+    local ok = (#expected == 0 and #bound == 0) or (#bound > 0 and first > 0)
+    -- The window must cover BOTH ends of the viewport: the first row at the scroll offset
+    -- (the last page may start earlier) and the last row that intersects the viewport.
+    local viewportHeight = math.max(1, ctx.scroll:GetHeight() - 2)
+    local lastVisible = math.min(#expected, math.floor((offset + viewportHeight - 1) / STRIDE) + 1)
     if first > 0 and first > expectedFirst then ok = false end
+    if #expected > 0 and first > 0 and first + #bound - 1 < lastVisible then ok = false end
     for i, data in ipairs(bound) do
         if not sameRow(data, expected[first + i - 1]) then ok = false end
     end
+    -- Pool is bounded by the viewport, never by history.
+    if #bound > math.ceil(viewportHeight / STRIDE) + 2 then ok = false end
     assertTrue(ok, label .. ": bound rows match reference rows " .. first .. ".." .. (first + #bound - 1) .. " (" .. #bound .. " frames bound)")
     return bound, first
 end
@@ -667,7 +677,7 @@ for _, size in ipairs({ 1000, 10000 }) do
 
     -- Frame/region bounds.
     local poolAfterOpen = row.__sfLogTableRowCount()
-    assertTrue(poolAfterOpen <= 48, size .. ": row pool is capped (" .. poolAfterOpen .. " frames for " .. size .. " rows)")
+    assertTrue(poolAfterOpen <= math.ceil((VIEWPORT_ROWS * STRIDE - 2) / STRIDE) + 2, size .. ": row pool follows the viewport, not history (" .. poolAfterOpen .. " frames for " .. size .. " rows)")
     assertTrue(row.__sfLogTableVirtualize == true, size .. ": Loot Logs table is virtualized")
 
     -- Scrolling: top, middle, last row.
@@ -721,7 +731,7 @@ for _, size in ipairs({ 1000, 10000 }) do
     local regionsBeforeResize = REGION_COUNT
     ctx.scroll:SetSize(860, 30 * STRIDE)
     local poolTall = row.__sfLogTableRowCount()
-    assertTrue(poolTall <= 48, size .. ": taller viewport pool is capped (" .. poolTall .. ")")
+    assertTrue(poolTall <= math.ceil((30 * STRIDE - 2) / STRIDE) + 2, size .. ": taller viewport pool follows the viewport (" .. poolTall .. ")")
     checkWindow(ctx, profile, size .. " after resize", expectedAll)
     local regionsAfterFirstResize = REGION_COUNT
     for i = 1, 25 do
@@ -732,6 +742,25 @@ for _, size in ipairs({ 1000, 10000 }) do
     row.__sfLogTableSetVerticalScroll(0)
     assertEq(REGION_COUNT, regionsAfterFirstResize, size .. ": repeated resize/scroll creates no further frames/regions")
     assertTrue(row.__sfLogTableRowCount() == poolTall, size .. ": pool stable after 25 resize cycles")
+
+    -- Tall window (taller than the old 48-row cap allowed): every row stays reachable,
+    -- the window covers both viewport ends mid-scroll, and frames track the viewport only.
+    do
+        local TALL_ROWS = 70
+        ctx.scroll:SetSize(860, TALL_ROWS * STRIDE)
+        local tallPool = row.__sfLogTableRowCount()
+        local tallMax = maxFramesFor(TALL_ROWS)
+        assertTrue(tallPool > 48 and tallPool <= tallMax, size .. ": tall viewport pool follows the viewport (" .. tallPool .. " frames, bound " .. tallMax .. ")")
+        row.__sfLogTableSetVerticalScroll(0)
+        checkWindow(ctx, profile, size .. " tall top", expectedAll)
+        row.__sfLogTableSetVerticalScroll(math.floor(total / 2) * STRIDE + 7)
+        checkWindow(ctx, profile, size .. " tall middle", expectedAll)
+        local tallContent = total * STRIDE - ROW_SPACING
+        row.__sfLogTableSetVerticalScroll(tallContent - (ctx.scroll:GetHeight() - 2))
+        local tb, tf = checkWindow(ctx, profile, size .. " tall bottom", expectedAll)
+        assertTrue(tf + #tb - 1 == total and sameRow(tb[#tb], expectedAll[total]), size .. ": oldest entry reachable in a tall window")
+        ctx.scroll:SetSize(860, 30 * STRIDE)
+    end
 
     -- Resize also rebuilds rows each time (existing refresh contract): record work per resize.
     resetLookup()

@@ -709,33 +709,125 @@ do
     assertEq(tip.setLinkCalls, hoverlessCalls, "no tooltip for a recycled cell outside hover")
     assertTrue(not tip.shown, "tooltip stays closed when the pointer is not on the cell")
 
-    -- Hidden row: hover ends when the pooled frame is hidden, so a later rebind stays silent.
+    -- Hidden row: production must dismiss a tooltip owned by a row it hides, and a later
+    -- rebind of that pooled frame to a different link (pointer elsewhere) must stay silent.
     local ROW_STRIDE = ROW_HEIGHT + ROW_SPACING
     row.__sfLogTableSetVerticalScroll(0)
-    local lastFrame = poolFrame(row.__sfLogTableRowCount())
+    local lastIndex = row.__sfLogTableRowCount()
+    local lastFrame = poolFrame(lastIndex)
     local lastCell = lastFrame.Cells[1]
+    assertEq(lastCell.hyperlink, "item:" .. lastIndex, "last pool frame is bound to an item row")
     fireEvent(lastCell, "OnEnter")
-    assertTrue(lastCell.__sfHovered == true, "hover recorded on the last pool cell")
-    GameTooltip:Hide()
-    -- Shrink data so the last pool frame is hidden by the virtual window.
-    local shrink = true
+    assertTrue(lastCell.__sfHovered == true and tip.shown and tip.owner == lastCell, "last pool cell is hovered and owns the tooltip")
+    -- Do NOT hide the tooltip ourselves: the shrink must hide the row and dismiss it.
     row.__sfLogTableScroll:SetSize(560, 3 * ROW_STRIDE)
     row.__sfLogTableRefresh()
-    if not lastFrame:IsShown() then
-        assertTrue(lastCell.__sfHovered == false, "hiding a pooled row clears its hover")
-        local calls = tip.setLinkCalls
-        row.__sfLogTableScroll:SetSize(560, VIEWPORT_ROWS * ROW_STRIDE)
-        row.__sfLogTableRefresh()
-        assertEq(tip.setLinkCalls, calls, "rebinding a formerly hidden row opens no tooltip")
-    else
-        pass("viewport kept the last pool frame visible; hidden-row case not applicable")
-    end
+    assertTrue(not lastFrame:IsShown(), "shrinking the viewport hides the last pooled row")
+    assertTrue(not tip.shown, "production dismisses a tooltip owned by a hidden row")
+    assertTrue(lastCell.__sfHovered == false, "hiding a pooled row clears its hover")
+    local calls = tip.setLinkCalls
+    row.__sfLogTableSetVerticalScroll(ROW_STRIDE) -- offset shifts; hidden frame keeps its old link
+    row.__sfLogTableScroll:SetSize(560, VIEWPORT_ROWS * ROW_STRIDE) -- frame reshown, bound to a different row
+    assertTrue(lastFrame:IsShown() and lastCell.hyperlink ~= "item:" .. lastIndex, "pooled frame rebinds to a different link")
+    assertEq(tip.setLinkCalls, calls, "rebinding a formerly hidden row opens no tooltip")
+    assertTrue(not tip.shown, "no tooltip is shown for the rebound frame outside hover")
+    row.__sfLogTableSetVerticalScroll(0)
 
     -- Pool stays bounded through the tooltip scenario.
     assertTrue(row.__sfLogTableRowCount() < 25, "virtualized pool stays bounded")
 
     GameTooltip = savedTooltip
     SF.LootLog = savedLootLog
+end
+
+-- Tall windows: the pool follows the viewport (never the history), the final row is
+-- reachable, the bound window covers both viewport ends at every scroll position, and
+-- pool growth/shrink is stable. Two configurations: Loot Logs-like (spacing 1) and
+-- Guild Supplies Logs-like (rowHeight 22, default spacing, no overrides). Both pages use
+-- this same AddLogTable renderer with no maxVirtualRows override.
+do
+    local function runConfig(label, tableOpts, stride)
+        local function build(total, viewportRows)
+            local panel = CreateFrame("Frame")
+            panel:SetSize(600, 400)
+            panel.__sfPageLayout = { disablePageScroll = true }
+            local pageBuilder = SF.SettingsUI:CreatePage(panel)
+            local section = pageBuilder:AddSection(label)
+            section.Content:SetWidth(560)
+            local def = { columns = { { key = "text", label = "Log" } }, fillHeight = true, virtualize = true,
+                getRows = function() return makeRows(total) end }
+            for k, v in pairs(tableOpts) do def[k] = v end
+            SF.SettingsUI.Controls:AddLogTable(section, def)
+            local row = findLogTableRow(section)
+            row.__sfLogTableScroll:SetSize(560, viewportRows * stride)
+            pageBuilder:Finalize()
+            row.__sfLogTableRefresh()
+            return row
+        end
+        local function boundIndexes(row)
+            local first, last, count
+            for _, text in ipairs(visibleRowTexts(row)) do
+                local n = tonumber(text:match("^Log (%d+)$"))
+                if n then
+                    first = (first and math.min(first, n)) or n
+                    last = (last and math.max(last, n)) or n
+                    count = (count or 0) + 1
+                end
+            end
+            return first, last, count or 0
+        end
+        local function check(row, total, viewportRows, tag)
+            local vh = math.max(1, row.__sfLogTableScroll:GetHeight() - 2)
+            local off = row.__sfLogTableGetVerticalScroll()
+            local first, last, count = boundIndexes(row)
+            local expectedFirst = math.floor(off / stride) + 1
+            local lastVisible = math.min(total, math.floor((off + vh - 1) / stride) + 1)
+            assertTrue(first ~= nil and first <= expectedFirst and last >= lastVisible and count == last - first + 1,
+                string.format("%s %s: bound %s..%s covers viewport rows %d..%d", label, tag, tostring(first), tostring(last), expectedFirst, lastVisible))
+            return first, last, count
+        end
+        local pools = {}
+        for _, viewportRows in ipairs({ 20, 45, 70, 120 }) do
+            for _, total in ipairs({ 100, 300, 5000 }) do
+                local row = build(total, viewportRows)
+                local contentH = total * stride - (tableOpts.rowSpacing or 1)
+                local vh = row.__sfLogTableScroll:GetHeight() - 2
+                local maxScroll = math.max(0, contentH - vh)
+                local tag = viewportRows .. "r/" .. total
+                check(row, total, viewportRows, tag .. " top")
+                row.__sfLogTableSetVerticalScroll(math.floor(maxScroll / 2) + 5)
+                check(row, total, viewportRows, tag .. " mid")
+                row.__sfLogTableSetVerticalScroll(maxScroll)
+                local _, last = check(row, total, viewportRows, tag .. " bottom")
+                if maxScroll > 0 then
+                    assertEq(last, total, label .. " " .. tag .. ": final row reachable at max scroll")
+                end
+                local pool = row.__sfLogTableRowCount()
+                assertTrue(pool <= math.ceil(vh / stride) + 2, string.format("%s %s: pool %d bounded by viewport", label, tag, pool))
+                pools[viewportRows] = pools[viewportRows] or {}
+                pools[viewportRows][#pools[viewportRows] + 1] = pool
+            end
+            local p = pools[viewportRows]
+            assertEq(p[3], p[2], label .. " viewport " .. viewportRows .. ": pool identical for 300 and 5000 rows")
+        end
+        -- Grow then shrink: frames follow the viewport, stable across cycles, no growth afterwards.
+        local row = build(5000, 20)
+        local small = row.__sfLogTableRowCount()
+        row.__sfLogTableScroll:SetSize(560, 100 * stride)
+        local big = row.__sfLogTableRowCount()
+        assertTrue(big > 48 and big > small, label .. ": pool grows with the viewport (" .. small .. " -> " .. big .. ")")
+        for _ = 1, 10 do
+            row.__sfLogTableScroll:SetSize(560, 20 * stride)
+            row.__sfLogTableScroll:SetSize(560, 100 * stride)
+        end
+        assertEq(row.__sfLogTableRowCount(), big, label .. ": pool is stable across resize cycles")
+        local _, _, shownTall = boundIndexes(row)
+        row.__sfLogTableScroll:SetSize(560, 20 * stride)
+        local _, _, shownSmall = boundIndexes(row)
+        assertTrue(shownSmall < shownTall and shownSmall <= math.ceil((20 * stride - 2) / stride) + 2, label .. ": shrinking hides surplus rows")
+    end
+    runConfig("Loot Logs-like", { rowHeight = ROW_HEIGHT, rowSpacing = ROW_SPACING, headerHeight = HEADER_HEIGHT, height = 180 }, ROW_HEIGHT + ROW_SPACING)
+    runConfig("Guild Supplies Logs-like", { rowHeight = 22, minHeight = 280 }, 22 + 1)
 end
 
 io.stdout:write(string.format("%d passed, %d failed\n", passes, failures))
