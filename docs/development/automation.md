@@ -179,6 +179,26 @@ Classification comes from the version string, not from the current git branch:
 
 Matching is case-insensitive (`1.5.0-BETA.2` is a GitHub prerelease, Wago `beta`, and CurseForge `beta`).
 
+### Release channel guards
+
+WowUp decides Stable versus Beta from provider metadata, not from our branch names, so the publisher protects that metadata directly:
+
+- `--expect-channel beta|stable` is passed by every workflow call (`post-merge-beta.yml` uses `beta`; the promotion dry run and real publish use `stable`). The publisher exits before building anything when the version does not fit: `beta` requires `X.Y.Z-beta.N`, `stable` requires plain `X.Y.Z`. A stable-looking version from the beta workflow, or a beta version from promotion, can no longer publish silently.
+- The GitHub prerelease flag is set explicitly on every create **and** every rerun (`--prerelease=true|false`). A rerun of a stable tag clears a stale prerelease flag.
+- After create or update, the publisher reads `isPrerelease` back from GitHub and fails the run when it differs from the classification, or cannot be read.
+
+### Verify the channel in WowUp (read-only)
+
+Selected channel, provider classification, and the offered candidate are three separate things. Record all three:
+
+1. **Provider.** My Addons → right-click the addon → **Providers** (or the source icon). Note whether it is GitHub (installed by URL), WowUp Hub, Wago, or CurseForge. The WowUp Hub did not list this repository when last checked, so a GitHub-URL install is the usual case.
+2. **Selected channel.** For the Hub, Wago, and CurseForge, right-click → **Channel**. For a direct GitHub install WowUp offers no per-addon channel (`allowChannelChange = false`); it uses the *client's default channel* under Options → Clients.
+3. **Offered candidate.** Refresh, then compare the offered version with the [release list](https://github.com/OsulivanAB/SpectrumFederation/releases). A `-beta.N` version is a Pre-release; the highest version without a suffix is the stable one.
+
+Expected: a client whose default channel is **Stable** is offered the newest stable version (never a `-beta` one, even when the beta is newer). A client on **Beta** is offered the newest of beta or stable.
+
+Known WowUp behavior (read from WowUp source, `github-addon-provider.ts`): the direct GitHub provider labels the file it returns as **Stable** regardless of the release's prerelease flag. A Beta-channel client that is offered `-beta.N` can therefore display the channel as "Stable" even though the candidate is correct. That label is WowUp's, not ours; trust the offered version, not the label.
+
 ### Project IDs and Retail patch
 
 The public Wago project ID is stored as `## X-Wago-ID:` on the parent TOC and on every packaged child TOC. Child addons reuse that same ID; they do not get a second Wago project. WowUp and Wago use the shared ID to install the sibling folders from one listing. The publisher reads the parent TOC field instead of hard-coding the ID in workflows.
@@ -245,7 +265,7 @@ The promotion workflow already runs this with `--dry-run` during its validation 
 
 ### Tests
 
-Release classification, CurseForge and Wago metadata, credential handling, and mocked HTTP behavior are covered by `tests/test_publish_release.py`.
+Release classification, channel guards, GitHub rerun/prerelease verification, CurseForge and Wago metadata, credential handling, and mocked HTTP behavior are covered by `tests/test_publish_release.py`.
 
 ## Roll back a release
 
