@@ -320,7 +320,7 @@ function SF:RehydrateLootHelperDB()
 
 			-- Rebuild indexes/counters if available
 			if profile.RebuildLogIndex then
-				profile:RebuildLogIndex()
+				profile:RebuildLogIndex({ reuseVerifiedFingerprintScan = true })
 			end
 			-- Upgrade path: a 1.5.4 bonus row is already stored, so merge
 			-- dedupe will never insert it again. Followers scan here too.

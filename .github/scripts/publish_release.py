@@ -196,6 +196,32 @@ def classify_release(version):
     )
 
 
+EXPECTED_CHANNELS = ("beta", "stable")
+
+
+def release_channel_mismatch(version, expected_channel):
+    """Return an error message when the version does not belong to the expected channel.
+
+    `beta` runs publish prerelease versions (`X.Y.Z-beta.N`); `stable` runs publish
+    plain `X.Y.Z`. Without this check a stable-looking version published from the
+    beta workflow (or the reverse) would silently land in the wrong WowUp channel.
+    """
+    if expected_channel is None:
+        return None
+    if expected_channel not in EXPECTED_CHANNELS:
+        return f"Unknown expected channel {expected_channel!r}"
+    classification = classify_release(version)
+    if expected_channel == "stable":
+        if classification.is_prerelease:
+            return f"Version {version!r} is a prerelease but this run must publish a stable release"
+        if not re.fullmatch(r"\d+\.\d+\.\d+", version or ""):
+            return f"Version {version!r} is not a plain X.Y.Z stable version"
+        return None
+    if not re.fullmatch(r"\d+\.\d+\.\d+-beta\.\d+", version or ""):
+        return f"Version {version!r} is not an X.Y.Z-beta.N version but this run must publish a beta release"
+    return None
+
+
 def toc_path_for_addon(addon_name):
     """Return the primary TOC path for an addon folder."""
     return Path(addon_name) / f"{addon_name}.toc"
@@ -720,6 +746,35 @@ def resolve_release_target_sha(repo_path="."):
     return sha
 
 
+def verify_github_prerelease_state(tag_name, expected_prerelease, env):
+    """Confirm GitHub reports the release with the expected prerelease flag.
+
+    WowUp (and other GitHub consumers) decide Stable vs Beta from this flag, so a
+    published beta that GitHub reports as a normal release would be offered to
+    Stable-channel users. Fail closed when the state cannot be confirmed.
+    """
+    try:
+        result = subprocess.run(
+            ["gh", "release", "view", tag_name, "--json", "isPrerelease", "--jq", ".isPrerelease"],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+    except subprocess.CalledProcessError as error:
+        log_command_failure(f"Could not confirm prerelease state of {tag_name}", error)
+        return False
+    reported = (getattr(result, "stdout", "") or "").strip().lower()
+    expected = "true" if expected_prerelease else "false"
+    if reported != expected:
+        print(
+            f"::error ::GitHub reports {tag_name} with isPrerelease={reported or 'unknown'}; "
+            f"expected {expected}. Stable-channel users could be offered the wrong build."
+        )
+        return False
+    return True
+
+
 def update_github_release(tag_name, release_name, notes_path, zip_path, json_path, is_prerelease, env):
     """Update an existing GitHub release and replace assets."""
     print(f"[publish-release] Release {tag_name} already exists; updating it instead")
@@ -731,8 +786,9 @@ def update_github_release(tag_name, release_name, notes_path, zip_path, json_pat
         "--notes-file", str(notes_path),
     ]
 
-    if is_prerelease:
-        edit_cmd.append("--prerelease")
+    # Always state the flag explicitly. A rerun of a stable tag must clear a stale
+    # prerelease flag, and a rerun of a beta tag must never leave it unflagged.
+    edit_cmd.append(f"--prerelease={'true' if is_prerelease else 'false'}")
 
     upload_cmd = [
         "gh", "release", "upload",
@@ -757,6 +813,8 @@ def update_github_release(tag_name, release_name, notes_path, zip_path, json_pat
             text=True,
             env=env,
         )
+        if not verify_github_prerelease_state(tag_name, is_prerelease, env):
+            return None
         print("[publish-release] ✓ GitHub release updated successfully")
         return "updated"
     except subprocess.CalledProcessError as error:
@@ -834,6 +892,8 @@ def create_github_release(version, zip_path, json_path, repo, classification, no
         if result.stdout:
             print(sanitize_output(result.stdout))
 
+        if not verify_github_prerelease_state(tag_name, is_prerelease, gh_env):
+            return None
         return "created"
     except subprocess.CalledProcessError as error:
         log_command_failure("Failed to create GitHub release", error)
@@ -1994,12 +2054,23 @@ def main():
         help="GitHub repository (default: OsulivanAB/SpectrumFederation)"
     )
     parser.add_argument(
+        "--expect-channel",
+        choices=EXPECTED_CHANNELS,
+        default=None,
+        help="Refuse to publish unless the version belongs to this channel "
+             "(beta = X.Y.Z-beta.N, stable = X.Y.Z)",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Don't actually create release, just show what would be done"
     )
     
     args = parser.parse_args()
+    mismatch = release_channel_mismatch(args.version, args.expect_channel)
+    if mismatch:
+        print(f"::error ::{mismatch}")
+        sys.exit(1)
     classification = classify_release(args.version)
     
     print("[publish-release] Starting release process...")

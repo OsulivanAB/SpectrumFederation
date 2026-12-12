@@ -27,6 +27,7 @@ EARLY_PREP = REPO_ROOT / "SpectrumFederation" / "modules" / "RaidEquipment" / "E
 PRESENCE_TESTS = REPO_ROOT / "tests" / "lua" / "raid_check_presence_tests.lua"
 ITEM_LEVEL_CONFIG_TESTS = REPO_ROOT / "tests" / "lua" / "raid_check_item_level_config_tests.lua"
 GLANCE_TESTS = REPO_ROOT / "tests" / "lua" / "roster_glance_tests.lua"
+REFRESH_WORK_TESTS = REPO_ROOT / "tests" / "lua" / "roster_refresh_work_tests.lua"
 SCHEMA = REPO_ROOT / "SpectrumFederation" / "modules" / "Settings" / "Schema.lua"
 RAID_EQUIPMENT_PAGE = (
     REPO_ROOT / "SpectrumFederation" / "modules" / "UI" / "Settings" / "Pages" / "RaidEquipment.lua"
@@ -158,6 +159,11 @@ def test_raid_check_presence_production_lua():
 def test_roster_glance_production_lua():
     _run_lua(GLANCE_TESTS, "Loot Helper glance roster")
     assert GLANCE_TESTS.exists()
+
+
+def test_roster_refresh_work_production_lua():
+    _run_lua(REFRESH_WORK_TESTS, "Loot Helper roster refresh work")
+    assert REFRESH_WORK_TESTS.exists()
 
 
 def test_raid_equipment_auto_refresh_defaults_off():

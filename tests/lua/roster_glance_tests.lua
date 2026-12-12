@@ -186,20 +186,20 @@ end
 assertTrue(aliceRow.showPoints, "point-based mode shows the Points column")
 assertEq(aliceRow.pointName, "DKP", "point column uses the configured point name")
 assertEq(aliceRow.points, 12, "point-based row shows identity points")
-assertEq(aliceRow.attendanceText, "96%", "attendance percent still comes from presence history")
-assertEq(aliceRow.preparednessText, "80%", "preparedness percent still comes from prepared-and-present history")
+assertEq(aliceRow.attendanceText, nil, "hidden Att. text is not built for the roster row (#488)")
+assertEq(aliceRow.preparednessText, nil, "hidden Prep. text is not built for the roster row (#488)")
+assertEq(makeProfile(false):GetRaidCheckAttendanceDisplay("Alice-Garona"), "96%", "attendance percent still comes from presence history")
+assertEq(makeProfile(false):GetRaidCheckPreparednessDisplay("Alice-Garona"), "80%", "preparedness percent still comes from prepared-and-present history")
 assertEq(aliceRow.bisText, "5/16", "BiS uses canonical occupied slots out of Bis.SLOTS")
 assertEq(aliceRow.readinessState, "not_ready", "readiness uses cached equipment evaluation")
 assertEq(aliceRow.readinessTooltip, "Chest Enchant", "not-ready tooltip reuses Policy missing reasons")
-assertEq(bobRow.attendanceText, "—", "player with no presence history still projects an em dash")
-assertEq(bobRow.preparednessText, "—", "player with no preparedness history still projects an em dash")
 assertEq(bobRow.bisText, "0/16", "unused BiS board is 0/16")
 assertEq(bobRow.readinessState, "unknown", "missing cache is Unknown rather than Not Ready")
 
 local potRows = Model:Build(makeProfile(true))
 assertEq(#potRows, 2, "reward pot roster still lists members")
 assertTrue(not potRows[1].showPoints and not potRows[2].showPoints, "reward pot hides the Points column")
-assertEq(potRows[1].attendanceText ~= nil and potRows[1].attendanceText ~= "", true, "attendance history still projects in reward pot")
+assertEq(makeProfile(true):GetRaidCheckAttendanceDisplay("Alice-Garona"), "96%", "attendance history still projects in reward pot")
 
 assertEq(inspectQueued, 0, "roster build does not queue inspects")
 
@@ -236,12 +236,6 @@ local boomProfile = makeProfile(false)
 function boomProfile:GetIdentityPoints()
     error("identity boom")
 end
-function boomProfile:GetRaidCheckAttendanceDisplay()
-    error("attendance boom")
-end
-function boomProfile:GetRaidCheckPreparednessDisplay()
-    error("preparedness boom")
-end
 local reportedErrors = {}
 function geterrorhandler()
     return function(message)
@@ -255,7 +249,7 @@ end
 local boomRows = Model:Build(boomProfile)
 assertEq(#boomRows, 2, "glance helper errors do not wipe the out-of-raid roster")
 assertEq(boomRows[1].readinessState, "unknown", "failed readiness falls back to unknown")
-assertTrue(#reportedErrors >= 2, "caught glance errors are forwarded to geterrorhandler")
+assertTrue(#reportedErrors >= 1, "caught glance errors are forwarded to geterrorhandler")
 SF.RaidCheck.GetCachedEquipmentReadiness = originalReady
 
 function IsInRaid()

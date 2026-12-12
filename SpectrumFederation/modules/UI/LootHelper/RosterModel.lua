@@ -293,6 +293,9 @@ function Model:Build(profile)
         local inRaid = raidInfo ~= nil
 
         if showMembersNotInRaid or inRaid then
+            -- Att./Prep. glance text is not built here: RosterView.GlanceColumns
+            -- never requests those columns. History stays available through
+            -- profile:GetRaidCheckAttendanceDisplay / GetRaidCheckPreparednessDisplay.
             local m = entry.member
             local points = (m and m.GetPointBalance and m:GetPointBalance()) or (m and m.pointBalance) or 0
             if profile.GetIdentityPoints then
@@ -301,24 +304,6 @@ function Model:Build(profile)
                     points = identityPoints
                 else
                     ReportCaughtError("Loot Helper roster GetIdentityPoints(" .. tostring(id) .. ")", identityPoints)
-                end
-            end
-            local attendanceText = "—"
-            if profile.GetRaidCheckAttendanceDisplay then
-                local okAtt, att = pcall(profile.GetRaidCheckAttendanceDisplay, profile, id)
-                if okAtt and type(att) == "string" and att ~= "" then
-                    attendanceText = att
-                elseif not okAtt then
-                    ReportCaughtError("Loot Helper roster GetRaidCheckAttendanceDisplay(" .. tostring(id) .. ")", att)
-                end
-            end
-            local preparednessText = "—"
-            if profile.GetRaidCheckPreparednessDisplay then
-                local okPrep, prep = pcall(profile.GetRaidCheckPreparednessDisplay, profile, id)
-                if okPrep and type(prep) == "string" and prep ~= "" then
-                    preparednessText = prep
-                elseif not okPrep then
-                    ReportCaughtError("Loot Helper roster GetRaidCheckPreparednessDisplay(" .. tostring(id) .. ")", prep)
                 end
             end
             local bisUsed, bisPossible = 0, 16
@@ -361,8 +346,6 @@ function Model:Build(profile)
                 points = tonumber(points) or 0,
                 showPoints = not rewardPot,
                 pointName = (profile.GetPointName and profile:GetPointName()) or "Points",
-                attendanceText = attendanceText,
-                preparednessText = preparednessText,
                 bisText = string.format("%d/%d", bisUsed, bisPossible),
                 readinessState = readiness.state,
                 readinessTooltip = readiness.tooltip,
