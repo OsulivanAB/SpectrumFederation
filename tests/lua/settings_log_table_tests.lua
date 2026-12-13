@@ -557,6 +557,279 @@ do
     assertTrue(poolAfter < 25, "pool is far smaller than a 40-row history")
 end
 
+-- Devin review on #502: a recycled cell must not keep showing its previous item
+-- tooltip when scrolling rebinds it (link changed or removed). Only a tooltip
+-- owned by that cell is touched, and unchanged links cause no tooltip work.
+do
+    local savedTooltip = GameTooltip
+    local savedLootLog = SF.LootLog
+    SF.LootLog = {
+        ExtractItemHyperlink = function(text)
+            if type(text) == "string" and text:match("^item:%d+$") then return text end
+            return nil
+        end,
+        ExtractItemRef = function(text)
+            if type(text) == "string" and text:match("^item:%d+$") then return text end
+            return nil
+        end,
+    }
+    local tip = { owner = nil, link = nil, shown = false, setLinkCalls = 0, hideCalls = 0 }
+    GameTooltip = {
+        SetOwner = function(_, owner) tip.owner = owner end,
+        IsOwned = function(_, frame) return tip.shown and tip.owner == frame end,
+        IsShown = function() return tip.shown end,
+        SetHyperlink = function(_, link) tip.link = link; tip.setLinkCalls = tip.setLinkCalls + 1 end,
+        SetText = function() end,
+        AddLine = function() end,
+        Show = function() tip.shown = true end,
+        Hide = function() tip.shown = false; tip.owner = nil; tip.hideCalls = tip.hideCalls + 1 end,
+    }
+
+    local panel = CreateFrame("Frame")
+    panel:SetSize(600, 400)
+    panel.__sfPageLayout = { disablePageScroll = true }
+    local pageBuilder = SF.SettingsUI:CreatePage(panel)
+    local section = pageBuilder:AddSection("Tooltip rebind")
+    section.Content:SetWidth(560)
+    local function rowsFor()
+        local rows = {}
+        for i = 1, 40 do
+            rows[i] = { text = (i == 3 or i == 7) and ("plain " .. i) or ("item:" .. i) }
+        end
+        return rows
+    end
+    SF.SettingsUI.Controls:AddLogTable(section, {
+        columns = { { key = "text", label = "Log" } },
+        rowHeight = ROW_HEIGHT,
+        rowSpacing = ROW_SPACING,
+        headerHeight = HEADER_HEIGHT,
+        height = 180,
+        fillHeight = true,
+        virtualize = true,
+        getRows = rowsFor,
+    })
+    local row = findLogTableRow(section)
+    row.__sfLogTableScroll:SetSize(560, VIEWPORT_ROWS * (ROW_HEIGHT + ROW_SPACING))
+    pageBuilder:Finalize()
+    row.__sfLogTableRefresh()
+
+    local function poolFrame(index)
+        local n = 0
+        for _, child in ipairs(row.__sfLogTableScroll.scrollChild.children) do
+            if child.kind == "Button" and child.Cells then
+                n = n + 1
+                if n == index then return child end
+            end
+        end
+    end
+    local frame1 = poolFrame(1)
+    local cell1 = frame1.Cells[1]
+    local cell2 = poolFrame(2).Cells[1]
+    assertEq(cell1.hyperlink, "item:1", "pool frame 1 starts bound to row 1")
+
+    -- Hover once, then scroll so the same frame is rebound to row 2.
+    fireEvent(cell1, "OnEnter")
+    assertEq(tip.link, "item:1", "hover shows the bound item")
+    assertTrue(tip.owner == cell1 and tip.shown, "tooltip is owned by the hovered cell")
+    row.__sfLogTableSetVerticalScroll(ROW_HEIGHT + ROW_SPACING)
+    assertEq(cell1.hyperlink, "item:2", "hovered cell was rebound to the next row")
+    assertEq(tip.link, "item:2", "tooltip follows the rebound item instead of the previous one")
+    assertTrue(tip.shown and tip.owner == cell1, "tooltip stays owned by the same cell")
+    assertEq(cell1.itemRef, "item:2", "click target is the rebound item")
+
+    -- Rebinding with the same link does no tooltip work (refresh, same data).
+    local callsBefore, hidesBefore = tip.setLinkCalls, tip.hideCalls
+    row.__sfLogTableRefresh()
+    row.__sfLogTableRefresh()
+    assertEq(tip.setLinkCalls, callsBefore, "unchanged links do not reset the tooltip")
+    assertEq(tip.hideCalls, hidesBefore, "unchanged links do not hide the tooltip")
+
+    -- Link removal: rebinding to a row with no item hides the tooltip.
+    row.__sfLogTableSetVerticalScroll(2 * (ROW_HEIGHT + ROW_SPACING))
+    assertEq(cell1.hyperlink, nil, "cell rebound to a row without an item link")
+    assertTrue(not tip.shown, "tooltip is dismissed when the link is removed")
+    assertEq(cell1.itemRef, nil, "click target is cleared with the link")
+
+    -- Unrelated tooltip owner is left alone when a different cell is rebound.
+    local outside = CreateFrame("Frame")
+    GameTooltip:SetOwner(outside)
+    GameTooltip:SetText("unrelated")
+    GameTooltip:Show()
+    local setBefore, hideBefore = tip.setLinkCalls, tip.hideCalls
+    row.__sfLogTableSetVerticalScroll(3 * (ROW_HEIGHT + ROW_SPACING))
+    assertTrue(tip.shown and tip.owner == outside, "an unrelated tooltip owner is untouched by rebinds")
+    assertEq(tip.setLinkCalls, setBefore, "no hyperlink is pushed onto an unrelated tooltip")
+    assertEq(tip.hideCalls, hideBefore, "an unrelated tooltip is not hidden")
+    GameTooltip:Hide()
+
+    -- A hovered cell that is NOT the tooltip owner (tooltip owned by another cell) is untouched.
+    fireEvent(cell2, "OnEnter")
+    local owned = tip.owner
+    assertTrue(owned == cell2, "second cell owns the tooltip")
+    local before = tip.setLinkCalls
+    local linkBefore = tip.link
+    row.__sfLogTableSetVerticalScroll(0) -- rebinds cell1 (not the owner)
+    assertTrue(tip.owner == cell2, "rebinding another cell keeps the owner's tooltip")
+    -- cell2 itself is rebound too (its link changes), so it is refreshed, not cell1.
+    assertTrue(tip.setLinkCalls >= before and tip.link == cell2.hyperlink, "owner cell tooltip matches its own rebound item")
+    assertTrue(linkBefore ~= nil, "tooltip had a link before rebind")
+
+    GameTooltip:Hide()
+    fireEvent(cell2, "OnLeave")
+
+    -- Item -> plain text -> item with the pointer stationary (no second OnEnter),
+    -- and no unrelated tooltip showing. Rows: 1,2 item; 3 plain; 4,5 item.
+    row.__sfLogTableSetVerticalScroll(0)
+    fireEvent(cell1, "OnEnter")
+    assertEq(tip.link, "item:1", "stationary pointer: item tooltip opens on hover")
+    row.__sfLogTableSetVerticalScroll(2 * (ROW_HEIGHT + ROW_SPACING)) -- plain
+    assertTrue(not tip.shown, "stationary pointer: plain entry dismisses the tooltip")
+    row.__sfLogTableSetVerticalScroll(3 * (ROW_HEIGHT + ROW_SPACING)) -- item 4
+    assertEq(cell1.hyperlink, "item:4", "cell rebound to the next item")
+    assertTrue(tip.shown and tip.owner == cell1 and tip.link == "item:4",
+        "stationary pointer: tooltip returns for the next item without a new OnEnter")
+    local reopenCalls = tip.setLinkCalls
+    row.__sfLogTableRefresh()
+    assertEq(tip.setLinkCalls, reopenCalls, "unchanged link after reopen does no tooltip work")
+
+    -- An unrelated tooltip showing blocks the reopen (no stealing).
+    row.__sfLogTableSetVerticalScroll(2 * (ROW_HEIGHT + ROW_SPACING)) -- plain again
+    GameTooltip:SetOwner(outside)
+    GameTooltip:SetText("unrelated")
+    GameTooltip:Show()
+    row.__sfLogTableSetVerticalScroll(3 * (ROW_HEIGHT + ROW_SPACING)) -- item 4, hovered cell
+    assertTrue(tip.shown and tip.owner == outside, "hovered recycled cell does not steal an unrelated tooltip")
+    GameTooltip:Hide()
+    fireEvent(cell1, "OnLeave")
+
+    -- Not hovered: a recycled cell never opens a tooltip on rebind.
+    row.__sfLogTableSetVerticalScroll(2 * (ROW_HEIGHT + ROW_SPACING)) -- plain
+    local hoverlessCalls = tip.setLinkCalls
+    row.__sfLogTableSetVerticalScroll(3 * (ROW_HEIGHT + ROW_SPACING)) -- item 4
+    assertEq(tip.setLinkCalls, hoverlessCalls, "no tooltip for a recycled cell outside hover")
+    assertTrue(not tip.shown, "tooltip stays closed when the pointer is not on the cell")
+
+    -- Hidden row: production must dismiss a tooltip owned by a row it hides, and a later
+    -- rebind of that pooled frame to a different link (pointer elsewhere) must stay silent.
+    local ROW_STRIDE = ROW_HEIGHT + ROW_SPACING
+    row.__sfLogTableSetVerticalScroll(0)
+    local lastIndex = row.__sfLogTableRowCount()
+    local lastFrame = poolFrame(lastIndex)
+    local lastCell = lastFrame.Cells[1]
+    assertEq(lastCell.hyperlink, "item:" .. lastIndex, "last pool frame is bound to an item row")
+    fireEvent(lastCell, "OnEnter")
+    assertTrue(lastCell.__sfHovered == true and tip.shown and tip.owner == lastCell, "last pool cell is hovered and owns the tooltip")
+    -- Do NOT hide the tooltip ourselves: the shrink must hide the row and dismiss it.
+    row.__sfLogTableScroll:SetSize(560, 3 * ROW_STRIDE)
+    row.__sfLogTableRefresh()
+    assertTrue(not lastFrame:IsShown(), "shrinking the viewport hides the last pooled row")
+    assertTrue(not tip.shown, "production dismisses a tooltip owned by a hidden row")
+    assertTrue(lastCell.__sfHovered == false, "hiding a pooled row clears its hover")
+    local calls = tip.setLinkCalls
+    row.__sfLogTableSetVerticalScroll(ROW_STRIDE) -- offset shifts; hidden frame keeps its old link
+    row.__sfLogTableScroll:SetSize(560, VIEWPORT_ROWS * ROW_STRIDE) -- frame reshown, bound to a different row
+    assertTrue(lastFrame:IsShown() and lastCell.hyperlink ~= "item:" .. lastIndex, "pooled frame rebinds to a different link")
+    assertEq(tip.setLinkCalls, calls, "rebinding a formerly hidden row opens no tooltip")
+    assertTrue(not tip.shown, "no tooltip is shown for the rebound frame outside hover")
+    row.__sfLogTableSetVerticalScroll(0)
+
+    -- Pool stays bounded through the tooltip scenario.
+    assertTrue(row.__sfLogTableRowCount() < 25, "virtualized pool stays bounded")
+
+    GameTooltip = savedTooltip
+    SF.LootLog = savedLootLog
+end
+
+-- Tall windows: the pool follows the viewport (never the history), the final row is
+-- reachable, the bound window covers both viewport ends at every scroll position, and
+-- pool growth/shrink is stable. Two configurations: Loot Logs-like (spacing 1) and
+-- Guild Supplies Logs-like (rowHeight 22, default spacing, no overrides). Both pages use
+-- this same AddLogTable renderer with no maxVirtualRows override.
+do
+    local function runConfig(label, tableOpts, stride)
+        local function build(total, viewportRows)
+            local panel = CreateFrame("Frame")
+            panel:SetSize(600, 400)
+            panel.__sfPageLayout = { disablePageScroll = true }
+            local pageBuilder = SF.SettingsUI:CreatePage(panel)
+            local section = pageBuilder:AddSection(label)
+            section.Content:SetWidth(560)
+            local def = { columns = { { key = "text", label = "Log" } }, fillHeight = true, virtualize = true,
+                getRows = function() return makeRows(total) end }
+            for k, v in pairs(tableOpts) do def[k] = v end
+            SF.SettingsUI.Controls:AddLogTable(section, def)
+            local row = findLogTableRow(section)
+            row.__sfLogTableScroll:SetSize(560, viewportRows * stride)
+            pageBuilder:Finalize()
+            row.__sfLogTableRefresh()
+            return row
+        end
+        local function boundIndexes(row)
+            local first, last, count
+            for _, text in ipairs(visibleRowTexts(row)) do
+                local n = tonumber(text:match("^Log (%d+)$"))
+                if n then
+                    first = (first and math.min(first, n)) or n
+                    last = (last and math.max(last, n)) or n
+                    count = (count or 0) + 1
+                end
+            end
+            return first, last, count or 0
+        end
+        local function check(row, total, viewportRows, tag)
+            local vh = math.max(1, row.__sfLogTableScroll:GetHeight() - 2)
+            local off = row.__sfLogTableGetVerticalScroll()
+            local first, last, count = boundIndexes(row)
+            local expectedFirst = math.floor(off / stride) + 1
+            local lastVisible = math.min(total, math.floor((off + vh - 1) / stride) + 1)
+            assertTrue(first ~= nil and first <= expectedFirst and last >= lastVisible and count == last - first + 1,
+                string.format("%s %s: bound %s..%s covers viewport rows %d..%d", label, tag, tostring(first), tostring(last), expectedFirst, lastVisible))
+            return first, last, count
+        end
+        local pools = {}
+        for _, viewportRows in ipairs({ 20, 45, 70, 120 }) do
+            for _, total in ipairs({ 100, 300, 5000 }) do
+                local row = build(total, viewportRows)
+                local contentH = total * stride - (tableOpts.rowSpacing or 1)
+                local vh = row.__sfLogTableScroll:GetHeight() - 2
+                local maxScroll = math.max(0, contentH - vh)
+                local tag = viewportRows .. "r/" .. total
+                check(row, total, viewportRows, tag .. " top")
+                row.__sfLogTableSetVerticalScroll(math.floor(maxScroll / 2) + 5)
+                check(row, total, viewportRows, tag .. " mid")
+                row.__sfLogTableSetVerticalScroll(maxScroll)
+                local _, last = check(row, total, viewportRows, tag .. " bottom")
+                if maxScroll > 0 then
+                    assertEq(last, total, label .. " " .. tag .. ": final row reachable at max scroll")
+                end
+                local pool = row.__sfLogTableRowCount()
+                assertTrue(pool <= math.ceil(vh / stride) + 2, string.format("%s %s: pool %d bounded by viewport", label, tag, pool))
+                pools[viewportRows] = pools[viewportRows] or {}
+                pools[viewportRows][#pools[viewportRows] + 1] = pool
+            end
+            local p = pools[viewportRows]
+            assertEq(p[3], p[2], label .. " viewport " .. viewportRows .. ": pool identical for 300 and 5000 rows")
+        end
+        -- Grow then shrink: frames follow the viewport, stable across cycles, no growth afterwards.
+        local row = build(5000, 20)
+        local small = row.__sfLogTableRowCount()
+        row.__sfLogTableScroll:SetSize(560, 100 * stride)
+        local big = row.__sfLogTableRowCount()
+        assertTrue(big > 48 and big > small, label .. ": pool grows with the viewport (" .. small .. " -> " .. big .. ")")
+        for _ = 1, 10 do
+            row.__sfLogTableScroll:SetSize(560, 20 * stride)
+            row.__sfLogTableScroll:SetSize(560, 100 * stride)
+        end
+        assertEq(row.__sfLogTableRowCount(), big, label .. ": pool is stable across resize cycles")
+        local _, _, shownTall = boundIndexes(row)
+        row.__sfLogTableScroll:SetSize(560, 20 * stride)
+        local _, _, shownSmall = boundIndexes(row)
+        assertTrue(shownSmall < shownTall and shownSmall <= math.ceil((20 * stride - 2) / stride) + 2, label .. ": shrinking hides surplus rows")
+    end
+    runConfig("Loot Logs-like", { rowHeight = ROW_HEIGHT, rowSpacing = ROW_SPACING, headerHeight = HEADER_HEIGHT, height = 180 }, ROW_HEIGHT + ROW_SPACING)
+    runConfig("Guild Supplies Logs-like", { rowHeight = 22, minHeight = 280 }, 22 + 1)
+end
+
 io.stdout:write(string.format("%d passed, %d failed\n", passes, failures))
 if failures > 0 then
     os.exit(1)

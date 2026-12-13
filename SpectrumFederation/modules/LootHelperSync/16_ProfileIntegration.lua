@@ -228,6 +228,9 @@ function Sync:ComputeWindowMismatchRequests(profileId, remoteSummary, localConti
     if type(remoteSummary) ~= "table" then return mismatches end
 
     localContig = localContig or self:ComputeContigAuthorMax(profileId)
+    -- One lazily built exact-author lookup shared by every advertised window
+    -- in this pass (no full-history scan per window).
+    local exactIndex = self:_NewExactAuthorIndex(profileId)
 
     for author, windows in pairs(remoteSummary) do
         if type(author) == "string" and type(windows) == "table" then
@@ -244,7 +247,7 @@ function Sync:ComputeWindowMismatchRequests(profileId, remoteSummary, localConti
                 then
                     local remoteCount = tonumber(remoteWindow.count) or 0
                     if remoteCount > 0
-                        and not self:_IsAdvertisedExactWindowContained(profileId, author, remoteWindow)
+                        and not self:_IsAdvertisedExactWindowContained(profileId, author, remoteWindow, exactIndex)
                     then
                         local remoteFilledTo = tonumber(remoteWindow.maxCounter) or 0
                         local remoteChecksum = tonumber(remoteWindow.checksum)
@@ -1070,35 +1073,126 @@ local function ExactRangeFingerprintRollup(rows)
     return checksum
 end
 
--- Exact `_author` rows inside [fromCounter, toCounter] only. A later retained
--- row (for example :30) must not complete an earlier window (1..25).
-function Sync:_ScanExactAuthorRange(profileId, author, fromCounter, toCounter)
-    local count, maxInRange = 0, 0
-    local rows = {}
-    local profile = self:FindLocalProfileById(profileId)
-    if not profile then
-        return 0, 0, ExactRangeFingerprintRollup(rows)
-    end
+-- Call-local lookup for one integrity pass. ComputeWindowMismatchRequests
+-- checks many advertised windows against the same unchanged profile; this
+-- groups retained rows by exact `_author` once (lazily, on the first window
+-- that survives the cheap early skips) and sorts each author's rows by counter
+-- on demand so each window is a binary-search slice instead of a full-history
+-- scan. It is never stored on Sync.state, so it cannot outlive the pass or go
+-- stale after a log mutation.
+function Sync:_NewExactAuthorIndex(profileId)
+    return { profileId = profileId, built = false }
+end
 
-    local seenIds = {}
+local function BuildExactAuthorIndex(self, index)
+    index.built = true
+    index.byAuthor = {}
+    local profile = self:FindLocalProfileById(index.profileId)
+    if not profile then
+        return
+    end
+    index.hasProfile = true
+    local byAuthor = index.byAuthor
     for _, log in ipairs(self:_GetProfileLootLogs(profile)) do
         local a = (log and log.GetAuthor and log:GetAuthor()) or (log and log._author)
-        if a == author then
+        if a ~= nil then
             local c = (log and log.GetCounter and log:GetCounter()) or (log and log._counter)
             c = tonumber(c)
             if c then
-                c = math.floor(c)
-                if c >= fromCounter and c <= toCounter then
-                    count = count + 1
-                    if c > maxInRange then
-                        maxInRange = c
+                local list = byAuthor[a]
+                if not list then
+                    list = { sorted = false }
+                    byAuthor[a] = list
+                end
+                list[#list + 1] = { counter = math.floor(c), log = log }
+            end
+        end
+    end
+end
+
+local function CounterAscending(x, y)
+    return x.counter < y.counter
+end
+
+-- Returns the counter-sorted rows for `author` (or nil) and whether the
+-- profile exists. Builds/sorts lazily.
+local function ExactAuthorIndexRows(self, index, author)
+    if not index.built then
+        BuildExactAuthorIndex(self, index)
+    end
+    local list = index.byAuthor[author]
+    if list and not list.sorted then
+        table.sort(list, CounterAscending)
+        list.sorted = true
+    end
+    return list, index.hasProfile == true
+end
+
+-- First position in sorted `list` whose counter >= value.
+local function LowerBoundCounter(list, value)
+    local lo, hi = 1, #list + 1
+    while lo < hi do
+        local mid = math.floor((lo + hi) / 2)
+        if list[mid].counter < value then
+            lo = mid + 1
+        else
+            hi = mid
+        end
+    end
+    return lo
+end
+
+-- Exact `_author` rows inside [fromCounter, toCounter] only. A later retained
+-- row (for example :30) must not complete an earlier window (1..25).
+-- `index` (optional, from _NewExactAuthorIndex) replaces the full-history scan
+-- with a lookup; results are identical either way.
+function Sync:_ScanExactAuthorRange(profileId, author, fromCounter, toCounter, index)
+    local count, maxInRange = 0, 0
+    local rows = {}
+    local seenIds = {}
+
+    local function addStoredRow(log, c)
+        count = count + 1
+        if c > maxInRange then
+            maxInRange = c
+        end
+        local id = (log.GetID and log:GetID()) or log._id or ""
+        local fingerprint = (log.GetFingerprint and log:GetFingerprint()) or log._fingerprint or 0
+        if id ~= "" then
+            seenIds[id] = true
+        end
+        rows[#rows + 1] = ("%s=%s"):format(id, tostring(fingerprint))
+    end
+
+    if index then
+        local list, hasProfile = ExactAuthorIndexRows(self, index, author)
+        if not hasProfile then
+            return 0, 0, ExactRangeFingerprintRollup(rows)
+        end
+        if list then
+            for i = LowerBoundCounter(list, fromCounter), #list do
+                local entry = list[i]
+                if entry.counter > toCounter then
+                    break
+                end
+                addStoredRow(entry.log, entry.counter)
+            end
+        end
+    else
+        local profile = self:FindLocalProfileById(profileId)
+        if not profile then
+            return 0, 0, ExactRangeFingerprintRollup(rows)
+        end
+        for _, log in ipairs(self:_GetProfileLootLogs(profile)) do
+            local a = (log and log.GetAuthor and log:GetAuthor()) or (log and log._author)
+            if a == author then
+                local c = (log and log.GetCounter and log:GetCounter()) or (log and log._counter)
+                c = tonumber(c)
+                if c then
+                    c = math.floor(c)
+                    if c >= fromCounter and c <= toCounter then
+                        addStoredRow(log, c)
                     end
-                    local id = (log.GetID and log:GetID()) or log._id or ""
-                    local fingerprint = (log.GetFingerprint and log:GetFingerprint()) or log._fingerprint or 0
-                    if id ~= "" then
-                        seenIds[id] = true
-                    end
-                    rows[#rows + 1] = ("%s=%s"):format(id, tostring(fingerprint))
                 end
             end
         end
@@ -1463,7 +1557,7 @@ end
 -- count and/or checksum. That is containment of the advertiser's filled set,
 -- not equality of the whole fixed bucket. Interleaved extras inside the
 -- filled frontier still require AUTH_LOGS row proof.
-function Sync:_LocalFrontierMatchesAdvertisedWindow(profileId, author, window)
+function Sync:_LocalFrontierMatchesAdvertisedWindow(profileId, author, window, index)
     if type(window) ~= "table" then
         return false
     end
@@ -1482,7 +1576,7 @@ function Sync:_LocalFrontierMatchesAdvertisedWindow(profileId, author, window)
     if filledTo < fromCounter then
         return expectedCount == 0
     end
-    local count, maxInRange, checksum = self:_ScanExactAuthorRange(profileId, author, fromCounter, filledTo)
+    local count, maxInRange, checksum = self:_ScanExactAuthorRange(profileId, author, fromCounter, filledTo, index)
     if expectedCount ~= nil and count ~= expectedCount then
         return false
     end
@@ -1495,11 +1589,11 @@ function Sync:_LocalFrontierMatchesAdvertisedWindow(profileId, author, window)
     return true
 end
 
-function Sync:_IsAdvertisedExactWindowContained(profileId, author, window)
+function Sync:_IsAdvertisedExactWindowContained(profileId, author, window, index)
     if self:_HasContainedExactWindowProof(profileId, author, window) then
         return true
     end
-    return self:_LocalFrontierMatchesAdvertisedWindow(profileId, author, window)
+    return self:_LocalFrontierMatchesAdvertisedWindow(profileId, author, window, index)
 end
 
 function Sync:_AuthLogsProveAdvertisedWindow(profileId, author, window, payloadLogs)

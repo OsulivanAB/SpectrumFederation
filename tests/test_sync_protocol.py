@@ -11,6 +11,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PARENT_TOC = REPO_ROOT / "SpectrumFederation" / "SpectrumFederation.toc"
 LUA_TESTS = REPO_ROOT / "tests" / "lua" / "sync_protocol_tests.lua"
+INTEGRITY_SCAN_TESTS = REPO_ROOT / "tests" / "lua" / "loot_helper_sync_integrity_scan_tests.lua"
 SYNC_PROTOCOL = REPO_ROOT / "SpectrumFederation" / "modules" / "LootHelper" / "SyncProtocol.lua"
 COMM = REPO_ROOT / "SpectrumFederation" / "modules" / "LootHelper" / "Comm.lua"
 
@@ -46,3 +47,21 @@ def test_parent_toc_loads_sync_protocol_before_comm():
     comm = toc.find("modules/LootHelper/Comm.lua")
     assert 0 <= protocol < comm
     assert COMM.exists()
+
+
+def test_integrity_window_scan_index_production_lua():
+    """Integrity-window pass uses a call-local author index, not a scan per window."""
+    result = subprocess.run(
+        [_lua51(), str(INTEGRITY_SCAN_TESTS)],
+        cwd=REPO_ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        pytest.fail(
+            "lua5.1 integrity scan tests failed\n"
+            f"stdout:\n{result.stdout}\n"
+            f"stderr:\n{result.stderr}"
+        )
+    assert "0 failed" in result.stdout

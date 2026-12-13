@@ -134,20 +134,48 @@ local function ToWoWHexColor(color)
 	return "|cffffffff"
 end
 
-local function GetPlayerClassColor(playerName)
+-- One row build resolves the active profile once and remembers each name's
+-- class color (misses included) so repeated names cost one member lookup per
+-- build. The context is local to a single BuildLogRows call and is never kept:
+-- member/class data can change between builds, and nothing mutates it mid-build.
+local function NewRowBuildContext()
+	return {
+		profile = SF:GetActiveProfile(),
+		classColors = {},
+	}
+end
+
+local function GetPlayerClassColor(playerName, ctx)
 	if not playerName or playerName == "Unknown" or playerName == "?" then
 		return "|cffffffff"
 	end
 
-	local profile = SF:GetActiveProfile()
-	if profile and type(profile.GetMemberByID) == "function" then
-		local member = profile:GetMemberByID(playerName)
-		if member and member.class and SF.WOW_CLASSES and SF.WOW_CLASSES[member.class] then
-			return ToWoWHexColor(SF.WOW_CLASSES[member.class].colorCode)
+	local memoKey = (ctx and type(playerName) == "string") and playerName or nil
+	if memoKey then
+		local cached = ctx.classColors[memoKey]
+		if cached then
+			return cached
 		end
 	end
 
-	return "|cffffff00"
+	local color = "|cffffff00"
+	local profile
+	if ctx then
+		profile = ctx.profile
+	else
+		profile = SF:GetActiveProfile()
+	end
+	if profile and type(profile.GetMemberByID) == "function" then
+		local member = profile:GetMemberByID(playerName)
+		if member and member.class and SF.WOW_CLASSES and SF.WOW_CLASSES[member.class] then
+			color = ToWoWHexColor(SF.WOW_CLASSES[member.class].colorCode)
+		end
+	end
+
+	if memoKey then
+		ctx.classColors[memoKey] = color
+	end
+	return color
 end
 
 local EVENT_TYPE_COLORS = {
@@ -282,12 +310,12 @@ function DisplayAuthor(log)
 	return SourceAwardAuthor(log) or persisted
 end
 
-local function ColorizeName(name)
+local function ColorizeName(name, ctx)
 	if not name or name == "" then
 		return ""
 	end
 	local reset = "|r"
-	return string.format("%s%s%s", GetPlayerClassColor(name), name, reset)
+	return string.format("%s%s%s", GetPlayerClassColor(name, ctx), name, reset)
 end
 
 local function FormatLabel(value)
@@ -503,7 +531,7 @@ local function BuildActionText(eventType, data, author)
 	return ""
 end
 
-local function BuildLogRow(log)
+local function BuildLogRow(log, ctx)
 	if type(log) ~= "table" or type(log.GetTimestamp) ~= "function" then
 		return nil
 	end
@@ -519,15 +547,15 @@ local function BuildLogRow(log)
 		and SF:FormatTimestampForUser(timestamp)
 		or tostring(timestamp)
 
-	local memberText = ColorizeName(data.member or data.awardMember or data.viewMember)
+	local memberText = ColorizeName(data.member or data.awardMember or data.viewMember, ctx)
 	if type(data.memberA) == "string" and type(data.memberB) == "string" then
-		memberText = ColorizeName(data.memberA) .. " / " .. ColorizeName(data.memberB)
+		memberText = ColorizeName(data.memberA, ctx) .. " / " .. ColorizeName(data.memberB, ctx)
 	end
 
 	return {
 		date = dateText,
 		changeType = string.format("%s%s%s", eventColor, GetEventTypeLabel(eventType), reset),
-		author = ColorizeName(author),
+		author = ColorizeName(author, ctx),
 		member = memberText,
 		action = BuildActionText(eventType, data, author),
 	}
@@ -610,10 +638,25 @@ function Page:Build(panel)
 		return filtered
 	end
 
+	-- Scroll identity: the shown profile plus every active filter. A change
+	-- resets scroll to the newest entries; ordinary refreshes (resize, new
+	-- rows under the same filters) keep the user's offset.
+	local function ScrollContextKey()
+		local profile = SF:GetActiveProfile()
+		local profileId = profile and type(profile.GetProfileId) == "function" and profile:GetProfileId() or ""
+		return table.concat({
+			tostring(profileId),
+			tostring(panel.__sfSelectedEventType or ""),
+			tostring(panel.__sfSelectedAuthor or ""),
+			tostring(panel.__sfSelectedMember or ""),
+		}, "|")
+	end
+
 	local function BuildLogRows()
 		local rows = {}
+		local ctx = NewRowBuildContext()
 		for _, log in ipairs(GetFilteredLogs()) do
-			local row = BuildLogRow(log)
+			local row = BuildLogRow(log, ctx)
 			if row then
 				table.insert(rows, row)
 			end
@@ -718,6 +761,7 @@ function Page:Build(panel)
 						fillHeight = true,
 						minHeight = 320,
 						rowHeight = 22,
+						virtualize = true,
 						columns = {
 							{ key = "date", label = "Date", width = 155 },
 							{ key = "changeType", label = "Type of Change", width = 180 },
@@ -726,6 +770,7 @@ function Page:Build(panel)
 							{ key = "author", label = "Author", width = 165 },
 						},
 						emptyText = "No logs found matching the selected filters.\n\nCreate a profile and perform actions to see logs here.",
+						getScrollContextKey = ScrollContextKey,
 						getRows = function()
 							return BuildLogRows()
 						end,
