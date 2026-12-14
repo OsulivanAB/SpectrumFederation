@@ -2167,28 +2167,15 @@ PaintEntries = function(host, planId, planOpen, caps)
 				else
 					nickBox:Disable()
 				end
-				local function commitSavedNick(self)
-					if not canEdit then
-						return
-					end
-					local text = self:GetText() or ""
-					local status, reason = RS():UpsertEntry({
-						entryId = entry.entryId,
-						planId = entry.planId,
-						nickname = text,
-						mainClass = entry.mainClass,
-						mainSpec = entry.mainSpec,
-						notes = entry.notes,
-						altClass = entry.altClass,
-						altSpec = entry.altSpec,
-					}, { expectedVer = entry.ver })
-					Report(status, reason)
-				end
+				-- Shared by Name Enter, Notes Enter and Done (assigned once both boxes
+				-- exist): reads both current fields and issues one version-checked write,
+				-- only when something changed.
+				local commitSavedText
 				BindTypingFocus(nickBox, function()
 					-- Only commit nickname edits explicitly via Enter; Escape reverts.
 				end)
 				nickBox:SetScript("OnEnterPressed", function(self)
-					commitSavedNick(self)
+					commitSavedText()
 					self:ClearFocus()
 				end)
 				nickBox:SetScript("OnEscapePressed", function(self)
@@ -2281,21 +2268,29 @@ PaintEntries = function(host, planId, planOpen, caps)
 					notesBox:Disable()
 				end
 				BindTypingFocus(notesBox)
-				notesBox:SetScript("OnEnterPressed", function(self)
+				commitSavedText = function()
 					if not canEdit then
+						return
+					end
+					local newNick = nickBox:GetText() or ""
+					local newNotes = notesBox:GetText() or ""
+					if newNick == (entry.nickname or "") and newNotes == (entry.notes or "") then
 						return
 					end
 					local status, reason = RS():UpsertEntry({
 						entryId = entry.entryId,
 						planId = entry.planId,
-						nickname = entry.nickname,
+						nickname = newNick,
 						mainClass = entry.mainClass,
 						mainSpec = entry.mainSpec,
-						notes = self:GetText() or "",
+						notes = newNotes,
 						altClass = entry.altClass,
 						altSpec = entry.altSpec,
 					}, { expectedVer = entry.ver })
 					Report(status, reason)
+				end
+				notesBox:SetScript("OnEnterPressed", function(self)
+					commitSavedText()
 					self:ClearFocus()
 				end)
 				notesBox:SetScript("OnEscapePressed", function(self)
@@ -2308,25 +2303,8 @@ PaintEntries = function(host, planId, planOpen, caps)
 				done:SetPoint("TOPRIGHT", row, "TOPRIGHT", -4, -4)
 				done:SetText(Loc("RAID_SIGNUP_DONE", "Done"))
 				done:SetScript("OnClick", function()
-					-- Done saves pending Name/Notes edits (Enter commits individually);
-					-- both fields go in one write so the version check stays valid.
-					if canEdit then
-						local newNick = nickBox:GetText() or ""
-						local newNotes = notesBox:GetText() or ""
-						if newNick ~= (entry.nickname or "") or newNotes ~= (entry.notes or "") then
-							local status, reason = RS():UpsertEntry({
-								entryId = entry.entryId,
-								planId = entry.planId,
-								nickname = newNick,
-								mainClass = entry.mainClass,
-								mainSpec = entry.mainSpec,
-								notes = newNotes,
-								altClass = entry.altClass,
-								altSpec = entry.altSpec,
-							}, { expectedVer = entry.ver })
-							Report(status, reason)
-						end
-					end
+					-- Done saves pending Name/Notes edits through the same single write.
+					commitSavedText()
 					if editingThis then
 						session.editing = nil
 					else
