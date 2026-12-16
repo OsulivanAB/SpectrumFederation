@@ -1740,6 +1740,60 @@ do
     assertEq(find(id).ver.n, before.ver.n, "Escape does not write")
     assertEq(find(id).nickname, "EdEsc", "Escape keeps saved Name")
 
+    -- Blank/whitespace Name: Enter (either field) and Done keep the editor open
+    -- with both typed fields, show validation feedback, write nothing; fixing
+    -- the Name then saves both in one write without retyping Notes.
+    for _, via in ipairs({ "notes", "name", "done" }) do
+        for _, blank in ipairs({ "", "   " }) do
+            id = mk("EdBlank" .. via)
+            before = find(id)
+            UIPage:OnHide() -- clears the page's queued-refresh latch (mock timers never fire)
+            nb, ob = openEditor(id)
+            type2(nb, blank)
+            type2(ob, "KeepMe " .. via)
+            local function trigger()
+                if via == "notes" then
+                    ob:GetScript("OnEnterPressed")(ob)
+                elseif via == "name" then
+                    nb:GetScript("OnEnterPressed")(nb)
+                else
+                    local d = findDone(panel.__sfRaidSignupEntriesHost)
+                    d:GetScript("OnClick")(d)
+                end
+            end
+            local queued, origAfter = 0, C_Timer.After
+            C_Timer.After = function() queued = queued + 1 end
+            trigger()
+            C_Timer.After = origAfter
+            assertEq(queued, 0, "blank Name (" .. via .. ") queues no repaint that would erase the draft")
+            assertEq(find(id).ver.n, before.ver.n, "blank Name (" .. via .. ") writes nothing")
+            assertEq(select(2, UIPage._GetStatusForTests()), "error", "blank Name (" .. via .. ") shows validation feedback")
+            assertTrue(UIPage._GetEditingForTests() ~= nil, "blank Name (" .. via .. ") keeps the editor open")
+            nb = UIPage._FindEditBoxesForTests(panel.__sfRaidSignupEntriesHost, "nickname")[1]
+            ob = UIPage._FindEditBoxesForTests(panel.__sfRaidSignupEntriesHost, "notes")[1]
+            assertTrue(nb ~= nil and ob ~= nil, "blank Name (" .. via .. ") editor still painted")
+            assertEq(ob and ob:GetText(), "KeepMe " .. via, "blank Name (" .. via .. ") keeps typed Notes ")
+            assertEq(nb and nb:GetText(), blank, "blank Name (" .. via .. ") keeps typed Name ")
+        end
+    end
+    do
+        id = mk("EdRetry")
+        before = find(id)
+        nb, ob = openEditor(id)
+        type2(nb, "  ")
+        type2(ob, "RetryNotes")
+        ob:GetScript("OnEnterPressed")(ob)
+        assertEq(find(id).ver.n, before.ver.n, "retry: blank Name rejected without a write")
+        assertEq(ob:GetText(), "RetryNotes", "retry: Notes text preserved in the box after rejection")
+        assertEq(nb:GetText(), "  ", "retry: Name text preserved in the box after rejection")
+        type2(nb, "FixedName")
+        ob:GetScript("OnEnterPressed")(ob)
+        after = find(id)
+        assertEq(after.nickname, "FixedName", "retry: corrected Name saved")
+        assertEq(after.notes, "RetryNotes", "retry: Notes saved without retyping")
+        assertEq(after.ver.n, before.ver.n + 1, "retry: one version-checked write")
+    end
+
     -- A remote change after the editor opened: rejected as stale, nothing overwritten.
     id = mk("EdStale")
     nb, ob = openEditor(id)
