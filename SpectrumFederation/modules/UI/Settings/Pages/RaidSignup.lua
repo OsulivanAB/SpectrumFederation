@@ -2167,29 +2167,19 @@ PaintEntries = function(host, planId, planOpen, caps)
 				else
 					nickBox:Disable()
 				end
-				local function commitSavedNick(self)
-					if not canEdit then
-						return
-					end
-					local text = self:GetText() or ""
-					local status, reason = RS():UpsertEntry({
-						entryId = entry.entryId,
-						planId = entry.planId,
-						nickname = text,
-						mainClass = entry.mainClass,
-						mainSpec = entry.mainSpec,
-						notes = entry.notes,
-						altClass = entry.altClass,
-						altSpec = entry.altSpec,
-					}, { expectedVer = entry.ver })
-					Report(status, reason)
-				end
+				-- Shared by Name Enter, Notes Enter and Done (assigned once both boxes
+				-- exist): reads both current fields and issues one version-checked write,
+				-- only when something changed. Returns false when a blank Name blocks
+				-- the save: both typed fields stay in place (no repaint) with the
+				-- validation status, so correcting the Name retries without retyping.
+				local commitSavedText
 				BindTypingFocus(nickBox, function()
 					-- Only commit nickname edits explicitly via Enter; Escape reverts.
 				end)
 				nickBox:SetScript("OnEnterPressed", function(self)
-					commitSavedNick(self)
-					self:ClearFocus()
+					if commitSavedText() then
+						self:ClearFocus()
+					end
 				end)
 				nickBox:SetScript("OnEscapePressed", function(self)
 					self:SetText(entry.nickname or "")
@@ -2281,22 +2271,40 @@ PaintEntries = function(host, planId, planOpen, caps)
 					notesBox:Disable()
 				end
 				BindTypingFocus(notesBox)
-				notesBox:SetScript("OnEnterPressed", function(self)
+				commitSavedText = function()
 					if not canEdit then
-						return
+						return true
+					end
+					local newNick = nickBox:GetText() or ""
+					local newNotes = notesBox:GetText() or ""
+					if newNick == (entry.nickname or "") and newNotes == (entry.notes or "") then
+						return true
+					end
+					if not RS().NormalizeNickname(newNick) then
+						-- Status only: Report would force a repaint from the stored
+						-- row and erase the typed Notes.
+						local msg, kind = RS().FormatMutationFeedback("rejected", "empty_name")
+						SetStatus(msg, kind)
+						EachShownBuiltPanel(SyncChrome)
+						return false
 					end
 					local status, reason = RS():UpsertEntry({
 						entryId = entry.entryId,
 						planId = entry.planId,
-						nickname = entry.nickname,
+						nickname = newNick,
 						mainClass = entry.mainClass,
 						mainSpec = entry.mainSpec,
-						notes = self:GetText() or "",
+						notes = newNotes,
 						altClass = entry.altClass,
 						altSpec = entry.altSpec,
 					}, { expectedVer = entry.ver })
 					Report(status, reason)
-					self:ClearFocus()
+					return true
+				end
+				notesBox:SetScript("OnEnterPressed", function(self)
+					if commitSavedText() then
+						self:ClearFocus()
+					end
 				end)
 				notesBox:SetScript("OnEscapePressed", function(self)
 					self:SetText(entry.notes or "")
@@ -2308,24 +2316,10 @@ PaintEntries = function(host, planId, planOpen, caps)
 				done:SetPoint("TOPRIGHT", row, "TOPRIGHT", -4, -4)
 				done:SetText(Loc("RAID_SIGNUP_DONE", "Done"))
 				done:SetScript("OnClick", function()
-					-- Done saves pending Name/Notes edits (Enter commits individually);
-					-- both fields go in one write so the version check stays valid.
-					if canEdit then
-						local newNick = nickBox:GetText() or ""
-						local newNotes = notesBox:GetText() or ""
-						if newNick ~= (entry.nickname or "") or newNotes ~= (entry.notes or "") then
-							local status, reason = RS():UpsertEntry({
-								entryId = entry.entryId,
-								planId = entry.planId,
-								nickname = newNick,
-								mainClass = entry.mainClass,
-								mainSpec = entry.mainSpec,
-								notes = newNotes,
-								altClass = entry.altClass,
-								altSpec = entry.altSpec,
-							}, { expectedVer = entry.ver })
-							Report(status, reason)
-						end
+					-- Done saves pending Name/Notes edits through the same single write;
+					-- a blank Name keeps the editor open.
+					if not commitSavedText() then
+						return
 					end
 					if editingThis then
 						session.editing = nil
