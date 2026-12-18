@@ -2,6 +2,11 @@
 
 All notable changes to SpectrumFederation will be documented in this file.
 
+## [1.5.28-beta.2] - 2026-12-18
+
+### Fixed
+- Fix Raid Signup row editor losing the other field on Enter
+
 ## [1.5.28-beta.1] - 2026-12-13
 
 ### Changed
