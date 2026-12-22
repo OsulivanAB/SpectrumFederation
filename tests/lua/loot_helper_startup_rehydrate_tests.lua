@@ -255,6 +255,36 @@ for _, order in ipairs({ { "healthy", "legacy", "mixed" }, { "mixed", "legacy", 
     loadInOrder(order)
     check(ids(profiles.mixed) == "Old1-Garona", label .. "a removed member does not come back on reload")
 end
+-- 9. Legacy and newer rows that differ only in capitalisation or realm spacing are one
+-- character; the same name on another realm is not.
+SF.lootHelperDB.profiles = {
+    casing = { _profileId = "casing", _lootLogs = {}, _members = {
+        [1] = memberRow("First-Garona"),
+        [2] = memberRow("Raider-Garona", { class = "MAGE", note = "newer" }),
+        [3] = memberRow("Spaced-Area52"),
+        ["raider-Garona"] = memberRow("raider-Garona", { note = "older", legacyNote = "kept", _identifier = "raider-garona" }),
+        ["raider-Stormrage"] = memberRow("raider-Stormrage"),
+        ["spaced-Area 52"] = memberRow("spaced-Area 52", { legacyNote = "kept" }),
+        ["Twin-Garona"] = memberRow("Twin-Garona"),
+        ["twin-garona"] = memberRow("twin-garona", { legacyNote = "kept" }) } },
+}
+local casing = SF.lootHelperDB.profiles.casing
+SF:RehydrateLootHelperDB()
+local expected = "First-Garona,Raider-Garona,Spaced-Area52,Twin-Garona,raider-Stormrage"
+check(ids(casing) == expected, "case variants merge, other realm stays distinct, order kept (" .. ids(casing) .. ")")
+local raider, spaced, twin = casing._members[2], casing._members[3], casing._members[4]
+check(raider.identifier == "Raider-Garona" and raider.class == "MAGE" and raider.note == "newer",
+    "newer row keeps its ID and values")
+check(raider._identifier == nil or raider._identifier == "Raider-Garona", "legacy ID spelling is not copied over")
+check(raider.legacyNote == "kept" and spaced.legacyNote == "kept" and twin.legacyNote == "kept",
+    "missing legacy fields are filled")
+SF:RehydrateLootHelperDB()
+check(ids(casing) == expected, "reload is idempotent")
+casing:RemoveMemberById("Raider-Garona")
+SF:RehydrateLootHelperDB()
+check(ids(casing) == "First-Garona,Spaced-Area52,Twin-Garona,raider-Stormrage",
+    "no spelling of a removed member comes back (" .. ids(casing) .. ")")
+
 SF.lootHelperDB.profiles = {}
 
 check(printed == 0, "no player-facing output from rehydrate (printed=" .. printed .. ")")

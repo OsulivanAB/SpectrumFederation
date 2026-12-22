@@ -214,6 +214,14 @@ function SF:RehydrateLootHelperDB()
 					end
 				end
 				
+				-- Same character, whatever its capitalisation or realm spacing
+				-- (NameUtil.SamePlayer semantics). Used only to match rows.
+				local function MatchKey(memberId)
+					local nameUtil = SF.NameUtil
+					local normalized = nameUtil and nameUtil.NormalizeNameRealm(memberId)
+					return (normalized or memberId):lower()
+				end
+
 				-- Array entries are the normal case
 				local arrayLength = 0
 				local arrayById = {}
@@ -226,7 +234,7 @@ function SF:RehydrateLootHelperDB()
 						end
 						local memberId = GetMemberId(m)
 						if memberId then
-							arrayById[memberId] = m
+							arrayById[MatchKey(memberId)] = m
 						end
 					end
 				end
@@ -260,11 +268,16 @@ function SF:RehydrateLootHelperDB()
 					for _, key in ipairs(mapKeys) do
 						local m = profile._members[key]
 						local memberId = type(m) == "table" and GetMemberId(m) or nil
-						if memberId and arrayById[memberId] then
+						local matchKey = memberId and MatchKey(memberId)
+						if matchKey and arrayById[matchKey] then
 							-- The array entry is newer: keep it, adding anything only the old one has.
-							local kept = arrayById[memberId]
+							local kept = arrayById[matchKey]
+							local keptId = GetMemberId(kept)
 							for field, value in pairs(m) do
 								if rawget(kept, field) == nil then
+									if field == "identifier" or field == "_identifier" then
+										value = keptId
+									end
 									kept[field] = value
 								end
 							end
@@ -273,7 +286,7 @@ function SF:RehydrateLootHelperDB()
 								setmetatable(m, self.Member)
 							end
 							members[#members + 1] = m
-							arrayById[memberId] = m
+							arrayById[matchKey] = m
 							migrated = migrated + 1
 							memberCount = memberCount + 1
 						end
