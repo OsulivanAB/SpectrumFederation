@@ -127,7 +127,11 @@ local function NormalizeId(id)
         return nil
     end
     if SF.NameUtil and SF.NameUtil.NormalizeNameRealm then
-        return SF.NameUtil.NormalizeNameRealm(id) or id
+        id = SF.NameUtil.NormalizeNameRealm(id) or id
+    end
+    local identity = SF.LootHelperIdentity
+    if identity and identity.ResolveRosterSpelling then
+        return identity.ResolveRosterSpelling(id)
     end
     return id
 end

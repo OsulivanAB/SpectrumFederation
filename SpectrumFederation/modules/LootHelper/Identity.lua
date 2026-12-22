@@ -15,14 +15,40 @@ local TRINKET_INDEX = {
     Trinket2 = 2,
 }
 
+-- While logs are projected onto a roster: lowercase id -> the roster's spelling.
+local rosterSpelling = nil
+
 local function NormalizeId(id)
     if type(id) ~= "string" or id == "" then
         return nil
     end
     if SF.NameUtil and SF.NameUtil.NormalizeNameRealm then
-        return SF.NameUtil.NormalizeNameRealm(id) or id
+        id = SF.NameUtil.NormalizeNameRealm(id) or id
     end
-    return id
+    return rosterSpelling and rosterSpelling[id:lower()] or id
+end
+
+-- Roster spellings by case-insensitive id. Rows that already differ only in case
+-- are left unmapped, so no existing row is folded into another here.
+local function RosterSpellings(members)
+    local map = {}
+    for _, member in ipairs(type(members) == "table" and members or {}) do
+        local id = NormalizeId((member.GetFullIdentifier and member:GetFullIdentifier()) or member.identifier)
+        if id then
+            local key = id:lower()
+            if map[key] == nil then
+                map[key] = id
+            elseif map[key] ~= id then
+                map[key] = false
+            end
+        end
+    end
+    return map
+end
+
+-- For projection helpers in other files (Bis).
+function Identity.ResolveRosterSpelling(id)
+    return rosterSpelling and rosterSpelling[id:lower()] or id
 end
 
 local function SamePlayer(a, b)
@@ -2763,13 +2789,9 @@ function Identity.ApplyCanonicalAdmins(profile, result)
     end
 end
 
-function Identity.ApplyToProfileMembers(profile)
-    if type(profile) ~= "table" then
-        return nil
-    end
+local function ProjectOntoRoster(profile, legacyAdmins)
     local logs = profile.GetLootLogs and profile:GetLootLogs() or profile._lootLogs or {}
     local owner = (profile.GetOwnerId and profile:GetOwnerId()) or profile._owner
-    local legacyAdmins = Identity.EnsureLegacyCanonicalAdmins(profile)
     local result = Identity.Replay(logs, { owner = owner, legacyAdmins = legacyAdmins, members = profile._members })
 
     local existing = {}
@@ -2837,6 +2859,24 @@ function Identity.ApplyToProfileMembers(profile)
     profile._identityProjection = result
     Identity.ApplyCanonicalAdmins(profile, result)
 
+    return result
+end
+
+-- Saved logs can spell a character differently from its roster row (name case).
+-- Replay them onto that row; the logs themselves are not changed.
+function Identity.ApplyToProfileMembers(profile)
+    if type(profile) ~= "table" then
+        return nil
+    end
+    -- Persists admin ids, so run it before any spelling is remapped.
+    local legacyAdmins = Identity.EnsureLegacyCanonicalAdmins(profile)
+    local previous = rosterSpelling
+    rosterSpelling = RosterSpellings(profile._members)
+    local ok, result = pcall(ProjectOntoRoster, profile, legacyAdmins)
+    rosterSpelling = previous
+    if not ok then
+        error(result, 0)
+    end
     return result
 end
 

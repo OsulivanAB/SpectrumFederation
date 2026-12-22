@@ -25,7 +25,7 @@ SpectrumFederationDebugDB = { enabled = false, logs = {} }
 local SF = {}
 for _, m in ipairs({
     "NameUtil", "core", "LootHelper/Members", "LootHelper/LootLogValidators", "LootHelper/LootLogs",
-    "LootHelper/Identity", "LootHelper/Profiles", "LootHelper/LootHelper", "LootHelper/SyncProtocol",
+    "LootHelper/Identity", "LootHelper/SpecWeapons", "LootHelper/Bis", "LootHelper/Profiles", "LootHelper/LootHelper", "LootHelper/SyncProtocol",
     "LootHelperSync/00_Namespace", "LootHelperSync/01_Constants", "LootHelperSync/02_State",
     "LootHelperSync/05_Scheduling", "LootHelperSync/16_ProfileIntegration",
 }) do
@@ -284,6 +284,101 @@ casing:RemoveMemberById("Raider-Garona")
 SF:RehydrateLootHelperDB()
 check(ids(casing) == "First-Garona,Spaced-Area52,Twin-Garona,raider-Stormrage",
     "no spelling of a removed member comes back (" .. ids(casing) .. ")")
+
+-- 10. Saved history written under the legacy row's spelling still belongs to the
+-- surviving row: specialization, points and weapon awards replay onto it.
+function GetItemInfoInstant(link)
+    local id = tonumber(tostring(link):match("item:(%d+)"))
+    if id == 19005 then return id, "Weapon", "Sword", "INVTYPE_WEAPON", 1, 2, 7 end
+    if id == 19009 then return id, "Armor", "Misc", "INVTYPE_HOLDABLE", 1, 4, 0 end
+end
+local OLD, SURVIVOR, OTHER = "Raider-Garona", "raider-Garona", "Raider-Stormrage"
+local function award(profile, winner, itemId, stamp)
+    local canonical = SF.LootLog.BuildRCLootCouncilCanonical(PLAYER, winner, {
+        lootWon = "|cffa335ee|Hitem:" .. itemId .. "::::::::80:::::|h[Item]|h|r",
+        response = "Need", id = stamp .. "-7", owner = winner })
+    canonical.equipLoc = select(4, GetItemInfoInstant("item:" .. itemId))
+    return profile:TryAddRCLootCouncilAward(canonical)
+end
+local function logDump(p)
+    local out = {}
+    local function walk(v)
+        if type(v) ~= "table" then return tostring(v) end
+        local keys, parts = {}, {}
+        for k in pairs(v) do keys[#keys + 1] = k end
+        table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+        for _, k in ipairs(keys) do parts[#parts + 1] = tostring(k) .. "=" .. walk(v[k]) end
+        return "{" .. table.concat(parts, ";") .. "}"
+    end
+    for i, log in ipairs(p._lootLogs) do out[i] = walk(plain(log)) end
+    return out
+end
+
+local function rowsFor(profile, name)
+    local found = {}
+    for _, m in ipairs(profile._members) do
+        if m.identifier:lower() == name:lower() then found[#found + 1] = m end
+    end
+    return found
+end
+-- Saved history with and without the identity projection cache SavedVariables keeps.
+for _, keepCache in ipairs({ false, true }) do
+    local variant = keepCache and "[saved projection] " or "[no projection] "
+    SF.lootHelperDB.profiles = {}
+    local p = SF.LootProfile.new("Spec history")
+    local id = p:GetProfileId()
+    SF.lootHelperDB.profiles[id], SF.lootHelperDB.activeProfileId, SF.lootHelperDB.activeProfile = p, id, p
+    assert(p:AddMember(SF.Member.new(OLD, "member", "PALADIN")))
+    assert(p:AddMember(SF.Member.new(OTHER, "member", "PALADIN")))
+    assert(p:SetMemberSpec(OLD, 65, { skipPermission = true, skipBroadcast = true }))
+    assert(p:SetMemberSpec(OTHER, 70, { skipPermission = true, skipBroadcast = true }))
+    assert(p:AddRCLootCouncilBisResponse("Need"))
+    assert(award(p, OLD, 19005, "1700003800"))
+    addMemberLogs(p, { OLD }, 2)
+
+    -- Saved shape: the class is only on the legacy map row; a newer row has other casing.
+    local saved = plain(p)
+    if not keepCache then saved._identityProjection = nil end
+    local oldRow, otherRow
+    for _, m in ipairs(saved._members) do
+        if m.identifier == OLD then oldRow = m elseif m.identifier == OTHER then otherRow = m end
+    end
+    local members = { otherRow, { identifier = SURVIVOR, role = "member" } }
+    for _, m in ipairs(saved._members) do
+        if m ~= oldRow and m ~= otherRow then members[#members + 1] = m end
+    end
+    members[OLD] = oldRow
+    saved._members = members
+    SF.lootHelperDB.profiles = { [id] = saved }
+    local before = logDump(saved)
+
+    for pass = 1, 3 do
+        SF:RehydrateLootHelperDB()
+        local prof = SF.lootHelperDB.profiles[id]
+        local label = variant .. "[load " .. pass .. "] "
+        local rows = rowsFor(prof, OLD)
+        local row = prof:getMemberByID(OLD)
+        check(#rows == 1 and rows[1].identifier == SURVIVOR,
+            label .. "one surviving row (" .. #rows .. ": " .. tostring(rows[1] and rows[1].identifier) .. ")")
+        check(row and row:GetClass() == "PALADIN" and row:GetSpecId() == 65,
+            label .. "class and saved spec (" .. tostring(row and row:GetClass()) .. ", " .. tostring(row and row:GetSpecId()) .. ")")
+        check(row and row.pointBalance == 2, label .. "historical points on the survivor (" .. tostring(row and row.pointBalance) .. ")")
+        local slots = prof:GetIdentityBisSlots(SURVIVOR)
+        check(slots and slots.Weapon and slots.Weapon.state == "ASSIGNED_AUTO", label .. "historical weapon award attributed")
+        local other = prof:getMemberByID(OTHER)
+        check(other and other:GetSpecId() == 70 and #rowsFor(prof, OTHER) == 1, label .. "other realm stays separate")
+        local after, same = logDump(prof), true
+        for i = 1, #before do same = same and before[i] == after[i] end
+        check(same, label .. "historical log contents and IDs unchanged")
+    end
+    local prof = SF.lootHelperDB.profiles[id]
+    SF.lootHelperDB.activeProfile = prof
+    check(award(prof, OLD, 19009, "1700003801") and true, variant .. "a new award under the old spelling is accepted")
+    prof:ApplyIdentityProjection({ force = true })
+    local slots = prof:GetIdentityBisSlots(SURVIVOR)
+    check(slots and slots.OffHand and slots.OffHand.state == "ASSIGNED_AUTO", variant .. "spec-sensitive award attributed to the survivor")
+    check(#rowsFor(prof, OLD) == 1, variant .. "still one row after the new award")
+end
 
 SF.lootHelperDB.profiles = {}
 

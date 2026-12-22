@@ -292,6 +292,8 @@ function SF:RehydrateLootHelperDB()
 						end
 					end
 					profile._members = members
+					-- A saved projection is keyed by the old rows: rebuild it.
+					profile._identityProjection = nil
 
 					if SF.Debug then
 						SF.Debug:Info("DATABASE", "Profile %s: moved %d map-stored members into the member array",
