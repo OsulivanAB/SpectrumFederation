@@ -28,6 +28,7 @@ PRESENCE_TESTS = REPO_ROOT / "tests" / "lua" / "raid_check_presence_tests.lua"
 ITEM_LEVEL_CONFIG_TESTS = REPO_ROOT / "tests" / "lua" / "raid_check_item_level_config_tests.lua"
 GLANCE_TESTS = REPO_ROOT / "tests" / "lua" / "roster_glance_tests.lua"
 REFRESH_WORK_TESTS = REPO_ROOT / "tests" / "lua" / "roster_refresh_work_tests.lua"
+READINESS_CACHE_TESTS = REPO_ROOT / "tests" / "lua" / "roster_readiness_cache_tests.lua"
 SCHEMA = REPO_ROOT / "SpectrumFederation" / "modules" / "Settings" / "Schema.lua"
 RAID_EQUIPMENT_PAGE = (
     REPO_ROOT / "SpectrumFederation" / "modules" / "UI" / "Settings" / "Pages" / "RaidEquipment.lua"
@@ -396,3 +397,20 @@ def test_raid_check_does_not_consume_persisted_equipment_snapshots():
     assert "GetRaidCheckEquipmentSnapshot" not in raid_check.split(
         "function RC:_SettleAdhocRun", 1
     )[1]
+
+
+def test_roster_readiness_reuse_and_member_lookup_production_lua():
+    result = subprocess.run(
+        [_lua51(), str(READINESS_CACHE_TESTS)],
+        cwd=REPO_ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        pytest.fail(
+            "lua5.1 roster readiness cache tests failed\n"
+            f"stdout:\n{result.stdout}\n"
+            f"stderr:\n{result.stderr}"
+        )
+    assert "0 failed" in result.stdout

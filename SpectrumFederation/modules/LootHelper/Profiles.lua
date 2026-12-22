@@ -4048,6 +4048,38 @@ function LootProfile:getMemberByID(id)
     return nil
 end
 
+-- Every member id with the member getMemberByID would return for it, in
+-- getMemberIds order. One pass over _members instead of a scan per id.
+-- @return table entries List of { id = "Name-Realm", member = LootProfileMember }
+function LootProfile:getMemberEntries()
+    -- Same equivalence as SameMember: normalized, case-insensitive names.
+    local nameUtil = SF.NameUtil
+    local normalize = nameUtil and nameUtil.SamePlayer and nameUtil.NormalizeNameRealm
+    local function Key(id)
+        if not normalize then return id end
+        local normalized = normalize(id)
+        return normalized and normalized:lower() or nil
+    end
+
+    local firstByKey = {}
+    for _, m in ipairs(self._members or {}) do
+        local mid = m.GetFullIdentifier and m:GetFullIdentifier() or m.identifier
+        if type(mid) == "string" and mid ~= "" then
+            local key = Key(mid)
+            if key and not firstByKey[key] then
+                firstByKey[key] = m
+            end
+        end
+    end
+
+    local entries = {}
+    for _, id in ipairs(self:getMemberIds()) do
+        local key = Key(NormalizeMemberId(id))
+        entries[#entries + 1] = { id = id, member = key and firstByKey[key] or nil }
+    end
+    return entries
+end
+
 -- Alias for capitalized method name used by some callers
 function LootProfile:GetMemberByID(id)
     if self.getMemberByID then
