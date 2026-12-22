@@ -290,6 +290,7 @@ check(ids(casing) == "First-Garona,Spaced-Area52,Twin-Garona,raider-Stormrage",
 function GetItemInfoInstant(link)
     local id = tonumber(tostring(link):match("item:(%d+)"))
     if id == 19005 then return id, "Weapon", "Sword", "INVTYPE_WEAPON", 1, 2, 7 end
+    if id == 19002 then return id, "Armor", "Misc", "INVTYPE_FINGER", 1, 4, 0 end
     if id == 19009 then return id, "Armor", "Misc", "INVTYPE_HOLDABLE", 1, 4, 0 end
 end
 local OLD, SURVIVOR, OTHER = "Raider-Garona", "raider-Garona", "Raider-Stormrage"
@@ -334,6 +335,7 @@ for _, keepCache in ipairs({ false, true }) do
     assert(p:SetMemberSpec(OTHER, 70, { skipPermission = true, skipBroadcast = true }))
     assert(p:AddRCLootCouncilBisResponse("Need"))
     assert(award(p, OLD, 19005, "1700003800"))
+    assert(award(p, OLD, 19002, "1700003790"))
     addMemberLogs(p, { OLD }, 2)
 
     -- Saved shape: the class is only on the legacy map row; a newer row has other casing.
@@ -378,6 +380,61 @@ for _, keepCache in ipairs({ false, true }) do
     local slots = prof:GetIdentityBisSlots(SURVIVOR)
     check(slots and slots.OffHand and slots.OffHand.state == "ASSIGNED_AUTO", variant .. "spec-sensitive award attributed to the survivor")
     check(#rowsFor(prof, OLD) == 1, variant .. "still one row after the new award")
+
+    -- Live (incremental) work under the old spelling must agree with full replay.
+    local function ringState(memberId)
+        local board = prof:GetIdentityBisSlots(memberId) or {}
+        return tostring(board.Ring1 and board.Ring1.state) .. "/" .. tostring(board.Ring2 and board.Ring2.state)
+    end
+    local function savedOutcome(stamp)
+        for _, log in ipairs(prof._lootLogs) do
+            local data = log._data
+            if log._eventType == T.BIS_OUTCOME and tostring(data.awardKey):find(stamp, 1, true) then return data end
+        end
+        return {}
+    end
+    NOW = NOW + 100000 -- live events sort after the saved history, as in game
+    local evaluation = prof:EvaluateRCBisConflict({ memberId = OLD, itemLink = "item:19002", response = "Need" })
+    check(evaluation and table.concat(evaluation.decided.assignedSlots or {}, ",") == "Ring2",
+        variant .. "conflict evaluation sees the occupied ring ("
+        .. tostring(evaluation and table.concat(evaluation.decided.assignedSlots or {}, ",")) .. ")")
+    local projection = prof._identityProjection
+    local stamp = tostring(GetServerTime())
+    assert(award(prof, OLD, 19002, stamp))
+    local outcome = savedOutcome(stamp)
+    check(table.concat(outcome.assignedSlots or {}, ",") == "Ring2" and outcome.awardMember == OLD,
+        variant .. "saved outcome takes Ring 2 and keeps the winner's spelling ("
+        .. tostring(outcome.outcome) .. " " .. table.concat(outcome.assignedSlots or {}, ",") .. ")")
+    check(prof._identityProjection == projection, variant .. "award applied incrementally, without a replay")
+    check(ringState(SURVIVOR) == "ASSIGNED_AUTO/ASSIGNED_AUTO" and ringState(OLD) == ringState(SURVIVOR),
+        variant .. "live board under either spelling (" .. ringState(SURVIVOR) .. " vs " .. ringState(OLD) .. ")")
+    addMemberLogs(prof, { OLD }, 0)
+    local points = SF.LootLog.new(T.POINT_CHANGE, { member = OLD, amount = 1,
+        change = SF.LootLogPointChangeTypes.INCREMENT },
+        { profile = prof, skipPermission = true, author = PLAYER })
+    assert(prof:AddLootLog(points, { skipPermission = true, skipBroadcast = true }))
+    check(prof:getMemberByID(SURVIVOR).pointBalance == 3 and prof:GetIdentityPoints(OLD) == 3,
+        variant .. "incremental points reach the survivor (" .. tostring(prof:getMemberByID(SURVIVOR).pointBalance) .. ")")
+    check(prof:GetIdentityMembers(OLD)[1] == SURVIVOR and prof:AreSameIdentity(OLD, SURVIVOR),
+        variant .. "identity lookups accept either spelling")
+    check(#prof:GetIdentityAwardPool(OLD) == #prof:GetIdentityAwardPool(SURVIVOR)
+        and #prof:GetIdentityAwardPool(OLD) > 0, variant .. "award pool under either spelling")
+    local live = ringState(SURVIVOR)
+    prof:ApplyIdentityProjection({ force = true })
+    check(ringState(SURVIVOR) == live and ringState(OLD) == live and #rowsFor(prof, OLD) == 1
+        and prof:getMemberByID(SURVIVOR).pointBalance == 3, variant .. "full replay agrees with the live state")
+end
+
+-- 11. Rows that already differ only in case are never folded into one another.
+do
+    local Identity = SF.LootHelperIdentity
+    local ambiguous = { _members = { { identifier = "Twin-Garona" }, { identifier = "twin-Garona" },
+        { identifier = "solo-Garona" } } }
+    check(Identity.RosterId and Identity.RosterId(ambiguous, "TWIN-Garona") == "TWIN-Garona"
+        and Identity.RosterId(ambiguous, "twin-Garona") == "twin-Garona"
+        and Identity.RosterId(ambiguous, "Solo-Garona") == "solo-Garona"
+        and Identity.RosterId(ambiguous, "Solo-Stormrage") == "Solo-Stormrage",
+        "only an unambiguous same-realm row is resolved")
 end
 
 SF.lootHelperDB.profiles = {}

@@ -51,6 +51,34 @@ function Identity.ResolveRosterSpelling(id)
     return rosterSpelling and rosterSpelling[id:lower()] or id
 end
 
+-- Run fn(profile, ...) with log spellings resolved to the roster's rows.
+local function WithRosterSpelling(fn, profile, ...)
+    local previous = rosterSpelling
+    rosterSpelling = RosterSpellings(profile._members)
+    local ok, result = pcall(fn, profile, ...)
+    rosterSpelling = previous
+    if not ok then
+        error(result, 0)
+    end
+    return result
+end
+
+-- The roster's spelling of an id, for reading a projection. An exact row, an
+-- ambiguous match or an unknown character is returned as given (normalized).
+function Identity.RosterId(profile, id)
+    id = NormalizeId(id)
+    local members = id and type(profile) == "table" and profile._members
+    if type(members) ~= "table" then
+        return id
+    end
+    for i = 1, #members do
+        if members[i].identifier == id then
+            return id
+        end
+    end
+    return RosterSpellings(members)[id:lower()] or id
+end
+
 local function SamePlayer(a, b)
     a = NormalizeId(a)
     b = NormalizeId(b)
@@ -2372,7 +2400,7 @@ function Identity.SameIdentity(logs, a, b, result)
     return false
 end
 
-function Identity.FanOutBalance(profile, lootLog)
+local function ApplyBalance(profile, lootLog)
     if type(profile) ~= "table" or type(lootLog) ~= "table" then
         return false
     end
@@ -2431,6 +2459,13 @@ function Identity.FanOutBalance(profile, lootLog)
         end
     end
     return true
+end
+
+function Identity.FanOutBalance(profile, lootLog)
+    if type(profile) ~= "table" then
+        return false
+    end
+    return WithRosterSpelling(ApplyBalance, profile, lootLog)
 end
 
 -- Replay calls ensureLocal for item-aware members so they appear in
@@ -2582,7 +2617,7 @@ end
 
 Identity.ItemAwareFanOutSafe = ItemAwareFanOutSafe
 
-function Identity.FanOutItemAware(profile, lootLog)
+local function ApplyItemAware(profile, lootLog)
     if type(profile) ~= "table" or type(lootLog) ~= "table" then
         return false
     end
@@ -2668,6 +2703,13 @@ function Identity.FanOutItemAware(profile, lootLog)
         profile._identityProjection = result
     end
     return true
+end
+
+function Identity.FanOutItemAware(profile, lootLog)
+    if type(profile) ~= "table" then
+        return false
+    end
+    return WithRosterSpelling(ApplyItemAware, profile, lootLog)
 end
 
 function Identity.ComponentAdmins(profile, memberA, memberB)
@@ -2870,14 +2912,7 @@ function Identity.ApplyToProfileMembers(profile)
     end
     -- Persists admin ids, so run it before any spelling is remapped.
     local legacyAdmins = Identity.EnsureLegacyCanonicalAdmins(profile)
-    local previous = rosterSpelling
-    rosterSpelling = RosterSpellings(profile._members)
-    local ok, result = pcall(ProjectOntoRoster, profile, legacyAdmins)
-    rosterSpelling = previous
-    if not ok then
-        error(result, 0)
-    end
-    return result
+    return WithRosterSpelling(ProjectOntoRoster, profile, legacyAdmins)
 end
 
 function Identity.WriteProjection(profile, result)

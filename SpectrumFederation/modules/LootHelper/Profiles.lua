@@ -1052,6 +1052,14 @@ function LootProfile:IsCurrentUserEffectiveOwner()
     return self:IsEffectiveOwner(currentUser)
 end
 
+local function ProjectionId(profile, memberId)
+    local Identity = SF.LootHelperIdentity
+    if Identity and Identity.RosterId then
+        return Identity.RosterId(profile, memberId)
+    end
+    return NormalizeMemberId(memberId)
+end
+
 function LootProfile:GetIdentityProjection()
     if self._identityProjection then
         return self._identityProjection
@@ -1061,7 +1069,7 @@ end
 
 function LootProfile:GetIdentityMembers(memberId)
     local Identity = SF.LootHelperIdentity
-    memberId = NormalizeMemberId(memberId)
+    memberId = ProjectionId(self, memberId)
     if not memberId then
         return {}
     end
@@ -1077,11 +1085,12 @@ function LootProfile:AreSameIdentity(memberA, memberB)
     if not Identity or not Identity.SameIdentity then
         return SameMember(NormalizeMemberId(memberA), NormalizeMemberId(memberB))
     end
-    return Identity.SameIdentity(self._lootLogs, memberA, memberB, self:GetIdentityProjection())
+    return Identity.SameIdentity(self._lootLogs, ProjectionId(self, memberA), ProjectionId(self, memberB),
+        self:GetIdentityProjection())
 end
 
 function LootProfile:GetIdentityPoints(memberId)
-    memberId = NormalizeMemberId(memberId)
+    memberId = ProjectionId(self, memberId)
     local result = self:GetIdentityProjection()
     if memberId and result and result.points then
         return result.points[memberId] or 0
@@ -1090,7 +1099,7 @@ function LootProfile:GetIdentityPoints(memberId)
 end
 
 function LootProfile:GetIdentityAttendance(memberId)
-    memberId = NormalizeMemberId(memberId)
+    memberId = ProjectionId(self, memberId)
     local result = self:GetIdentityProjection()
     if memberId and result and result.attendance then
         local total = result.attendance[memberId] or 0
@@ -1195,7 +1204,7 @@ function LootProfile:RecordRaidCheckPresence(opts)
 end
 
 function LootProfile:GetIdentityArmor(memberId)
-    memberId = NormalizeMemberId(memberId)
+    memberId = ProjectionId(self, memberId)
     local result = self:GetIdentityProjection()
     if memberId and result and result.armor then
         return result.armor[memberId] or {}
@@ -1204,7 +1213,7 @@ function LootProfile:GetIdentityArmor(memberId)
 end
 
 function LootProfile:GetIdentityBisSlots(memberId)
-    memberId = NormalizeMemberId(memberId)
+    memberId = ProjectionId(self, memberId)
     local result = self:GetIdentityProjection()
     if memberId and result and result.bis and result.bis.slotsByMember then
         return result.bis.slotsByMember[memberId]
@@ -1213,7 +1222,7 @@ function LootProfile:GetIdentityBisSlots(memberId)
 end
 
 function LootProfile:GetIdentityAwardPool(memberId)
-    memberId = NormalizeMemberId(memberId)
+    memberId = ProjectionId(self, memberId)
     local result = self:GetIdentityProjection()
     if memberId and result and result.bis and result.bis.poolByMember then
         return result.bis.poolByMember[memberId] or {}
@@ -1222,7 +1231,7 @@ function LootProfile:GetIdentityAwardPool(memberId)
 end
 
 function LootProfile:GetIdentityLegacyOrigins(memberId)
-    memberId = NormalizeMemberId(memberId)
+    memberId = ProjectionId(self, memberId)
     local result = self:GetIdentityProjection()
     if memberId and result and result.bis and result.bis.legacyOriginsByMember then
         return result.bis.legacyOriginsByMember[memberId] or {}
@@ -1246,7 +1255,7 @@ function LootProfile:IsItemAwareEquipmentPopup()
 end
 
 function LootProfile:GetGearOverrideCompatibleAwards(memberId, slot)
-    memberId = NormalizeMemberId(memberId)
+    memberId = ProjectionId(self, memberId)
     local options = {}
     if type(slot) ~= "string" or not memberId then
         return options
@@ -2871,6 +2880,8 @@ function LootProfile:EvaluateRCBisConflict(opts)
         return nil, "unavailable"
     end
     local awardMember = opts.memberId or opts.awardMember
+    -- Occupancy and spec are keyed by the roster's spelling; logs keep the caller's.
+    awardMember = awardMember and ProjectionId(self, awardMember) or awardMember
     local response = opts.response
     local meta = opts.meta
     if meta == nil and (opts.responseId ~= nil or opts.typeCode ~= nil or opts.isAwardReason ~= nil) then
