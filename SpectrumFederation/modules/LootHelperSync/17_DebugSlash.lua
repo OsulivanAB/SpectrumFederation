@@ -93,7 +93,7 @@ do
         )
 
         self:_DebugPrintLine("Self=%s Enabled=%s InGroup=%s Dist=%s",
-            tostring((type(SelfId) == "function") and self:_SelfId() or "unknown"),
+            tostring((type(self._SelfId) == "function") and self:_SelfId() or "unknown"),
             tostring(self._enabled == true),
             tostring(dist ~= nil),
             tostring(dist or "NONE")
@@ -150,7 +150,7 @@ do
             for i = 1, maxLines do
                 local r = arr[i]
                 local maxAttempts = 1 + (tonumber(r.maxRetries) or 0)
-                local age = (type(r.createdAt) == "number") and ((type(Now) == "function" and self:_Now() or 0) - r.createdAt) or nil
+                local age = (type(r.createdAt) == "number") and ((type(self._Now) == "function" and self:_Now() or 0) - r.createdAt) or nil
                 if type(age) ~= "number" or age < 0 then age = 0 end
 
                 self:_DebugPrintLine(
@@ -238,7 +238,7 @@ do
             return ac < bc
         end)
 
-        local now = (type(Now) == "function") and self:_Now() or 0
+        local now = (type(self._Now) == "function") and self:_Now() or 0
 
         for _, r in ipairs(arr) do
             local maxAttempts = 1 + (tonumber(r.maxRetries) or 0)

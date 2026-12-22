@@ -65,3 +65,20 @@ def test_integrity_window_scan_index_production_lua():
             f"stderr:\n{result.stderr}"
         )
     assert "0 failed" in result.stdout
+
+
+def test_sync_debug_status_production_lua():
+    result = subprocess.run(
+        [_lua51(), str(REPO_ROOT / "tests" / "lua" / "sync_debug_status_tests.lua")],
+        cwd=REPO_ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        pytest.fail(
+            "lua5.1 sync debug status tests failed\n"
+            f"stdout:\n{result.stdout}\n"
+            f"stderr:\n{result.stderr}"
+        )
+    assert "0 failed" in result.stdout

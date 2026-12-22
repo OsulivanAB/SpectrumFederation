@@ -25,7 +25,7 @@ SpectrumFederationDebugDB = { enabled = false, logs = {} }
 local SF = {}
 for _, m in ipairs({
     "NameUtil", "core", "LootHelper/Members", "LootHelper/LootLogValidators", "LootHelper/LootLogs",
-    "LootHelper/Identity", "LootHelper/Profiles", "LootHelper/LootHelper", "LootHelper/SyncProtocol",
+    "LootHelper/Identity", "LootHelper/SpecWeapons", "LootHelper/Bis", "LootHelper/Profiles", "LootHelper/LootHelper", "LootHelper/SyncProtocol",
     "LootHelperSync/00_Namespace", "LootHelperSync/01_Constants", "LootHelperSync/02_State",
     "LootHelperSync/05_Scheduling", "LootHelperSync/16_ProfileIntegration",
 }) do
@@ -196,6 +196,248 @@ local gone = newProfile("Gone", 10, false); gone:RebuildLogIndex()
 SF.lootHelperDB.profiles[gone:GetProfileId()] = nil
 check(reload(keep:GetProfileId()) == 0 or true, "reload after deletion completes")
 check(SF.lootHelperDB.profiles[keep:GetProfileId()]._logIndex ~= nil, "remaining profile indexed after deletion")
+
+-- 8. Legacy map-shaped _members migrates per profile, whatever order profiles load in.
+local function memberRow(id, extra)
+    local row = { identifier = id, role = "member", class = "WARRIOR" }
+    for k, v in pairs(extra or {}) do row[k] = v end
+    return row
+end
+local function legacyFixture()
+    SF.lootHelperDB.profiles = {
+        healthy = { _profileId = "healthy", _lootLogs = {}, _members = {
+            memberRow("A-Garona"), memberRow("B-Garona"), memberRow("C-Garona"),
+            memberRow("D-Garona"), memberRow("E-Garona") } },
+        legacy = { _profileId = "legacy", _lootLogs = {}, _members = {
+            ["Old1-Garona"] = memberRow("Old1-Garona"), ["Old2-Garona"] = memberRow("Old2-Garona") } },
+        -- A member added after the profile broke sits at [1] beside the old map.
+        mixed = { _profileId = "mixed", _lootLogs = {}, _members = {
+            [1] = memberRow("New-Garona"),
+            ["Old1-Garona"] = memberRow("Old1-Garona"),
+            ["New-Garona"] = memberRow("New-Garona", { role = "admin", legacyNote = "kept" }),
+            ["broken"] = { legacyNote = "no identifier, unusable as a member" } } },
+    }
+    SF.lootHelperDB.activeProfileId = nil
+end
+local function loadInOrder(order)
+    local realPairs = pairs
+    _G.pairs = function(t)
+        if t ~= SF.lootHelperDB.profiles then return realPairs(t) end
+        local i = 0
+        return function()
+            i = i + 1
+            local key = order[i]
+            if key then return key, t[key] end
+        end
+    end
+    local ok, err = pcall(function() SF:RehydrateLootHelperDB() end)
+    _G.pairs = realPairs
+    check(ok, "rehydrate completes (" .. tostring(err) .. ")")
+end
+local function ids(profile)
+    local out = {}
+    for _, m in ipairs(profile._members) do out[#out + 1] = m.identifier end
+    return table.concat(out, ",")
+end
+for _, order in ipairs({ { "healthy", "legacy", "mixed" }, { "mixed", "legacy", "healthy" } }) do
+    local label = "[" .. order[1] .. " first] "
+    legacyFixture()
+    loadInOrder(order)
+    local profiles = SF.lootHelperDB.profiles
+    check(ids(profiles.healthy) == "A-Garona,B-Garona,C-Garona,D-Garona,E-Garona", label .. "healthy array unchanged")
+    check(ids(profiles.legacy) == "Old1-Garona,Old2-Garona", label .. "map members moved into the array")
+    check(getmetatable(profiles.legacy._members[1]) == SF.Member, label .. "migrated members get methods")
+    check(ids(profiles.mixed) == "New-Garona,Old1-Garona", label .. "mixed table keeps both, without duplicates")
+    local newest = profiles.mixed._members[1]
+    check(newest.role == "member" and newest.legacyNote == "kept",
+        label .. "newer entry wins and keeps fields only the old one had")
+    profiles.mixed:RemoveMemberById("New-Garona")
+    loadInOrder(order)
+    check(ids(profiles.mixed) == "Old1-Garona", label .. "a removed member does not come back on reload")
+end
+-- 9. Legacy and newer rows that differ only in capitalisation or realm spacing are one
+-- character; the same name on another realm is not.
+SF.lootHelperDB.profiles = {
+    casing = { _profileId = "casing", _lootLogs = {}, _members = {
+        [1] = memberRow("First-Garona"),
+        [2] = memberRow("Raider-Garona", { class = "MAGE", note = "newer" }),
+        [3] = memberRow("Spaced-Area52"),
+        ["raider-Garona"] = memberRow("raider-Garona", { note = "older", legacyNote = "kept", _identifier = "raider-garona" }),
+        ["raider-Stormrage"] = memberRow("raider-Stormrage"),
+        ["spaced-Area 52"] = memberRow("spaced-Area 52", { legacyNote = "kept" }),
+        ["Twin-Garona"] = memberRow("Twin-Garona"),
+        ["twin-garona"] = memberRow("twin-garona", { legacyNote = "kept" }) } },
+}
+local casing = SF.lootHelperDB.profiles.casing
+SF:RehydrateLootHelperDB()
+local expected = "First-Garona,Raider-Garona,Spaced-Area52,Twin-Garona,raider-Stormrage"
+check(ids(casing) == expected, "case variants merge, other realm stays distinct, order kept (" .. ids(casing) .. ")")
+local raider, spaced, twin = casing._members[2], casing._members[3], casing._members[4]
+check(raider.identifier == "Raider-Garona" and raider.class == "MAGE" and raider.note == "newer",
+    "newer row keeps its ID and values")
+check(raider._identifier == nil or raider._identifier == "Raider-Garona", "legacy ID spelling is not copied over")
+check(raider.legacyNote == "kept" and spaced.legacyNote == "kept" and twin.legacyNote == "kept",
+    "missing legacy fields are filled")
+SF:RehydrateLootHelperDB()
+check(ids(casing) == expected, "reload is idempotent")
+casing:RemoveMemberById("Raider-Garona")
+SF:RehydrateLootHelperDB()
+check(ids(casing) == "First-Garona,Spaced-Area52,Twin-Garona,raider-Stormrage",
+    "no spelling of a removed member comes back (" .. ids(casing) .. ")")
+
+-- 10. Saved history written under the legacy row's spelling still belongs to the
+-- surviving row: specialization, points and weapon awards replay onto it.
+function GetItemInfoInstant(link)
+    local id = tonumber(tostring(link):match("item:(%d+)"))
+    if id == 19005 then return id, "Weapon", "Sword", "INVTYPE_WEAPON", 1, 2, 7 end
+    if id == 19002 then return id, "Armor", "Misc", "INVTYPE_FINGER", 1, 4, 0 end
+    if id == 19009 then return id, "Armor", "Misc", "INVTYPE_HOLDABLE", 1, 4, 0 end
+end
+local OLD, SURVIVOR, OTHER = "Raider-Garona", "raider-Garona", "Raider-Stormrage"
+local function award(profile, winner, itemId, stamp)
+    local canonical = SF.LootLog.BuildRCLootCouncilCanonical(PLAYER, winner, {
+        lootWon = "|cffa335ee|Hitem:" .. itemId .. "::::::::80:::::|h[Item]|h|r",
+        response = "Need", id = stamp .. "-7", owner = winner })
+    canonical.equipLoc = select(4, GetItemInfoInstant("item:" .. itemId))
+    return profile:TryAddRCLootCouncilAward(canonical)
+end
+local function logDump(p)
+    local out = {}
+    local function walk(v)
+        if type(v) ~= "table" then return tostring(v) end
+        local keys, parts = {}, {}
+        for k in pairs(v) do keys[#keys + 1] = k end
+        table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+        for _, k in ipairs(keys) do parts[#parts + 1] = tostring(k) .. "=" .. walk(v[k]) end
+        return "{" .. table.concat(parts, ";") .. "}"
+    end
+    for i, log in ipairs(p._lootLogs) do out[i] = walk(plain(log)) end
+    return out
+end
+
+local function rowsFor(profile, name)
+    local found = {}
+    for _, m in ipairs(profile._members) do
+        if m.identifier:lower() == name:lower() then found[#found + 1] = m end
+    end
+    return found
+end
+-- Saved history with and without the identity projection cache SavedVariables keeps.
+for _, keepCache in ipairs({ false, true }) do
+    local variant = keepCache and "[saved projection] " or "[no projection] "
+    SF.lootHelperDB.profiles = {}
+    local p = SF.LootProfile.new("Spec history")
+    local id = p:GetProfileId()
+    SF.lootHelperDB.profiles[id], SF.lootHelperDB.activeProfileId, SF.lootHelperDB.activeProfile = p, id, p
+    assert(p:AddMember(SF.Member.new(OLD, "member", "PALADIN")))
+    assert(p:AddMember(SF.Member.new(OTHER, "member", "PALADIN")))
+    assert(p:SetMemberSpec(OLD, 65, { skipPermission = true, skipBroadcast = true }))
+    assert(p:SetMemberSpec(OTHER, 70, { skipPermission = true, skipBroadcast = true }))
+    assert(p:AddRCLootCouncilBisResponse("Need"))
+    assert(award(p, OLD, 19005, "1700003800"))
+    assert(award(p, OLD, 19002, "1700003790"))
+    addMemberLogs(p, { OLD }, 2)
+
+    -- Saved shape: the class is only on the legacy map row; a newer row has other casing.
+    local saved = plain(p)
+    if not keepCache then saved._identityProjection = nil end
+    local oldRow, otherRow
+    for _, m in ipairs(saved._members) do
+        if m.identifier == OLD then oldRow = m elseif m.identifier == OTHER then otherRow = m end
+    end
+    local members = { otherRow, { identifier = SURVIVOR, role = "member" } }
+    for _, m in ipairs(saved._members) do
+        if m ~= oldRow and m ~= otherRow then members[#members + 1] = m end
+    end
+    members[OLD] = oldRow
+    saved._members = members
+    SF.lootHelperDB.profiles = { [id] = saved }
+    local before = logDump(saved)
+
+    for pass = 1, 3 do
+        SF:RehydrateLootHelperDB()
+        local prof = SF.lootHelperDB.profiles[id]
+        local label = variant .. "[load " .. pass .. "] "
+        local rows = rowsFor(prof, OLD)
+        local row = prof:getMemberByID(OLD)
+        check(#rows == 1 and rows[1].identifier == SURVIVOR,
+            label .. "one surviving row (" .. #rows .. ": " .. tostring(rows[1] and rows[1].identifier) .. ")")
+        check(row and row:GetClass() == "PALADIN" and row:GetSpecId() == 65,
+            label .. "class and saved spec (" .. tostring(row and row:GetClass()) .. ", " .. tostring(row and row:GetSpecId()) .. ")")
+        check(row and row.pointBalance == 2, label .. "historical points on the survivor (" .. tostring(row and row.pointBalance) .. ")")
+        local slots = prof:GetIdentityBisSlots(SURVIVOR)
+        check(slots and slots.Weapon and slots.Weapon.state == "ASSIGNED_AUTO", label .. "historical weapon award attributed")
+        local other = prof:getMemberByID(OTHER)
+        check(other and other:GetSpecId() == 70 and #rowsFor(prof, OTHER) == 1, label .. "other realm stays separate")
+        local after, same = logDump(prof), true
+        for i = 1, #before do same = same and before[i] == after[i] end
+        check(same, label .. "historical log contents and IDs unchanged")
+    end
+    local prof = SF.lootHelperDB.profiles[id]
+    SF.lootHelperDB.activeProfile = prof
+    check(award(prof, OLD, 19009, "1700003801") and true, variant .. "a new award under the old spelling is accepted")
+    prof:ApplyIdentityProjection({ force = true })
+    local slots = prof:GetIdentityBisSlots(SURVIVOR)
+    check(slots and slots.OffHand and slots.OffHand.state == "ASSIGNED_AUTO", variant .. "spec-sensitive award attributed to the survivor")
+    check(#rowsFor(prof, OLD) == 1, variant .. "still one row after the new award")
+
+    -- Live (incremental) work under the old spelling must agree with full replay.
+    local function ringState(memberId)
+        local board = prof:GetIdentityBisSlots(memberId) or {}
+        return tostring(board.Ring1 and board.Ring1.state) .. "/" .. tostring(board.Ring2 and board.Ring2.state)
+    end
+    local function savedOutcome(stamp)
+        for _, log in ipairs(prof._lootLogs) do
+            local data = log._data
+            if log._eventType == T.BIS_OUTCOME and tostring(data.awardKey):find(stamp, 1, true) then return data end
+        end
+        return {}
+    end
+    NOW = NOW + 100000 -- live events sort after the saved history, as in game
+    local evaluation = prof:EvaluateRCBisConflict({ memberId = OLD, itemLink = "item:19002", response = "Need" })
+    check(evaluation and table.concat(evaluation.decided.assignedSlots or {}, ",") == "Ring2",
+        variant .. "conflict evaluation sees the occupied ring ("
+        .. tostring(evaluation and table.concat(evaluation.decided.assignedSlots or {}, ",")) .. ")")
+    local projection = prof._identityProjection
+    local stamp = tostring(GetServerTime())
+    assert(award(prof, OLD, 19002, stamp))
+    local outcome = savedOutcome(stamp)
+    check(table.concat(outcome.assignedSlots or {}, ",") == "Ring2" and outcome.awardMember == OLD,
+        variant .. "saved outcome takes Ring 2 and keeps the winner's spelling ("
+        .. tostring(outcome.outcome) .. " " .. table.concat(outcome.assignedSlots or {}, ",") .. ")")
+    check(prof._identityProjection == projection, variant .. "award applied incrementally, without a replay")
+    check(ringState(SURVIVOR) == "ASSIGNED_AUTO/ASSIGNED_AUTO" and ringState(OLD) == ringState(SURVIVOR),
+        variant .. "live board under either spelling (" .. ringState(SURVIVOR) .. " vs " .. ringState(OLD) .. ")")
+    addMemberLogs(prof, { OLD }, 0)
+    local points = SF.LootLog.new(T.POINT_CHANGE, { member = OLD, amount = 1,
+        change = SF.LootLogPointChangeTypes.INCREMENT },
+        { profile = prof, skipPermission = true, author = PLAYER })
+    assert(prof:AddLootLog(points, { skipPermission = true, skipBroadcast = true }))
+    check(prof:getMemberByID(SURVIVOR).pointBalance == 3 and prof:GetIdentityPoints(OLD) == 3,
+        variant .. "incremental points reach the survivor (" .. tostring(prof:getMemberByID(SURVIVOR).pointBalance) .. ")")
+    check(prof:GetIdentityMembers(OLD)[1] == SURVIVOR and prof:AreSameIdentity(OLD, SURVIVOR),
+        variant .. "identity lookups accept either spelling")
+    check(#prof:GetIdentityAwardPool(OLD) == #prof:GetIdentityAwardPool(SURVIVOR)
+        and #prof:GetIdentityAwardPool(OLD) > 0, variant .. "award pool under either spelling")
+    local live = ringState(SURVIVOR)
+    prof:ApplyIdentityProjection({ force = true })
+    check(ringState(SURVIVOR) == live and ringState(OLD) == live and #rowsFor(prof, OLD) == 1
+        and prof:getMemberByID(SURVIVOR).pointBalance == 3, variant .. "full replay agrees with the live state")
+end
+
+-- 11. Rows that already differ only in case are never folded into one another.
+do
+    local Identity = SF.LootHelperIdentity
+    local ambiguous = { _members = { { identifier = "Twin-Garona" }, { identifier = "twin-Garona" },
+        { identifier = "solo-Garona" } } }
+    check(Identity.RosterId and Identity.RosterId(ambiguous, "TWIN-Garona") == "TWIN-Garona"
+        and Identity.RosterId(ambiguous, "twin-Garona") == "twin-Garona"
+        and Identity.RosterId(ambiguous, "Solo-Garona") == "solo-Garona"
+        and Identity.RosterId(ambiguous, "Solo-Stormrage") == "Solo-Stormrage",
+        "only an unambiguous same-realm row is resolved")
+end
+
+SF.lootHelperDB.profiles = {}
 
 check(printed == 0, "no player-facing output from rehydrate (printed=" .. printed .. ")")
 
