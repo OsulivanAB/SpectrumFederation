@@ -1161,7 +1161,7 @@ function GS.ProjectCampaignRankingsOnRecord(record, campaignId)
             actorName = event.actor
             actorGuid = event.actorGuid or event.donorGuid
             if GS.ResolveEffectiveCreditIdentity then
-                local status
+                local status, _
                 actorName, actorGuid, _, status =
                     GS.ResolveEffectiveCreditIdentity(record, event)
                 if status == (GS.CREDIT_UNAVAILABLE or "credit_unavailable") then
@@ -1173,7 +1173,7 @@ function GS.ProjectCampaignRankingsOnRecord(record, campaignId)
             actorName = event.attributed
             actorGuid = event.attributedGuid
             if GS.ResolveEffectiveCreditIdentity then
-                local status
+                local status, _
                 actorName, actorGuid, _, status =
                     GS.ResolveEffectiveCreditIdentity(record, event)
                 if status == (GS.CREDIT_UNAVAILABLE or "credit_unavailable") then

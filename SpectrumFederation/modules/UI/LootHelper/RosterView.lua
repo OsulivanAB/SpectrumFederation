@@ -312,23 +312,6 @@ local CROP_PLUS   = 0.18  -- plus button has padding too
 local NO_CROP     = false -- special: full texture (0..1)
 
 
--- local function CreateSmallIconButton(parent, texturePath, size)
---     local b = CreateFrame("Button", nil, parent)
---     b:SetSize(size or BTN_SIZE, size or BTN_SIZE)
-
---     local t = b:CreateTexture(nil, "ARTWORK")
---     t:SetAllPoints(b)
---     t:SetTexture(texturePath)
---     t:SetTexCoord(0.07, 0.93, 0.07, 0.93)
---     b.Icon = t
-
---     local hl = b:CreateTexture(nil, "HIGHLIGHT")
---     hl:SetAllPoints(b)
---     hl:SetColorTexture(1, 1, 1, 0.15)
-
---     return b
--- end
-
 -- Default crop that makes WoW inventory-style icons look crisp
 local DEFAULT_ICON_CROP = 0.07
 

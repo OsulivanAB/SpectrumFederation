@@ -197,6 +197,66 @@ SF.lootHelperDB.profiles[gone:GetProfileId()] = nil
 check(reload(keep:GetProfileId()) == 0 or true, "reload after deletion completes")
 check(SF.lootHelperDB.profiles[keep:GetProfileId()]._logIndex ~= nil, "remaining profile indexed after deletion")
 
+-- 8. Legacy map-shaped _members migrates per profile, whatever order profiles load in.
+local function memberRow(id, extra)
+    local row = { identifier = id, role = "member", class = "WARRIOR" }
+    for k, v in pairs(extra or {}) do row[k] = v end
+    return row
+end
+local function legacyFixture()
+    SF.lootHelperDB.profiles = {
+        healthy = { _profileId = "healthy", _lootLogs = {}, _members = {
+            memberRow("A-Garona"), memberRow("B-Garona"), memberRow("C-Garona"),
+            memberRow("D-Garona"), memberRow("E-Garona") } },
+        legacy = { _profileId = "legacy", _lootLogs = {}, _members = {
+            ["Old1-Garona"] = memberRow("Old1-Garona"), ["Old2-Garona"] = memberRow("Old2-Garona") } },
+        -- A member added after the profile broke sits at [1] beside the old map.
+        mixed = { _profileId = "mixed", _lootLogs = {}, _members = {
+            [1] = memberRow("New-Garona"),
+            ["Old1-Garona"] = memberRow("Old1-Garona"),
+            ["New-Garona"] = memberRow("New-Garona", { role = "admin", legacyNote = "kept" }),
+            ["broken"] = { legacyNote = "no identifier, unusable as a member" } } },
+    }
+    SF.lootHelperDB.activeProfileId = nil
+end
+local function loadInOrder(order)
+    local realPairs = pairs
+    _G.pairs = function(t)
+        if t ~= SF.lootHelperDB.profiles then return realPairs(t) end
+        local i = 0
+        return function()
+            i = i + 1
+            local key = order[i]
+            if key then return key, t[key] end
+        end
+    end
+    local ok, err = pcall(function() SF:RehydrateLootHelperDB() end)
+    _G.pairs = realPairs
+    check(ok, "rehydrate completes (" .. tostring(err) .. ")")
+end
+local function ids(profile)
+    local out = {}
+    for _, m in ipairs(profile._members) do out[#out + 1] = m.identifier end
+    return table.concat(out, ",")
+end
+for _, order in ipairs({ { "healthy", "legacy", "mixed" }, { "mixed", "legacy", "healthy" } }) do
+    local label = "[" .. order[1] .. " first] "
+    legacyFixture()
+    loadInOrder(order)
+    local profiles = SF.lootHelperDB.profiles
+    check(ids(profiles.healthy) == "A-Garona,B-Garona,C-Garona,D-Garona,E-Garona", label .. "healthy array unchanged")
+    check(ids(profiles.legacy) == "Old1-Garona,Old2-Garona", label .. "map members moved into the array")
+    check(getmetatable(profiles.legacy._members[1]) == SF.Member, label .. "migrated members get methods")
+    check(ids(profiles.mixed) == "New-Garona,Old1-Garona", label .. "mixed table keeps both, without duplicates")
+    local newest = profiles.mixed._members[1]
+    check(newest.role == "member" and newest.legacyNote == "kept",
+        label .. "newer entry wins and keeps fields only the old one had")
+    profiles.mixed:RemoveMemberById("New-Garona")
+    loadInOrder(order)
+    check(ids(profiles.mixed) == "Old1-Garona", label .. "a removed member does not come back on reload")
+end
+SF.lootHelperDB.profiles = {}
+
 check(printed == 0, "no player-facing output from rehydrate (printed=" .. printed .. ")")
 
 io.stdout:write(string.format("%d passed, %d failed\n", passes, failures))
