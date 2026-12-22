@@ -167,6 +167,14 @@ local function CollectProfileMembers(profile)
 		end
 	end
 
+	-- ---- Preferred: ids already paired with members ----
+	if type(profile.getMemberEntries) == "function" then
+		for _, entry in ipairs(profile:getMemberEntries()) do
+			AddMember(entry.id, entry.member)
+		end
+		return members, memberSet
+	end
+
 	-- ---- Preferred (new API) ----
 	local getIds =
 		profile.getMemberIds or profile.getMemberIDs or profile.GetMemberIds or profile.GetMemberIDs
