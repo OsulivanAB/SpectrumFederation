@@ -335,12 +335,12 @@ end
 
 local function CountEmptySocketsFromTooltip(link)
 	if type(link) ~= "string" or not (C_TooltipInfo and C_TooltipInfo.GetHyperlink) then
-		return 0, 0
+		return 0, 0, true
 	end
 
 	local ok, data = pcall(C_TooltipInfo.GetHyperlink, link)
 	if not ok or type(data) ~= "table" or type(data.lines) ~= "table" then
-		return 0, 0
+		return 0, 0, false
 	end
 
 	SurfaceTooltipTable(data)
@@ -362,7 +362,7 @@ local function CountEmptySocketsFromTooltip(link)
 		end
 	end
 
-	return empty, total
+	return empty, total, #data.lines > 0
 end
 
 local function HasMissingGems(link)
@@ -1532,6 +1532,7 @@ function RC:_ClearPreparedSlotCaches()
 	local state = self:_GetInspectState()
 	if state.localSnapshot then
 		state.localSnapshot.preparedSlotsByConfig = {}
+		state.localSnapshot.readinessObservation = nil
 	end
 
 	local seen = {}
@@ -1539,6 +1540,7 @@ function RC:_ClearPreparedSlotCaches()
 		if type(entry) == "table" and not seen[entry] then
 			seen[entry] = true
 			entry.preparedSlotsByConfig = {}
+			entry.readinessObservation = nil
 		end
 	end
 
@@ -2644,16 +2646,16 @@ local function SlotSocketsFromCaptured(slotData)
 	local sockets = {}
 	local link = slotData and slotData.link
 	if type(link) ~= "string" or link == "" then
-		return sockets
+		return sockets, true
 	end
 
 	local socketCount = CountItemSockets(link)
-	local emptyFromTooltip, socketsFromTooltip = CountEmptySocketsFromTooltip(link)
+	local emptyFromTooltip, socketsFromTooltip, tooltipReady = CountEmptySocketsFromTooltip(link)
 	if socketsFromTooltip and socketsFromTooltip > socketCount then
 		socketCount = socketsFromTooltip
 	end
 	if socketCount <= 0 then
-		return sockets
+		return sockets, tooltipReady
 	end
 
 	local Policy = SF.RaidEquipment and SF.RaidEquipment.Policy
@@ -2678,7 +2680,7 @@ local function SlotSocketsFromCaptured(slotData)
 			uniqueness = uniqueness,
 		}
 	end
-	return sockets
+	return sockets, tooltipReady
 end
 
 local function BuildPolicyObservation(captured)
@@ -2714,7 +2716,9 @@ local function BuildPolicyObservation(captured)
 			local enchantId = tonumber(ParseEnchantIdFromLink(link))
 			mapped.enchantId = enchantId
 			mapped.hasEnchant = HasEnchant(link)
-			mapped.sockets = SlotSocketsFromCaptured(slotData)
+			local tooltipReady
+			mapped.sockets, tooltipReady = SlotSocketsFromCaptured(slotData)
+			mapped.tooltipPending = not tooltipReady or nil
 		elseif mapped.empty then
 			mapped.sockets = {}
 			mapped.hasEnchant = false
@@ -2726,6 +2730,60 @@ local function BuildPolicyObservation(captured)
 	return {
 		slotsByInventory = slotsByInventory,
 		overallEquippedItemLevel = captured.overallEquippedItemLevel,
+	}
+end
+
+-- Whether the client already holds an item's data, so answers derived from it
+-- will not change later. Clients without the query are treated as resolved.
+local function IsItemDataResolved(itemId)
+	if not (C_Item and C_Item.IsItemDataCachedByID) then
+		return true
+	end
+	itemId = tonumber(itemId)
+	if not itemId then
+		return false
+	end
+	local ok, cached = pcall(C_Item.IsItemDataCachedByID, itemId)
+	return ok and cached == true
+end
+
+local function IsObservationResolved(observation)
+	for _, slot in pairs(observation.slotsByInventory) do
+		if not slot.empty then
+			if slot.linkComplete ~= true or not slot.equipLoc or slot.tooltipPending then
+				return false
+			end
+			local itemId = slot.itemId or string.match(slot.link or "", "item:(%d+)")
+			if not IsItemDataResolved(itemId) then
+				return false
+			end
+			for _, gem in ipairs(slot.sockets or {}) do
+				if gem.filled and not (gem.gemId and IsItemDataResolved(gem.gemId)) then
+					return false
+				end
+			end
+		end
+	end
+	return true
+end
+
+-- Policy observation for the roster glance, reused while the holder keeps the
+-- same captured slot table. Scanning sockets reads item tooltips, so rebuilding
+-- it per row on every roster refresh is costly. An observation that depends on
+-- item data still loading is never stored. _ClearPreparedSlotCaches drops it.
+local function ReadinessObservation(holder)
+	local source = holder.slotsByInventory
+	local cached = holder.readinessObservation
+	if not cached or cached.source ~= source then
+		local built = BuildPolicyObservation(holder)
+		cached = { source = source, slotsByInventory = built.slotsByInventory }
+		holder.readinessObservation = IsObservationResolved(built) and cached or nil
+	end
+	-- Item level is read live: it can change without a new slot table. The
+	-- verdict is computed by the caller against the current settings.
+	return {
+		slotsByInventory = cached.slotsByInventory,
+		overallEquippedItemLevel = holder.overallEquippedItemLevel,
 	}
 end
 
@@ -5912,7 +5970,7 @@ function RC:GetCachedEquipmentReadiness(unit, memberId)
 	if isSelf then
 		local captured = self:_GetLocalTroubleshootingSnapshot()
 		if captured and captured.slotsByInventory then
-			observation = BuildPolicyObservation(captured)
+			observation = ReadinessObservation(captured)
 		end
 	else
 		local state = self:_GetInspectState()
@@ -5932,7 +5990,7 @@ function RC:GetCachedEquipmentReadiness(unit, memberId)
 			and HasEquipmentData(entry.slotsByInventory)
 			and entry.authorityInvalidated ~= true
 		if cacheUsable then
-			observation = BuildPolicyObservation(entry)
+			observation = ReadinessObservation(entry)
 		elseif memberId and state.lastGood and state.lastGood[memberId] then
 			local lastGood = state.lastGood[memberId]
 			if lastGood.complete == true and lastGood.observation then
