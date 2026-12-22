@@ -212,6 +212,7 @@ their focused suite without re-listing the whole repository map.
 - Guild Supplies staged foundation: also run `python -m pytest tests/test_guild_supplies.py`
 - Guild Info main/alt assignments: also run `python -m pytest tests/test_guild_info.py`
 - Changelog update automation: also run `python -m pytest tests/test_update_changelog.py`
+- Test layout or PR validation test steps: also run `python -m pytest tests/test_ci_test_discovery.py` (CI collects all of `tests/`)
 - UI layout, timers, listeners, queues, inspection, or sync: prefer the existing Lua 5.1 suite for that area, with assertions that execution stays bounded and converges. See Client Stability in `SpectrumFederation/AGENTS.md`.
 - PR template or `validate_pr_template.py`: also run `python -m pytest tests/test_pr_template.py`
 - Promotion-scope classification or `classify_promotion_scope.py`: also run `python -m pytest tests/test_promotion_scope.py`
