@@ -2,7 +2,7 @@
 
 All notable changes to SpectrumFederation will be documented in this file.
 
-## [1.5.29-beta.1] - 2026-12-22
+## [1.5.29] - 2026-12-24
 
 ### Changed
 - Stop rescanning unchanged gear on roster rebuilds
