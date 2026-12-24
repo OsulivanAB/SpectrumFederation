@@ -64,48 +64,6 @@ local function BuildRaidMap()
     return raidById
 end
 
--- local function CollectProfileMembers(profile)
---     -- Returns:
---     -- members = array of { id=..., member=..., class=... }
---     -- memberSet = map [id]=true
---     local members = {}
---     local memberSet = {}
-
---     if profile.getMemberIds and profile.getMemberByID then
---         local ids = profile:getMemberIds() or {}
---         for _, id in ipairs(ids) do
---             local m = profile:getMemberByID(id)
---             if m then
---                 local class = (m.GetClass and m:GetClass()) or m.class
---                 class = class and string.upper(class) or "UNKNOWN"
---                 id = NormalizeNameRealm(id)
---                 if id then
---                     table.insert(members, { id = id, member = m, class = class })
---                     memberSet[id] = true
---                 end
---             end
---         end
---         return members, memberSet
---     end
-
---     -- Legacy
---     if profile.GetMemberList then
---         local list = profile:GetMemberList() or {}
---         for _, m in ipairs(list) do
---             local id = (m and m.GetFullIdentifier and m:GetFullIdentifier()) or m.identifier
---             id = NormalizeNameRealm(id)
---             if id then
---                 local class = (m.GetClass and m:GetClass()) or m.class
---                 class = class and string.upper(class) or "UNKNOWN"
---                 table.insert(members, { id = id, member = m, class = class })
---                 memberSet[id] = true
---             end
---         end
---     end
-
---     return members, memberSet
--- end
-
 local function CollectProfileMembers(profile)
 	-- Returns:
 	-- members = array of { id=..., member=..., class=... }
@@ -165,6 +123,14 @@ local function CollectProfileMembers(profile)
 				AddMember(k, m)
 			end
 		end
+	end
+
+	-- ---- Preferred: ids already paired with members ----
+	if type(profile.getMemberEntries) == "function" then
+		for _, entry in ipairs(profile:getMemberEntries()) do
+			AddMember(entry.id, entry.member)
+		end
+		return members, memberSet
 	end
 
 	-- ---- Preferred (new API) ----

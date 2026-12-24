@@ -214,96 +214,90 @@ function SF:RehydrateLootHelperDB()
 					end
 				end
 				
-				-- Debug: check what type of structure _members is
-				local arrayCount = #profile._members
-				local totalKeys = 0
-				for _ in pairs(profile._members) do
-					totalKeys = totalKeys + 1
+				-- Same character, whatever its capitalisation or realm spacing
+				-- (NameUtil.SamePlayer semantics). Used only to match rows.
+				local function MatchKey(memberId)
+					local nameUtil = SF.NameUtil
+					local normalized = nameUtil and nameUtil.NormalizeNameRealm(memberId)
+					return (normalized or memberId):lower()
 				end
-				
-				if SF.Debug and totalKeys > 0 then
-					SF.Debug:Verbose("DATABASE", "Profile %s _members structure: arrayLen=%d, totalKeys=%d",
-						tostring(profile._profileName or profile._profileId), arrayCount, totalKeys)
-				end
-				
-				-- Try array iteration first (normal case)
-				local arrayProcessed = {}
+
+				-- Array entries are the normal case
+				local arrayLength = 0
+				local arrayById = {}
 				for i, m in ipairs(profile._members) do
+					arrayLength = i
 					if type(m) == "table" then
 						if getmetatable(m) ~= self.Member then
 							setmetatable(m, self.Member)
 							memberCount = memberCount + 1
 						end
-						-- Track which members were found in array (using member ID)
 						local memberId = GetMemberId(m)
 						if memberId then
-							arrayProcessed[memberId] = true
-							if SF.Debug then
-								SF.Debug:Verbose("DATABASE", "Array member[%d]: %s", i, memberId)
-							end
+							arrayById[MatchKey(memberId)] = m
 						end
 					end
 				end
-				
-				if SF.Debug and memberCount > 0 then
-					SF.Debug:Info("DATABASE", "Processed %d members via array iteration (ipairs)", memberCount)
-				end
-				
-				-- Fallback: if we found fewer members via ipairs than total keys, there are map entries
-				-- This handles legacy data that might have been stored as a map
-				if memberCount < totalKeys then
-					if SF.Debug then
-						SF.Debug:Warn("DATABASE", "Profile %s has members stored as map (not array), migrating...",
-							tostring(profile._profileName or profile._profileId))
-						SF.Debug:Warn("DATABASE", "Migration triggered: arrayCount=%d, memberCount=%d, totalKeys=%d",
-							arrayCount, memberCount, totalKeys)
+
+				-- Older builds could store members as a map. Decide per profile by
+				-- looking for members outside the array part. A profile can hold
+				-- both, if a member was added before it was migrated. This must
+				-- happen here: the identity projection below rebuilds _members
+				-- from the array part only.
+				local mapKeys = {}
+				local hasMapMember = false
+				for key, m in pairs(profile._members) do
+					local inArray = type(key) == "number" and key >= 1 and key <= arrayLength and key % 1 == 0
+					if not inArray then
+						mapKeys[#mapKeys + 1] = key
+						if type(m) == "table" and GetMemberId(m) then
+							hasMapMember = true
+						end
 					end
-					
-					-- Build array from all entries using pairs (includes both array and map entries)
-					local memberArray = {}
-					local processed = {}
-					local mapOnlyCount = 0
-					
-					-- Process all entries (both array indices and string keys)
-					for k, m in pairs(profile._members) do
-						if type(m) == "table" then
-							local memberId = GetMemberId(m)
-							
-							-- Only process if we have a valid ID and haven't seen this member yet
-							if memberId and not processed[memberId] then
-								if getmetatable(m) ~= self.Member then
-									setmetatable(m, self.Member)
-								end
-								table.insert(memberArray, m)
-								processed[memberId] = true
-								
-								-- Track whether this is a new map-only member
-								local isMapOnly = not arrayProcessed[memberId]
-								if isMapOnly then
-									memberCount = memberCount + 1
-									mapOnlyCount = mapOnlyCount + 1
-									if SF.Debug then
-										SF.Debug:Info("DATABASE", "Map-only member found (key=%s): %s", tostring(k), memberId)
+				end
+
+				if hasMapMember then
+					table.sort(mapKeys, function(a, b) return tostring(a) < tostring(b) end)
+
+					local members = {}
+					for i = 1, arrayLength do
+						members[i] = profile._members[i]
+					end
+
+					local migrated = 0
+					for _, key in ipairs(mapKeys) do
+						local m = profile._members[key]
+						local memberId = type(m) == "table" and GetMemberId(m) or nil
+						local matchKey = memberId and MatchKey(memberId)
+						if matchKey and arrayById[matchKey] then
+							-- The array entry is newer: keep it, adding anything only the old one has.
+							local kept = arrayById[matchKey]
+							local keptId = GetMemberId(kept)
+							for field, value in pairs(m) do
+								if rawget(kept, field) == nil then
+									if field == "identifier" or field == "_identifier" then
+										value = keptId
 									end
-								end
-							elseif not memberId then
-								if SF.Debug then
-									SF.Debug:Warn("DATABASE", "Skipping member with invalid ID at key: %s", tostring(k))
-								end
-							else
-								if SF.Debug then
-									SF.Debug:Verbose("DATABASE", "Duplicate member skipped (key=%s): %s", tostring(k), memberId)
+									kept[field] = value
 								end
 							end
+						elseif memberId then
+							if getmetatable(m) ~= self.Member then
+								setmetatable(m, self.Member)
+							end
+							members[#members + 1] = m
+							arrayById[matchKey] = m
+							migrated = migrated + 1
+							memberCount = memberCount + 1
 						end
 					end
-					
-					-- Replace with cleaned array
-					profile._members = memberArray
-					
+					profile._members = members
+					-- A saved projection is keyed by the old rows: rebuild it.
+					profile._identityProjection = nil
+
 					if SF.Debug then
-						SF.Debug:Info("DATABASE", "Migration complete: %d total members (%d from array, %d from map-only)",
-							#memberArray, memberCount - mapOnlyCount, mapOnlyCount)
+						SF.Debug:Info("DATABASE", "Profile %s: moved %d map-stored members into the member array",
+							tostring(profile._profileName or profile._profileId), migrated)
 					end
 				end
 			end

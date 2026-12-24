@@ -7933,7 +7933,7 @@ local function BuildDurableCreditFloorBaseline(record)
         end
     end
     -- Durable bindings survive registry eviction (#459 discussion_r4497121466).
-    local foldOk
+    local foldOk, _
     foldOk, _, visits = FoldDurableCreditEventAliasesIntoById(
         record, byId, visits, nil, nil)
     if not foldOk then
@@ -12750,7 +12750,7 @@ function GS.BuildSoftDeleteValue(record, eventId, opts)
     end
     local creditName, creditGuid = nil, nil
     if eventKind ~= "withdrawal" and GS.ResolveEffectiveCreditIdentity then
-        local status
+        local status, _
         creditName, creditGuid, _, status = GS.ResolveEffectiveCreditIdentity(record, event)
         -- Deletion metadata must not fail closed on temporary credit reconstruction;
         -- fall back to durable identity for the confirmation snapshot.

@@ -3168,6 +3168,53 @@ local function checkRuntimeReminderLifecycleAttach()
     unchanged(p, "runtime reminder lifecycle attach")
 end
 
+-- Cooldown, roster and bag events must not scan bags while nothing is requested.
+local function checkRuntimeNoRequestSkipsBagScan()
+    local p = runtimeFixture("rt-no-request")
+    world.mobileKnown = true
+    assert(C.RemoveRequestedItem(p, admin, aqirite))
+
+    local reads = 0
+    local read = C_Container.GetContainerItemInfo
+    C_Container.GetContainerItemInfo = function(bag, slot)
+        reads = reads + 1
+        return read(bag, slot)
+    end
+
+    RT:RefreshReminder()
+    for _, event in ipairs({ "SPELL_UPDATE_COOLDOWN", "GROUP_ROSTER_UPDATE", "BAG_UPDATE_DELAYED" }) do
+        RT:OnEvent(event)
+    end
+    assertEq(reads, 0, "no bag reads while nothing is requested")
+    assertFalse(lastReminder(), "no reminder while nothing is requested")
+    assertEq(#liveTimers(), 0, "no cooldown watch while nothing is requested")
+
+    -- A deposit still in flight needs current bag counts even with no requests.
+    RT.depositIntent = { profileId = p._profileId }
+    RT:Collect()
+    assertTrue(reads > 0, "an in-flight deposit still reads bags")
+    RT.depositIntent = nil
+
+    -- Requesting an item resumes scanning and shows the reminder.
+    assert(C.AddRequestedItem(p, admin, aqirite))
+    reads = 0
+    RT:OnEvent("SPELL_UPDATE_COOLDOWN")
+    assertTrue(reads > 0, "bags are read again once an item is requested")
+    assertTrue(lastReminder(), "carried requested item shows the reminder")
+
+    -- Removing the last request while Mobile Banking cools down ends the lifecycle.
+    world.mobileCooldown = true
+    RT:OnEvent("SPELL_UPDATE_COOLDOWN")
+    assertTrue(#liveTimers() > 0, "cooldown watch runs while the reminder is shown")
+    assert(C.RemoveRequestedItem(p, admin, aqirite))
+    RT:RefreshReminder()
+    assertFalse(lastReminder(), "removing the last request hides the reminder")
+    assertEq(#liveTimers(), 0, "removing the last request cancels the cooldown watch")
+    world.mobileCooldown = false
+
+    C_Container.GetContainerItemInfo = read
+end
+
 local function checkRuntimeMobileSpellDetection()
     local p = runtimeFixture("rt-mobile-api")
     world.mobileKnown = true
@@ -5377,6 +5424,7 @@ checkFocusedEditRowReuse()
 checkRuntimeGoalMetLabel()
 checkSmartDonationHelper()
 checkDepositAssistantItemIcons()
+checkRuntimeNoRequestSkipsBagScan()
 
 if failures > 0 then
     io.stderr:write(string.format("%d failed, %d passed\n", failures, passes))

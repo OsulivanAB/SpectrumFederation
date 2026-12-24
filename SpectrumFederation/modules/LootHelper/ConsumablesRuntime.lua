@@ -701,11 +701,17 @@ function Runtime:Collect()
     local Routing = SF.ConsumablesRouting
     local profile = self:AccountingProfile()
     if not C or not Routing or not profile then return nil end
-    self:ScanBags()
+    local ids = C.RequestedItemIds(profile)
+    -- Bag contents only matter for requested items, or to verify a deposit that
+    -- is still in flight. Cooldown, roster and bag events land here often.
+    if #ids > 0 or self.depositWork or self.depositIntent then
+        self:ScanBags()
+    else
+        self.bagCounts, self.bagStacks = {}, {}
+    end
     local access = self:BankAccess(profile)
     local usable = Routing.GuildBankUsable(access)
     local carried = {}
-    local ids = C.RequestedItemIds(profile)
     local Workflow = SF.ConsumablesWorkflow
     self.qtyOverrides = self.qtyOverrides or {}
     for i = 1, #ids do
