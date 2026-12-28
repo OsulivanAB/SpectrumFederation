@@ -136,6 +136,10 @@ New logs are broadcast during the session. Receivers validate the session envelo
 
 The coordinator heartbeat supports late joiners and takeover. Control messages include a monotonically increasing coordinator epoch so messages from an older coordinator cannot regain authority.
 
+### External history rows
+
+RC Loot Council awards and bonus rolls are counter-`0` rows, so the sequential repairs above never see them. They have a separate, narrow catch-up (`EXT_ROWS_REQ` / `EXT_ROWS`) driven by a digest on coordinator announcements. See [RC Loot Council integration](../rc-loot-council-integration.md#catch-up-of-missed-awards).
+
 ### Trust boundaries
 
 Do not weaken:

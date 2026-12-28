@@ -123,6 +123,9 @@ function Sync:HandleSessionStart(sender, payload)
         self.state.helpers = {}
     end
 
+    if self._RememberExternalRowDigest then
+        self:_RememberExternalRowDigest(sender, payload)
+    end
     if self._RememberAdvertisedRCConfigGeneration then
         self:_RememberAdvertisedRCConfigGeneration(payload)
     end
@@ -698,6 +701,10 @@ function Sync:SendJoinStatus()
             end
         end
         return
+    end
+
+    if self.ConsiderExternalRowRepair then
+        self:ConsiderExternalRowRepair("join-status", { force = self.state._userInitiatedSync == true })
     end
 
     local localAuthorMax = profile:ComputeAuthorMax() or {}

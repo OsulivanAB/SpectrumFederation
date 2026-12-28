@@ -330,6 +330,8 @@ function Sync:_SendRequestAttempt(req)
         ok = self:_SendNeedProfileReq(req, target)
     elseif req.kind == "NEED_LOGS" then
         ok = self:_SendNeedLogsReq(req, target)
+    elseif req.kind == "EXT_ROWS_REQ" then
+        ok = self:_SendExternalRowsReq(req, target)
     else
         self:_FailRequest(req, "unknown request kind: " .. tostring(req.kind))
         return

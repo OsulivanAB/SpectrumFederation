@@ -70,6 +70,7 @@ modules/LootHelperSync/16_ProfileIntegration.lua
 modules/LootHelperSync/17_DebugSlash.lua
 modules/LootHelperSync/18_PublicAPI.lua
 modules/LootHelperSync/19_Consumables.lua
+modules/LootHelperSync/20_ExternalRows.lua
 modules/LootHelper/Comm.lua
 modules/GuildGossip/01_Constants.lua
 modules/GuildGossip/02_Util.lua

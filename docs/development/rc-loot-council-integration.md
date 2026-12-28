@@ -99,12 +99,33 @@ Valid RC and Bonus Roll external rows require all of:
 - `_counter` is the sentinel `0`
 - `_data.awardKey` is present and equals `_externalId`
 - they do not allocate or advance ordinary author counters
-- they do not enqueue gap, integrity, `AUTH_LOGS`, or convergence repair
-- a same-id / different-fingerprint collision keeps the first stored row and does not request sequential repair
+- they do not enqueue gap, integrity, `AUTH_LOGS`, or sequential convergence repair (they have their own catch-up, below)
+- a same-id / different-fingerprint collision keeps the first stored row and does not request repair
 
 Ordinary sequential Loot Logs keep their existing repair and sync behavior.
 
 Mixed-version clients that do not understand `_externalId` drop only the RC row. A snapshot is not invalidated by the presence of one RC log.
+
+## Catch-up of missed awards
+
+A live `NEW_LOG` can be missed: a reload, a disconnect, safe mode, or a message that never arrives. `modules/LootHelperSync/20_ExternalRows.lua` repairs this during a session without giving external rows a counter.
+
+- The coordinator advertises a small digest of its external row **ids** on session start, reannounce, and heartbeat (`externalRows`, 16 buckets).
+- A peer whose digest differs waits 0–500 ms, then whispers `EXT_ROWS_REQ` with the id hashes it holds in the differing buckets. The coordinator answers with `EXT_ROWS`: only the rows the peer lacks, at most 25 per response, continued while each response adds something.
+- When an admin's request shows the coordinator ids it does not have, the coordinator requests them from that admin with the same pair of messages. This covers an award the coordinator never saw. The coordinator then writes the missing `BIS_OUTCOME` as usual.
+- Rows are accepted only from the canonical admin that was asked, only for an outstanding request, only for external event types, and are never used to replace a stored row.
+- Unanswered or unhelpful requests back off (30 s doubling to 10 minutes) while the digests still differ. Safe mode sends nothing. A converged raid sends no repair traffic. **Sync now** skips the backoff.
+- The digest is an optional field and requests only go to a peer that advertised it. Older clients ignore it and receive no new message types. The protocol version is unchanged.
+
+### Existing divergence
+
+A raid that already diverged repairs itself the next time the affected clients are updated and share a session: the missing rows are pulled from the coordinator, and the coordinator pulls what it lacks from any online updated admin. The recovered award counts toward BiS again, and an orphaned `BIS_OUTCOME` becomes visible.
+
+These cannot be repaired automatically:
+
+- A second `ASSIGNED` outcome already written while the first award was missing stays in history. Replay keeps one occupied slot, but the recorded decision is not rewritten. An admin can correct it with Gear Override.
+- A row held only by a non-admin, or by an admin who never joins an updated session, is not recovered.
+- While the coordinator runs an older version, nothing is repaired.
 
 ## Limits
 

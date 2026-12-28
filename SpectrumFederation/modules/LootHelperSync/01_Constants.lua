@@ -33,6 +33,10 @@ Sync.MSG = {
     -- Live Updates (Sequence 3)
     NEW_LOG         = "NEW_LOG",
 
+    -- Catch-up of external counter-0 rows (RC awards and bonus rolls)
+    EXT_ROWS_REQ    = "EXT_ROWS_REQ",
+    EXT_ROWS        = "EXT_ROWS",
+
     -- Coordinator handoff (Sequence 4)
     COORD_TAKEOVER  = "COORD_TAKEOVER",
 

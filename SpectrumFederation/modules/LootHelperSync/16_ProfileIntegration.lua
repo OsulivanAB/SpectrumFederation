@@ -1862,7 +1862,10 @@ function Sync:_AutomaticBisBackfillBlocked()
     if type(state.requests) == "table" then
         for _, req in pairs(state.requests) do
             local kind = type(req) == "table" and req.kind or nil
-            if kind == "ADMIN_LOG_REQ" or kind == "LOG_REQ" or kind == "NEED_LOGS" then
+            -- An outstanding external row pull can still deliver an earlier award.
+            if kind == "ADMIN_LOG_REQ" or kind == "LOG_REQ" or kind == "NEED_LOGS"
+                or kind == "EXT_ROWS_REQ"
+            then
                 return true
             end
         end

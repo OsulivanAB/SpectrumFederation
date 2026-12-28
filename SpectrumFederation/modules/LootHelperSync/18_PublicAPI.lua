@@ -502,6 +502,15 @@ function Sync:RequestManualSync(reason)
         end
     end
 
+    if outcome == "already_synced" and profile and self.ExternalRowRepairStatus then
+        local external = self:ExternalRowRepairStatus()
+        if external == "needed" then
+            outcome = "log_sync_requested"
+        elseif external == "in_progress" then
+            outcome = "log_sync_in_progress"
+        end
+    end
+
     self.state._sentJoinStatusForSessionId = nil
     self.state._sentJoinStatusType = nil
     self.state._userSyncGeneration = (tonumber(self.state._userSyncGeneration) or 0) + 1
@@ -970,6 +979,10 @@ function Sync:_ResetSessionState(reason)
     self.state._bisBackfillPendingReason = nil
     self.state._suppressedBisOutcomes = nil
     self.state._suppressedBisByLogId = nil
+    self.state.externalRowsRemote = nil
+    self.state.externalRowPulls = nil
+    self.state.externalRowPullScheduled = nil
+    self.state.externalRowServes = nil
 
     -- Clear session metadata
     self.state.helpers = {}
@@ -1400,6 +1413,9 @@ function Sync:ReannounceSession()
     end
     if self._AttachConsumablesDescriptor then
         self:_AttachConsumablesDescriptor(payload, profileId)
+    end
+    if self._AttachExternalRowDigest then
+        self:_AttachExternalRowDigest(payload, profileId)
     end
 
     if SF.Debug then

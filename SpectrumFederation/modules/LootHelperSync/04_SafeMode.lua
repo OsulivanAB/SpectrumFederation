@@ -193,6 +193,7 @@ function Sync:_RequestKindUsesBulk(kind)
         or (kind == "NEED_LOGS")
         or (kind == "LOG_REQ")
         or (kind == "ADMIN_LOG_REQ")
+        or (kind == "EXT_ROWS_REQ")
 end
 
 -- Function Pause all bulk transfer requests.
