@@ -1883,6 +1883,10 @@ local function RefreshBisDerived(result)
     result.bis.hasItemAwareEvents = bisState and bisState.hasItemAwareEvents == true
 end
 
+-- Version of the replay result, which is saved with the profile. Raise it when
+-- a saved result can no longer be read or appended to: login then replays it.
+Identity.PROJECTION_VERSION = 2
+
 function Identity.Replay(logs, opts)
     Identity.replayCount = (Identity.replayCount or 0) + 1
     opts = opts or {}
@@ -2320,6 +2324,7 @@ function Identity.Replay(logs, opts)
         end
     end
     local result = {
+        version = Identity.PROJECTION_VERSION,
         members = members,
         identityOf = identityOf,
         points = points,

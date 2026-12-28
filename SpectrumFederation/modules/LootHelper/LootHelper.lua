@@ -188,6 +188,13 @@ function SF:RehydrateLootHelperDB()
 				profile:ClearTransientAutomaticBisBackfill()
 			end
 
+			-- A projection saved by an older build is keyed differently. Drop it
+			-- before anything reads it; it is replayed from the logs below.
+			local saved = profile._identityProjection
+			if saved and SF.LootHelperIdentity and saved.version ~= SF.LootHelperIdentity.PROJECTION_VERSION then
+				profile._identityProjection = nil
+			end
+
 			if type(profile._EnsureRaidCheckConfig) == "function" then
 				profile:_EnsureRaidCheckConfig()
 			end

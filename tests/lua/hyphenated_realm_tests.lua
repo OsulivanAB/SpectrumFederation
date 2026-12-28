@@ -383,4 +383,117 @@ do -- A gear override written against one spelling applies to the other.
     equal(BisState(b), expected, "override: the other spelling applies it")
 end
 
+-- A login reads the profile back from SavedVariables: plain data, without
+-- metatables, a shared table written once for each reference.
+local function SavedVariables(value, depth)
+    if type(value) ~= "table" then return value end
+    depth = depth or 0
+    assert(depth < 60, "saved data must not cycle")
+    local out = {}
+    for k, v in pairs(value) do
+        if type(v) ~= "function" then
+            out[SavedVariables(k, depth + 1)] = SavedVariables(v, depth + 1)
+        end
+    end
+    return out
+end
+
+-- A new client state holding that saved profile, brought up by the startup path.
+local function LoginFrom(saved, profileId, name, opts)
+    local w = H.NewWorld()
+    local peer = w:Peer(name or COORD, opts or REALM)
+    peer.profileId = profileId
+    peer.SF.lootHelperDB.profiles[profileId] = SavedVariables(saved)
+    local Identity = peer.SF.LootHelperIdentity
+    local replay = Identity.Replay
+    peer.replays = 0
+    Identity.Replay = function(...)
+        peer.replays = peer.replays + 1
+        return replay(...)
+    end
+    peer.SF:RehydrateLootHelperDB()
+    peer.startupReplays = peer.replays
+    peer.SF:SetActiveProfileById(profileId)
+    return peer
+end
+
+-- The authoritative history and counters, as text.
+local function Authoritative(peer)
+    local profile, out = peer:Profile(), {}
+    for _, log in ipairs(profile._lootLogs) do
+        local data = log:GetEventData()
+        out[#out + 1] = table.concat({ log:GetID(), tostring(log:GetAuthor()), tostring(log:GetCounter()),
+            tostring(log:GetTimestamp()), tostring(data and data.awardKey), tostring(data and data.sourceLogId),
+            tostring(data and data.member) }, "~")
+    end
+    table.sort(out)
+    for author, counter in pairs(profile._authorCounters) do
+        out[#out + 1] = author .. "=" .. counter
+    end
+    table.sort(out)
+    return table.concat(out, "\n")
+end
+
+-- A profile saved before this change: awards are cached under their stored ids
+-- and the cache carries no version. Comparing ids exactly is what that code did.
+local function OldSave()
+    local _, a = UpgradedRaid()
+    local compact = a.SF.LootLog.CompactHistoryId
+    a.SF.LootLog.CompactHistoryId = function(id) return id end
+    local helm = a:History("1800000300-1", WINNER_RC, 19001)
+    local helmId = OldRC(a, helm)
+    local row = a:Rows("RC_LOOT_COUNCIL")[1]
+    local data = row:GetEventData()
+    assert(a:Profile():ApplyRCAutoBisOutcome(row, { awardKey = helmId, winner = WINNER_STORED,
+        response = data.response, responseId = data.responseId, itemLink = data.itemLink,
+        itemString = data.itemString }, { silent = true }))
+    local ring = a:History("1800000301-2", WINNER_RC, 30001)
+    local ringId = OldRC(a, ring)
+    local result = a:Profile():ApplyIdentityProjection({ force = true })
+    assert(result.bis.state.awards["RC:" .. helmId], "cached under the stored id")
+    result.version = nil
+    a.SF.LootLog.CompactHistoryId = compact
+    return a, { helm = helm, ring = ring, helmId = helmId, ringId = ringId }
+end
+
+do -- Upgrading a saved profile rebuilds its derived cache once.
+    local old, ids = OldSave()
+    local history = Authoritative(old)
+    local a = LoginFrom(old:Profile(), old.profileId)
+    equal(a.startupReplays, 1, "upgrade: the old cache is replayed at login")
+    equal(a:Profile()._identityProjection.version, a.SF.LootHelperIdentity.PROJECTION_VERSION, "upgrade: and stamped")
+    equal(Authoritative(a), history, "upgrade: rows and counters are unchanged")
+    local outcome = a:Rows("BIS_OUTCOME")[1]
+    check(not a:Profile():HiddenLootLogIds()[outcome:GetID()], "upgrade: the outcome stays listed")
+    local options = a:Profile():GetGearOverrideCompatibleAwards(WINNER_STORED, "Ring1")
+    equal(#options, 1, "upgrade: the saved ring is offered")
+    local ok, why = a:Profile():PlaceGearOverrideAward(WINNER_STORED, "Ring1", options[1] and options[1].awardRef)
+    check(ok, "upgrade: and can be placed (" .. tostring(why) .. ")")
+    equal(a:Profile():GetIdentityBisSlots(WINNER_STORED).Ring1.state, "ASSIGNED_OVERRIDE", "upgrade: the slot is filled")
+
+    -- Rows added afterwards apply to the rebuilt cache.
+    CompactRC(a, ids.ring)
+    local second = a:History("1800000302-3", WINNER_RC, 19002)
+    local replaysBefore = a.replays
+    CompactRC(a, second)
+    equal(a.replays, replaysBefore, "append: a new award appends to the rebuilt cache")
+    local live = a:Profile():GetIdentityProjection().bis.state
+    local awards = 0
+    for _, award in pairs(live.awards) do
+        if award.kind == "RC" then awards = awards + 1 end
+    end
+    equal(awards, 3, "append: the ring is still one award beside the new helm")
+    local incremental = BisState(a)
+    equal(incremental:sub(1, 12), "3 award(s), ", "append: full replay agrees")
+
+    local before = Authoritative(a)
+    local hidden = a:Profile():HiddenLootLogIds()
+    local again = LoginFrom(a:Profile(), a.profileId)
+    equal(again.startupReplays, 0, "reload: the current cache is reused")
+    equal(Authoritative(again), before, "reload: rows and counters are unchanged")
+    check(not again:Profile():HiddenLootLogIds()[outcome:GetID()], "reload: the outcome stays listed")
+    equal(again:Profile():GetIdentityBisSlots(WINNER_STORED).Ring1.state, "ASSIGNED_OVERRIDE", "reload: the slot stays filled")
+    equal(BisState(again), incremental, "reload: same state")
+end
+
 finish()

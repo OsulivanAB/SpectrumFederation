@@ -90,6 +90,8 @@ The realm in each name uses Blizzard's normalized form (no spaces or hyphens), w
 
 Rows already saved are not rewritten. A history row saved with the hyphenated spelling is still recognized as the same award or bonus roll: replayed RC history does not record it again, the legacy bonus-roll migration does not add a second replacement (it builds the id an older client would), and catch-up treats both spellings as one row. BiS replay compares award references (`BIS_OUTCOME`, gear overrides) the same way, so an outcome written against one client's spelling applies on a client that stores the other. If both spellings of one award are stored, BiS counts it once. If both spellings of one bonus roll are already stored, Loot Logs lists it once.
 
+The BiS projection saved with a profile carries a version (`Identity.PROJECTION_VERSION`). A projection saved by an earlier build is replayed from the logs once, at the first login, before anything reads it; later logins reuse it. Logs and author counters are not changed.
+
 On a hyphenated realm, an admin who has not updated can still derive the awarder from a short sender with the display spelling and send a second row for an award an updated admin already recorded. Every admin on such a realm should update together.
 
 The human-readable response label is audit data only and is not part of the key. Spectrum ignores RC `delete_history`; a new `history.id` is a new Spectrum event.
