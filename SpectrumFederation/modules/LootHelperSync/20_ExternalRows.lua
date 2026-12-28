@@ -19,20 +19,27 @@ local Sync = SF.LootHelperSync
 --   Detection   The coordinator advertises a digest of its row ids on session
 --               start, reannounce and heartbeat. A peer whose digest differs
 --               sends the ids it holds in the differing buckets and receives
---               the rows it lacks. An admin's request also shows the
---               coordinator rows it lacks, and it pulls them back.
+--               the rows it lacks. An admin's requests also carry its own
+--               complete digest, so the coordinator knows at the first one
+--               every bucket that may hold a row it lacks.
 --   Exchange    Rows are ordered by (bucket, hash). One request lists the ids
 --               held in one range of that order, at most CHUNK_ROWS of them;
 --               the response returns the rows missing from the range, at most
 --               MAX_ROWS_PER_RESPONSE and MAX_PAGE_BYTES, and says where the
 --               next request starts. Both messages stay small enough for the
 --               addon channel, and no held id is left out.
---   Lifecycle   One pull job per target lasts over all of its pages. While one
---               is pending the coordinator's automatic BiS backfill is held,
---               and it drains when the job completes or fails. A failed or
---               unhelpful job backs off to BACKOFF_MAX_SEC while the digests
---               differ. Safe mode sends nothing. Session reset drops all of
---               this state.
+--   Completion  On an admin's digest the coordinator takes one pull job over
+--               all of those buckets. Its end means every row that admin held
+--               in them when it took the digest has been offered, however
+--               far the admin's own catch-up has got. While any job is
+--               pending, automatic BiS backfill is held.
+--   Lifecycle   A job ends by completing, by a request failing after its
+--               retry, or with the session, and then backfill drains. A bucket
+--               digest that was pulled to completion is not pulled again. A
+--               failed job backs off to BACKOFF_MAX_SEC. Safe mode pauses a
+--               job without releasing it, and drops incoming requests. Nothing
+--               is held for rows not yet advertised, and a reload or session
+--               change forgets every job.
 --   Versions    The digest is an optional field and requests only go to a peer
 --               that advertised it, so older clients see no new messages.
 
@@ -193,14 +200,17 @@ local function WalkRange(index, buckets, from, to, visit)
     end
 end
 
--- Function Add this client's external row digest to a session announcement.
--- @param payload table
--- @param profileId string
--- @return nil
-function Sync:_AttachExternalRowDigest(payload, profileId)
-    if type(payload) ~= "table" then return end
-    local profile = self:FindLocalProfileById(profileId)
-    if not profile then return end
+local function ValidDigest(digest)
+    if type(digest) ~= "table" or digest.v ~= 1 or type(digest.n) ~= "number" then return false end
+    if digest.n <= 0 then return true end
+    if type(digest.b) ~= "table" or #digest.b ~= BUCKETS * 2 then return false end
+    for i = 1, BUCKETS * 2 do
+        if type(digest.b[i]) ~= "number" then return false end
+    end
+    return true
+end
+
+function Sync:_ExternalRowDigest(profile)
     local index = self:_ExternalRowIndex(profile)
     local digest = { v = 1, n = index.count }
     if index.count > 0 then
@@ -210,7 +220,18 @@ function Sync:_AttachExternalRowDigest(payload, profileId)
             digest.b[#digest.b + 1] = index.buckets[i].b
         end
     end
-    payload.externalRows = digest
+    return digest
+end
+
+-- Function Add this client's external row digest to a session announcement.
+-- @param payload table
+-- @param profileId string
+-- @return nil
+function Sync:_AttachExternalRowDigest(payload, profileId)
+    if type(payload) ~= "table" then return end
+    local profile = self:FindLocalProfileById(profileId)
+    if not profile then return end
+    payload.externalRows = self:_ExternalRowDigest(profile)
 end
 
 -- Function Keep the digest from an already validated coordinator announcement.
@@ -220,9 +241,7 @@ end
 -- @return nil
 function Sync:_RememberExternalRowDigest(sender, payload)
     local digest = type(payload) == "table" and payload.externalRows or nil
-    if type(digest) ~= "table" or digest.v ~= 1 or type(digest.n) ~= "number"
-        or (digest.n > 0 and (type(digest.b) ~= "table" or #digest.b ~= BUCKETS * 2))
-    then
+    if not ValidDigest(digest) then
         self.state.externalRowsRemote = nil
         return
     end
@@ -302,6 +321,12 @@ end
 function Sync:_EndExternalRowJob(pull, job, reason)
     if pull.job ~= job then return end
     pull.job = nil
+    if reason == "complete" and job.theirs then
+        pull.checked = pull.checked or {}
+        for bucket, key in pairs(job.theirs) do
+            pull.checked[bucket] = key
+        end
+    end
     if job.inserted > 0 then
         pull.attempts = 0
         pull.nextAt = nil
@@ -361,8 +386,11 @@ function Sync:_ScheduleExternalRowPage(pull, job)
 end
 
 -- Ask one peer for the external rows missing from these buckets.
--- signature names the disagreement; repeating it backs off.
+-- signature names the disagreement; repeating it backs off. opts.theirs marks
+-- a job owed for an admin's digest, which does not wait for the minimum
+-- spacing.
 function Sync:_StartExternalRowPull(target, buckets, signature, opts)
+    local theirs = opts and opts.theirs
     if not self:IsBulkTransferAllowed() then return false end
     local pull = self:_ExternalRowPullState(target)
     if PendingJob(self, pull) then return false end
@@ -375,14 +403,25 @@ function Sync:_StartExternalRowPull(target, buckets, signature, opts)
     end
     if not force then
         if pull.nextAt and now < pull.nextAt then return false end
-        if pull.lastAt and (now - pull.lastAt) < MIN_REQUEST_SPACING_SEC then return false end
+        if not theirs and pull.lastAt and (now - pull.lastAt) < MIN_REQUEST_SPACING_SEC then
+            return false
+        end
     end
 
     pull.signature = signature
     pull.attempts = pull.attempts + 1
     pull.lastAt = now
     pull.nextAt = now + math.min(BACKOFF_MAX_SEC, BACKOFF_BASE_SEC * 2 ^ math.min(pull.attempts - 1, 10))
+    local digest
+    local profileId = self.state.profileId
+    if not self.state.isCoordinator and self:IsSenderAuthorized(profileId, self:_SelfId()) then
+        -- Taken once, so every page of this pull advertises the same rows.
+        local profile = self:FindLocalProfileById(profileId)
+        digest = profile and self:_ExternalRowDigest(profile) or nil
+    end
     pull.job = {
+        digest = digest,
+        theirs = theirs,
         sessionId = self.state.sessionId,
         profileId = self.state.profileId,
         target = target,
@@ -467,6 +506,7 @@ function Sync:_SendExternalRowsReq(req, target)
         from = job.cursor,
         to = to,
         have = have,
+        externalRows = job.digest,
         supportsEnc = SF.SyncProtocol and SF.SyncProtocol.GetSupportedEncodings
             and SF.SyncProtocol.GetSupportedEncodings() or nil,
     }, "WHISPER", target, "BULK", {
@@ -572,11 +612,17 @@ function Sync:HandleExternalRowsRequest(sender, payload)
     local profile = self:FindLocalProfileById(profileId)
     if not profile then return end
 
+    local fromAdmin = self:IsSenderAuthorized(profileId, sender)
+    -- Before anything that can decline to serve: what this admin holds is
+    -- known either way.
+    if self.state.isCoordinator and fromAdmin then
+        self:_AcceptExternalRowDigest(sender, payload.externalRows, profile)
+    end
+
     local now = self:_Now()
     self.state.externalRowServes = self.state.externalRowServes or {}
     local servedAt = self.state.externalRowServes[sender]
     if servedAt and (now - servedAt) < SERVE_MIN_INTERVAL_SEC then return end
-    local fromAdmin = self:IsSenderAuthorized(profileId, sender)
     local send = self:_BeginExternalRowSend(sender, payload.requestId, fromAdmin)
     if not send then return end
     self.state.externalRowServes[sender] = now
@@ -622,51 +668,41 @@ function Sync:HandleExternalRowsRequest(sender, payload)
     if queued == false and self.state.externalRowSends[sender] == send then
         self.state.externalRowSends[sender] = nil
     end
-
-    -- An admin holding rows this coordinator lacks is the only way it learns
-    -- about an award it never observed.
-    if self.state.isCoordinator and fromAdmin then
-        self:_PullUnknownExternalRows(sender, theirs, index)
-    end
 end
 
--- The requester listed rows this coordinator lacks: pull them, or add their
--- buckets to the pull already running if it has passed them.
-function Sync:_PullUnknownExternalRows(sender, theirs, index)
-    local unknown, buckets, seen = {}, {}, {}
+-- An admin's digest is the only way the coordinator learns about awards it
+-- never observed. Every bucket that may hold such a row is pulled.
+function Sync:_AcceptExternalRowDigest(sender, digest, profile)
+    if not ValidDigest(digest) or digest.n <= 0 then return end
+    local index = self:_ExternalRowIndex(profile)
     local pull = self:_ExternalRowPullState(sender)
     local job = PendingJob(self, pull)
-    local listed = {}
-    for _, bucket in ipairs(job and job.buckets or {}) do
-        listed[bucket] = true
-    end
-    for key in pairs(theirs) do
-        if not index.keys[key] then
-            local a, b = key:match("^([^:]+):(.+)$")
-            a, b = tonumber(a), tonumber(b)
-            local bucket = a and BucketOf(a)
-            if bucket then
-                unknown[#unknown + 1] = key
-                local coming = job and listed[bucket]
-                    and not (job.cursor and KeyLess({ bucket, a, b }, job.cursor))
-                if not coming and not seen[bucket] then
-                    seen[bucket] = true
-                    buckets[#buckets + 1] = bucket
-                end
+    local buckets, theirs, signature = {}, {}, {}
+    for i = 1, BUCKETS do
+        local a, b = digest.b[i * 2 - 1], digest.b[i * 2]
+        local mine = index.buckets[i]
+        if (a ~= 0 or b ~= 0) and (a ~= mine.a or b ~= mine.b) then
+            local key = HashKey(a, b)
+            local owed = job and job.theirs and job.theirs[i] == key
+            if not owed and not (pull.checked and pull.checked[i] == key) then
+                buckets[#buckets + 1] = i
+                theirs[i] = key
+                signature[#signature + 1] = i .. ":" .. key
             end
         end
     end
     if #buckets == 0 then return end
-    table.sort(buckets)
     if job then
+        -- Another pass after this one, for what the admin has gained since.
         job.again = job.again or {}
+        job.theirs = job.theirs or {}
         for _, bucket in ipairs(buckets) do
             job.again[bucket] = true
+            job.theirs[bucket] = theirs[bucket]
         end
         return
     end
-    table.sort(unknown)
-    self:_StartExternalRowPull(sender, buckets, table.concat(unknown, ","))
+    self:_StartExternalRowPull(sender, buckets, table.concat(signature, ","), { theirs = theirs })
 end
 
 -- Function Insert the external rows answering our own request.

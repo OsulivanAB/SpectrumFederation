@@ -315,4 +315,144 @@ do -- More held rows than the receiver accepts in one inventory.
     NoErrors(w, "oversize")
 end
 
+local function RowsInBucket(peer, wanted, count, from)
+    local out = {}
+    for _, row in ipairs(BonusRows(peer, count * 24, from)) do
+        if Bucket(row._id) == wanted then
+            out[#out + 1] = row
+            if #out == count then return out end
+        end
+    end
+    error("not enough ids in bucket " .. wanted)
+end
+
+local function CoordinatorRequests(w)
+    local n = 0
+    for _, message in ipairs(w.sent) do
+        if message.msgType == "EXT_ROWS_REQ" and message.from == COORD then n = n + 1 end
+    end
+    return n
+end
+
+-- Both hold `shared` rows in bucket 1. Only the admin holds two helms for one
+-- player: the later in bucket 1, the earlier in bucket 16. The admin's own
+-- catch-up therefore lists the earlier one on a later request than the first.
+local function AdminHoldsBoth(shared, coordOnly)
+    local w, a, b = Raid()
+    StartSession(w, a, b)
+    w.drop = function(message, peer)
+        return message.msgType == "NEW_LOG" and peer.id == COORD
+    end
+    local earlyTs, lateTs = math.floor(w.now), math.floor(w.now) + 600
+    local early = HistoryInBucket(b, earlyTs, 19001, 16)
+    local late = HistoryInBucket(b, lateTs, 19002, 1)
+    local _, _, earlyKey = b:Award(COORD, WINNER, early)
+    local _, _, lateKey = b:Award(COORD, WINNER, late)
+    local rows = RowsInBucket(a, 1, shared, 1)
+    Load(a, rows)
+    Load(b, rows)
+    if coordOnly then Load(a, BonusRows(a, coordOnly, 90001)) end
+    w:Run(1)
+    w.drop = nil
+    return w, a, b, earlyKey, lateKey
+end
+
+-- Runs to completion, checking every second that the later award is never
+-- decided while the earlier one is still missing.
+local function Watch(w, a, earlyKey, lateKey, seconds)
+    local early
+    for _ = 1, seconds do
+        w:Run(1)
+        if not a:Has(earlyKey) and a:OutcomeFor(lateKey) then early = true end
+    end
+    return not early
+end
+
+for _, shared in ipairs({ 99, 350 }) do
+    local label = "known exchange (" .. shared .. " shared)"
+    local w, a, b, earlyKey, lateKey = AdminHoldsBoth(shared)
+    check(Watch(w, a, earlyKey, lateKey, 1200), label .. ": nothing is decided before the earlier award arrives")
+    local listedLater = false
+    local first
+    for _, message in ipairs(w.sent) do
+        if message.msgType == "EXT_ROWS_REQ" and message.from == ADMIN then
+            first = first or message
+        end
+    end
+    local hash = 0
+    for i = 1, #earlyKey do hash = (hash * 31 + earlyKey:byte(i)) % 2147483647 end
+    for i = 1, #first.payload.have, 2 do
+        if first.payload.have[i] == hash then listedLater = true end
+    end
+    check(not listedLater, label .. ": the admin's first request does not list the earlier award")
+    equal(a:OutcomeFor(earlyKey), "ASSIGNED", label .. ": the earlier award takes the slot")
+    equal(a:OutcomeFor(lateKey), "OVERFLOW", label .. ": the later award is OVERFLOW")
+    check(not a.Sync:_AutomaticBisBackfillBlocked(), label .. ": released")
+    NoErrors(w, label)
+end
+
+do -- An admin that is only behind is checked once, then the exchange is quiet.
+    local w, a, b = Raid()
+    local shared = BonusRows(a, 100, 1)
+    Load(a, shared)
+    Load(b, shared)
+    Load(a, BonusRows(a, 200, 1001))
+    StartSession(w, a, b)
+    w:Run(900)
+    equal(Count(b), 300, "behind: the admin converges")
+    check(not a.Sync:_AutomaticBisBackfillBlocked(), "behind: released")
+    local before = CoordinatorRequests(w)
+    check(before > 0 and before <= 6, "behind: one bounded check of the admin's rows (" .. before .. ")")
+    w:Run(900)
+    equal(CoordinatorRequests(w), before, "behind: nothing further once converged")
+    NoErrors(w, "behind")
+end
+
+do -- A repeated digest that was already checked does not hold again.
+    local w, a, b, earlyKey, lateKey = AdminHoldsBoth(99)
+    w:Run(1200)
+    local asked = w:Count("EXT_ROWS_REQ")
+    local offer
+    for _, message in ipairs(w.sent) do
+        if message.msgType == "EXT_ROWS_REQ" and message.from == ADMIN then offer = offer or message.payload end
+    end
+    offer = H.Copy(offer)
+    offer.requestId = offer.requestId .. "-again"
+    a.Sync:HandleExternalRowsRequest(ADMIN, offer)
+    check(not a.Sync:_AutomaticBisBackfillBlocked(), "repeat: no new hold")
+    w:Run(30)
+    equal(CoordinatorRequests(w) > 0 and w:Count("EXT_ROWS_REQ"), asked, "repeat: nothing is asked again")
+end
+
+do -- A raider's digest creates no obligation.
+    local w, a, _, c = Raid({}, true)
+    StartSession(w, a, c)
+    w.drop = function(message, peer)
+        return message.msgType == "NEW_LOG" and peer.id == COORD
+    end
+    Load(c, BonusRows(c, 5, 1))
+    local offer = {
+        sessionId = a.Sync.state.sessionId, profileId = a.profileId, requestId = "raider-1",
+        buckets = { 1 }, have = {},
+    }
+    c.Sync:_AttachExternalRowDigest(offer, c.profileId)
+    a.Sync:HandleExternalRowsRequest(RAIDER, offer)
+    check(not a.Sync:_AutomaticBisBackfillBlocked(), "raider: no hold")
+    w:Run(60)
+    equal(CoordinatorRequests(w), 0, "raider: the coordinator asks for nothing")
+end
+
+do -- The admin leaves right after advertising: released, not held for good.
+    local w, a, b, _, lateKey = AdminHoldsBoth(350)
+    for _ = 1, 600 do
+        w:Run(1)
+        if a.Sync:_AutomaticBisBackfillBlocked() then break end
+    end
+    check(a.Sync:_AutomaticBisBackfillBlocked(), "gone: held once advertised")
+    b.online = false
+    w:Run(600)
+    check(not a.Sync:_AutomaticBisBackfillBlocked(), "gone: released")
+    NoErrors(w, "gone")
+end
+
 finish()

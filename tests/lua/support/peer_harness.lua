@@ -115,6 +115,8 @@ local function WireSize(value)
     return total
 end
 
+H.Copy = WireCopy
+
 function H.NewWorld(opts)
     opts = opts or {}
     local world = {
