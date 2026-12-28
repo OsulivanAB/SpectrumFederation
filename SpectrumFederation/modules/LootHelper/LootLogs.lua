@@ -372,6 +372,39 @@ function LootLog.MakeHistoryExternalId(prefix, awarder, historyId, winner, itemL
     }, "|")
 end
 
+-- History ids saved before realms were normalized keep the hyphen. This is the
+-- form built today, for matching only: stored ids are never rewritten.
+function LootLog.CompactHistoryId(id)
+    local compact = SF.NameUtil and SF.NameUtil.CompactRealm
+    -- Most ids have no field with a second dash or a space after one.
+    if type(id) ~= "string" or not compact or not id:find("%-[^|]-[%- ]") then
+        return id
+    end
+    local prefix, awarder, historyId, winner, itemString, owner =
+        id:match("^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)$")
+    if not prefix then
+        return id
+    end
+    local a, w, o = compact(awarder), compact(winner), compact(owner)
+    if a == awarder and w == winner and o == owner then
+        return id
+    end
+    return table.concat({ prefix, a, historyId, w, itemString, o }, "|")
+end
+
+-- The replacement id for a legacy RC bonus row: the row's own identity under
+-- the bonus prefix, so clients on either side of the realm change build the
+-- same id from it.
+function LootLog.MakeLegacyBonusRollExternalId(author, data)
+    local awardKey = data.awardKey
+    local identity = type(awardKey) == "string" and awardKey:match("^RCLootCouncil|(.+)$")
+    if identity then
+        return "BonusRoll|" .. identity
+    end
+    return LootLog.MakeBonusRollExternalId(author, data.rcAwardId, data.member,
+        data.itemLink or data.itemString, data.owner)
+end
+
 function LootLog.MakeRCAwardExternalId(awarder, historyId, winner, itemLink, owner)
     return LootLog.MakeHistoryExternalId("RCLootCouncil", awarder, historyId, winner, itemLink, owner)
 end

@@ -110,4 +110,138 @@ do -- Two rows that already differ only by the hyphen are each found exactly.
     equal(profile:getMemberByID(WINNER_RC):GetFullIdentifier(), WINNER_RC, "duplicates: normalized row")
 end
 
+-- Rows as the previous version saved them on this realm: history ids spelled
+-- with the hyphen.
+local OLD_AWARDER = "Alpha-Azjol-Nerub"
+local function OldKey(prefix, history)
+    local item = history.lootWon:match("(item:[%-%d:]+)")
+    return table.concat({ prefix, OLD_AWARDER, history.id, WINNER_STORED, item, "" }, "|")
+end
+
+local function OldRow(peer, eventType, data, history)
+    local SF = peer.SF
+    local log = assert(SF.LootLog.new(eventType, data, {
+        profile = peer:Profile(), author = OLD_AWARDER,
+        timestamp = SF.LootLog.ParseHistoryTimestamp(history.id),
+        externalId = data.awardKey, counter = 0, skipPermission = true,
+    }))
+    assert(peer:Profile():AddLootLog(log, { skipPermission = true, skipBroadcast = true }))
+    return log:GetID()
+end
+
+local function OldRC(peer, history)
+    local SF = peer.SF
+    return OldRow(peer, "RC_LOOT_COUNCIL", SF.LootLog.BuildRCLootCouncilEventData({
+        winner = WINNER_STORED, itemLink = history.lootWon, response = history.response,
+        rcAwardId = history.id, awardKey = OldKey("RCLootCouncil", history),
+        itemString = SF.LootLog.ExtractItemString(history.lootWon),
+        responseId = history.responseID, equipLoc = history.equipLoc,
+    }), history)
+end
+
+local function OldBonus(peer, history)
+    local SF = peer.SF
+    return OldRow(peer, "BONUS_ROLL", SF.LootLog.BuildBonusRollEventData({
+        winner = WINNER_STORED, itemLink = history.lootWon,
+        itemString = SF.LootLog.ExtractItemString(history.lootWon),
+        rcAwardId = history.id, awardKey = OldKey("BonusRoll", history),
+    }), history)
+end
+
+-- A login: the saved rows lose their methods and startup rehydrates them.
+local function Login(peer)
+    local profile = peer:Profile()
+    profile._identityProjection = nil
+    for _, log in ipairs(profile._lootLogs) do setmetatable(log, nil) end
+    peer.SF:RehydrateLootHelperDB()
+end
+
+local function Ids(peer, eventType)
+    local ids = {}
+    for _, row in ipairs(peer:Rows(eventType)) do ids[#ids + 1] = row:GetID() end
+    table.sort(ids)
+    return table.concat(ids, "\n")
+end
+
+local function VisibleBonus(peer)
+    local hidden, n = peer:Profile():HiddenLootLogIds(), 0
+    for _, row in ipairs(peer:Profile()._lootLogs) do
+        local kind = row:GetEventType()
+        local bonus = kind == "BONUS_ROLL"
+            or (kind == "RC_LOOT_COUNCIL" and row:GetEventData().responseId == "BONUS_ROLL")
+        if bonus and not hidden[row:GetID()] then n = n + 1 end
+    end
+    return n
+end
+
+local function UpgradedRaid()
+    local w = H.NewWorld()
+    local a = w:Peer(COORD, REALM)
+    a:CreateProfile("Raid", { COORD, WINNER_STORED })
+    local integration = LoadIntegration(a)
+    a.env.RCLootCouncil = { masterLooter = ML }
+    return w, a, integration
+end
+
+local function Replay(w, a, integration, history)
+    a.Sync:Enable()
+    assert(a.Sync:StartSession(a.profileId))
+    w:Run(10)
+    integration.HandleHistory(a.SF:GetPlayerFullIdentifier(), WINNER_RC, history, "local")
+    w:Run(10)
+end
+
+do -- A migrated bonus roll is not migrated or recorded a second time.
+    local w, a, integration = UpgradedRaid()
+    local history = a:History("1800000100-7", WINNER_RC, 19003, { responseID = "BONUS_ROLL" })
+    local rcId = OldRC(a, history)
+    local bonusId = OldBonus(a, history)
+    Login(a)
+    Login(a)
+    equal(Ids(a, "BONUS_ROLL"), bonusId, "legacy bonus: the saved replacement is recognized across logins")
+    equal(Ids(a, "RC_LOOT_COUNCIL"), rcId, "legacy bonus: the saved RC row keeps its id")
+    check(a:Profile():HiddenLootLogIds()[rcId], "legacy bonus: the migrated RC row stays hidden")
+    equal(VisibleBonus(a), 1, "legacy bonus: it is listed once")
+    Replay(w, a, integration, history)
+    Login(a)
+    equal(Ids(a, "BONUS_ROLL"), bonusId, "legacy bonus: replayed history adds nothing")
+    equal(#a:Rows("RC_LOOT_COUNCIL"), 1, "legacy bonus: no second RC row")
+end
+
+do -- Migrating after the upgrade builds the id an older client would build.
+    local _, a = UpgradedRaid()
+    local history = a:History("1800000101-8", WINNER_RC, 19004, { responseID = "BONUS_ROLL" })
+    OldRC(a, history)
+    Login(a)
+    equal(Ids(a, "BONUS_ROLL"), OldKey("BonusRoll", history), "migration: same id as the older client")
+    equal(VisibleBonus(a), 1, "migration: listed once")
+end
+
+do -- Both spellings already stored, as after syncing with another client.
+    local _, a = UpgradedRaid()
+    local history = a:History("1800000102-9", WINNER_RC, 19005)
+    history.responseID = "BONUS_ROLL"
+    OldBonus(a, history)
+    local canonical = a.SF.LootLog.BuildBonusRollCanonical(COORD, WINNER_RC, history)
+    local compact = assert(a.SF.LootLog.new("BONUS_ROLL", a.SF.LootLog.BuildBonusRollEventData(canonical), {
+        profile = a:Profile(), author = COORD, timestamp = canonical.timestamp,
+        externalId = canonical.awardKey, counter = 0, skipPermission = true,
+    }))
+    assert(a:Profile():AddLootLog(compact, { skipPermission = true, skipBroadcast = true }))
+    equal(#a:Rows("BONUS_ROLL"), 2, "two spellings: both rows stay stored")
+    equal(VisibleBonus(a), 1, "two spellings: listed once")
+end
+
+do -- An ordinary award saved before the upgrade is not recorded again.
+    local w, a, integration = UpgradedRaid()
+    local history = a:History("1800000103-10", WINNER_RC, 19006)
+    local rcId = OldRC(a, history)
+    Login(a)
+    Replay(w, a, integration, history)
+    equal(Ids(a, "RC_LOOT_COUNCIL"), rcId, "legacy award: replayed history adds nothing")
+    equal(#a:Rows("BIS_OUTCOME"), 1, "legacy award: the slot is taken once")
+    equal(a:OutcomeFor(rcId), "ASSIGNED", "legacy award: by the saved row")
+    equal(#w.errors, 0, "legacy award: no Lua errors" .. (w.errors[1] and (" " .. w.errors[1]) or ""))
+end
+
 finish()

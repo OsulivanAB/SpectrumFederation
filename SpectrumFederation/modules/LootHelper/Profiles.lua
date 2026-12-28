@@ -2488,6 +2488,45 @@ function LootProfile:GetRCAwardLogId(awardKey)
 	return self._rcAwardIndex[awardKey]
 end
 
+-- Rows whose stored history id predates realm normalization, by today's form.
+-- Rebuilt only after the history changes. Not part of the saved profile.
+local legacyHistoryIds = setmetatable({}, { __mode = "k" })
+
+-- The stored id of the history row with this identity, in either realm spelling.
+function LootProfile:FindHistoryLogId(awardKey)
+	if type(awardKey) ~= "string" or awardKey == "" or not self._logIndex then
+		return nil
+	end
+	if self._logIndex[awardKey] then
+		return awardKey
+	end
+	local compact = SF.LootLog and SF.LootLog.CompactHistoryId
+	if not compact then
+		return nil
+	end
+	local key = compact(awardKey)
+	if self._logIndex[key] then
+		return key
+	end
+	local logs = self._lootLogs or {}
+	local revision = tonumber(self._lootLogRevision) or 0
+	local cached = legacyHistoryIds[self]
+	if not (cached and cached.logs == logs and cached.size == #logs and cached.revision == revision) then
+		cached = { logs = logs, size = #logs, revision = revision, ids = {} }
+		for i = 1, #logs do
+			local id = logs[i]._externalId
+			if type(id) == "string" then
+				local today = compact(id)
+				if today ~= id and (not cached.ids[today] or id < cached.ids[today]) then
+					cached.ids[today] = id
+				end
+			end
+		end
+		legacyHistoryIds[self] = cached
+	end
+	return cached.ids[key]
+end
+
 function LootProfile:ShouldRecordBonusRoll()
 	local cfg = self:GetRCLootCouncilIntegrationConfig()
 	return cfg.recordAwards == true
@@ -2656,12 +2695,19 @@ function LootProfile:HiddenLootLogIds()
 	local ordered = (Identity and Identity.OrderLogs and Identity.OrderLogs(logs)) or logs
 	-- Index every RC source first. Outcome timestamps can sort ahead of the
 	-- history timestamp, and source consistency still has to see that RC row.
+	local compact = LootLog and LootLog.CompactHistoryId or function(id) return id end
 	for i = 1, #logs do
 		local log = logs[i]
 		local eventType = log.GetEventType and log:GetEventType() or log._eventType
 		local id = log.GetID and log:GetID() or log._id
 		if eventType == types.BONUS_ROLL and type(id) == "string" then
-			bonusIds[id] = true
+			-- One roll saved under both realm spellings is listed once.
+			local identity = compact(id)
+			local listed = bonusIds[identity]
+			if listed then
+				hidden[listed < id and id or listed] = true
+			end
+			bonusIds[identity] = listed and listed < id and listed or id
 		end
 	end
 	for i = 1, #logs do
@@ -2670,10 +2716,10 @@ function LootProfile:HiddenLootLogIds()
 		local data = log.GetEventData and log:GetEventData() or log._data
 		if eventType == types.RC_LOOT_COUNCIL and type(data) == "table" and type(data.awardKey) == "string" then
 			local replaced = false
-			if data.responseId == "BONUS_ROLL" and LootLog and LootLog.MakeBonusRollExternalId then
+			if data.responseId == "BONUS_ROLL" and LootLog and LootLog.MakeLegacyBonusRollExternalId then
 				local author = (log.GetAuthor and log:GetAuthor()) or log._author
-				local replacement = LootLog.MakeBonusRollExternalId(author, data.rcAwardId, data.member, data.itemLink or data.itemString, data.owner)
-				replaced = type(replacement) == "string" and bonusIds[replacement] == true
+				local replacement = LootLog.MakeLegacyBonusRollExternalId(author, data)
+				replaced = type(replacement) == "string" and bonusIds[compact(replacement)] ~= nil
 			end
 			if replaced then
 				local id = log.GetID and log:GetID() or log._id
@@ -2745,9 +2791,10 @@ function LootProfile:TryAddRCLootCouncilAward(canonical)
 	if type(awardKey) ~= "string" or awardKey == "" then
 		return false, "invalid_award"
 	end
-	local existingId = self:GetRCAwardLogId(awardKey)
+	local storedId = self:FindHistoryLogId(awardKey)
+	local existingId = self:GetRCAwardLogId(awardKey) or storedId
 	local existing = existingId and self._logById and self._logById[existingId] or nil
-	if existing or (self._logIndex and self._logIndex[awardKey]) then
+	if existing or storedId then
 		-- A follower may already have stored the RC row. Becoming coordinator
 		-- and seeing the award again still has to freeze the missing outcome.
 		-- Open log repairs defer that freeze until the missing history arrives.
@@ -2823,7 +2870,7 @@ function LootProfile:TryAddBonusRoll(canonical)
 	if type(awardKey) ~= "string" or awardKey == "" then
 		return false, "invalid_award"
 	end
-	if self._logIndex and self._logIndex[awardKey] then
+	if self:FindHistoryLogId(awardKey) then
 		return false, "duplicate"
 	end
 	local memberId = canonical.winner
@@ -2957,11 +3004,11 @@ function LootProfile:_BuildLegacyBonusRollLog(rcLog)
     if type(itemString) ~= "string" or itemString == "" then
         itemString = LootLog.ExtractItemString and LootLog.ExtractItemString(itemLink) or nil
     end
-    local awardKey = LootLog.MakeBonusRollExternalId(author, data.rcAwardId, data.member, itemLink or itemString, data.owner)
+    local awardKey = LootLog.MakeLegacyBonusRollExternalId(author, data)
     if type(awardKey) ~= "string" or awardKey == "" then
         return nil, "invalid_award"
     end
-    if self._logIndex and self._logIndex[awardKey] then
+    if self:FindHistoryLogId(awardKey) then
         return nil, "duplicate"
     end
     local eventType = SF.LootLogEventTypes and SF.LootLogEventTypes.BONUS_ROLL
@@ -3045,8 +3092,9 @@ function LootProfile:_CollectLegacyBonusRollLogs(rcLogs)
     for i = 1, #rcLogs do
         local logEntry = self:_BuildLegacyBonusRollLog(rcLogs[i])
         local id = logEntry and logEntry.GetID and logEntry:GetID() or nil
-        if logEntry and type(id) == "string" and not seen[id] then
-            seen[id] = true
+        local identity = id and SF.LootLog.CompactHistoryId(id)
+        if logEntry and type(id) == "string" and not seen[identity] then
+            seen[identity] = true
             pending[#pending + 1] = logEntry
         end
     end
