@@ -102,6 +102,11 @@ function NameUtil.CompactRealm(id)
     if type(id) ~= "string" then
         return id
     end
+    -- Runs once per compared name, and most realms have nothing to drop.
+    local dash = id:find("-", 1, true)
+    if not dash or not id:find("[%s%-]", dash + 1) then
+        return id
+    end
     local name, realm = id:match("^([^%-]+)%-(.+)$")
     if not name then
         return id
