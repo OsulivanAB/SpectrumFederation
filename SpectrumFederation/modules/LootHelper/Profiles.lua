@@ -4305,7 +4305,8 @@ function LootProfile:_InsertLog(lootLog, opts)
 
     -- Fan-out is only valid for an in-order append. An out-of-order insert is
     -- sorted back into history, and Attendance floors at zero, so a live delta
-    -- on the cached total can diverge from a full chronological replay.
+    -- on the cached total can diverge from a full chronological replay. RC
+    -- rows and outcomes have their own narrower proof (CanAppendOutOfOrder).
     local appendedInOrder = not previousLast or self:_CompareLogs(previousLast, lootLog)
     if appendedInOrder then
         self._logPositionIndex = self._logPositionIndex or {}
@@ -4324,8 +4325,9 @@ function LootProfile:_InsertLog(lootLog, opts)
             and Identity.FanOutBalance and Identity.FanOutBalance(self, lootLog)
         then
             -- Cached identity totals were updated in O(identity size).
-        elseif appendedInOrder
-            and Identity.CanFanOutItemAware and Identity.CanFanOutItemAware(eventType)
+        elseif Identity.CanFanOutItemAware and Identity.CanFanOutItemAware(eventType)
+            and (appendedInOrder
+                or (Identity.CanAppendOutOfOrder and Identity.CanAppendOutOfOrder(self, lootLog)))
             and Identity.FanOutItemAware and Identity.FanOutItemAware(self, lootLog)
         then
             -- Cached item-aware projection was updated from the appended log.

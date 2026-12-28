@@ -1909,6 +1909,7 @@ function Identity.Replay(logs, opts)
     end
 
     local ordered = Identity.OrderLogs(logs)
+    local orderFellBack = ((Identity.lastOrderStats or {}).leftover or 0) > 0
     local logRank = {}
     for i = 1, #ordered do
         logRank[ordered[i]] = i
@@ -2293,6 +2294,7 @@ function Identity.Replay(logs, opts)
         appliedRelationshipIds = appliedRelationshipIds,
         impliedAdminSource = impliedAdminSource,
         orderedLogs = ordered,
+        orderFellBack = orderFellBack,
         overflowByIdentity = overflowByIdentity,
         overflowKeysByIdentity = overflowKeysByIdentity,
         overflowCountsByIdentity = overflowCountsByIdentity,
@@ -2616,6 +2618,121 @@ local function ItemAwareFanOutSafe(profile, lootLog)
 end
 
 Identity.ItemAwareFanOutSafe = ItemAwareFanOutSafe
+
+-- True when appending an RC row or BIS_OUTCOME that sorts before stored rows
+-- gives the same state as a full replay. An RC source carries the master
+-- looter's history time and its outcome the writer's server time, so this
+-- order is normal. The two shapes accepted:
+--
+--   RC_LOOT_COUNCIL  only records an award under its own key, so it commutes
+--                    with every row that does not name that key, wherever
+--                    replay would place it.
+--   BIS_OUTCOME      occupies slots, so replay has to place it after every row
+--                    it could conflict with: walking back from the end of the
+--                    replayed order, only RC rows may come before its source
+--                    or an earlier row from the same author.
+--
+-- In both, no stored row may be waiting on the new one. ItemAwareFanOutSafe
+-- still checks rows that name it by id.
+function Identity.CanAppendOutOfOrder(profile, lootLog)
+    local result = type(profile) == "table" and profile._identityProjection or nil
+    local ordered = type(result) == "table" and result.orderedLogs or nil
+    if type(ordered) ~= "table" or result.orderFellBack then
+        return false
+    end
+    local types = EventTypes()
+    local eventType = GetLogType(lootLog)
+    local isSource = eventType == types.RC_LOOT_COUNCIL
+    if not isSource and eventType ~= types.BIS_OUTCOME then
+        return false
+    end
+    local data = GetLogData(lootLog)
+    local awardKey = type(data) == "table" and data.awardKey or nil
+    local authorKey = CanonicalAuthorKey(GetLogAuthor(lootLog))
+    if type(awardKey) ~= "string" or awardKey == "" or not authorKey then
+        return false
+    end
+    local counter = tonumber(GetLogCounter(lootLog)) or 0
+    if not isSource and counter <= 0 then
+        return false
+    end
+
+    local matches = {}
+    local function sameAuthor(author)
+        if type(author) ~= "string" then
+            return false
+        end
+        local match = matches[author]
+        if match == nil then
+            match = CanonicalAuthorKey(author) == authorKey
+            matches[author] = match
+        end
+        return match
+    end
+
+    local lowest
+    local logs = profile._lootLogs or {}
+    for i = 1, #logs do
+        local other = logs[i]
+        if other ~= lootLog then
+            local otherCounter = tonumber(GetLogCounter(other)) or 0
+            if otherCounter > 0 and sameAuthor(GetLogAuthor(other)) then
+                -- Replay links an author's counters in order, so a later
+                -- stored counter would have to move behind this row.
+                if counter > 0 and otherCounter >= counter then
+                    return false
+                end
+                if not lowest or otherCounter < lowest then
+                    lowest = otherCounter
+                end
+            end
+            local otherData = GetLogData(other)
+            if type(otherData) == "table" then
+                local observed = otherData.preOpAuthorMax
+                if counter > 0 and type(observed) == "table" then
+                    for j = 1, #observed do
+                        local entry = observed[j]
+                        if type(entry) == "table" and sameAuthor(entry.author)
+                            and (tonumber(entry.counter) or 0) >= counter
+                        then
+                            return false
+                        end
+                    end
+                end
+                if isSource then
+                    local ref = otherData.awardRef
+                    if otherData.awardKey == awardKey and GetLogType(other) == types.BIS_OUTCOME then
+                        return false
+                    end
+                    if type(ref) == "table" and ref.id == awardKey then
+                        return false
+                    end
+                end
+            end
+        end
+    end
+
+    if isSource then
+        -- A counter-0 row is linked only into an author history that is
+        -- missing its first counters.
+        return lowest == nil or lowest == 1
+    end
+
+    for i = #ordered, 1, -1 do
+        local prior = ordered[i]
+        if GetLogId(prior) == data.sourceLogId then
+            return true
+        end
+        local priorCounter = tonumber(GetLogCounter(prior)) or 0
+        if priorCounter > 0 and priorCounter < counter and sameAuthor(GetLogAuthor(prior)) then
+            return true
+        end
+        if GetLogType(prior) ~= types.RC_LOOT_COUNCIL then
+            return false
+        end
+    end
+    return false
+end
 
 local function ApplyItemAware(profile, lootLog)
     if type(profile) ~= "table" or type(lootLog) ~= "table" then
