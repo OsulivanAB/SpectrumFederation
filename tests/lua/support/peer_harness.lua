@@ -10,6 +10,22 @@
 
 local H = {}
 
+local Encoding = dofile("tests/lua/support/wow_encoding.lua")
+H.Encoding = Encoding
+
+-- world:NewWorld({ realTransport = true }) runs the shipped Comm.lua, AceComm
+-- and ChatThrottleLib. Messages are split, throttled and reassembled, with a
+-- conservative model of the client's per-prefix limit applied to every send
+-- (10 messages, one back per second).
+local TRANSPORT = {
+    "SpectrumFederation/Libs/LibStub/LibStub.lua",
+    "SpectrumFederation/Libs/CallbackHandler/CallbackHandler-1.0.lua",
+    "SpectrumFederation/Libs/AceComm/ChatThrottleLib.lua",
+    "SpectrumFederation/Libs/AceComm/AceComm-3.0.lua",
+    "SpectrumFederation/modules/LootHelper/Comm.lua",
+}
+local PREFIX_BURST, PREFIX_PER_SEC = 10, 1
+
 function strtrim(s)
     return tostring(s or ""):match("^%s*(.-)%s*$") or ""
 end
@@ -181,15 +197,20 @@ function H.NewWorld(opts)
             if world.shortSameRealm and other.realm == realm then id = other.short end
             return id, 0, 1, 80, "Warrior", "WARRIOR", "Raid", true, false, nil
         end
+        peer.frames = {}
         env.CreateFrame = function()
-            local frame = { scripts = {} }
+            local frame = { scripts = {}, shown = true }
             function frame:SetScript(event, fn) self.scripts[event] = fn end
             function frame:RegisterEvent() end
             function frame:UnregisterEvent() end
-            function frame:Show() end
-            function frame:Hide() end
+            function frame:UnregisterAllEvents() end
+            function frame:Show() self.shown = true end
+            function frame:Hide() self.shown = false end
+            function frame:IsShown() return self.shown end
+            peer.frames[#peer.frames + 1] = frame
             return frame
         end
+        env.C_EncodingUtil = Encoding
         env.hooksecurefunc = function() end
         -- Test items are plate helms, rings (3xxxx) or trinkets (4xxxx).
         env.GetItemInfoInstant = function(item)
@@ -225,8 +246,75 @@ function H.NewWorld(opts)
         SF.PrintError = SF.PrintWarning
         SF.PrintSuccess = SF.PrintWarning
 
-        SF.LootHelperComm = {
-            Send = function(_, kind, msgType, payload, distribution, target)
+        local realTransport = opts.realTransport == true
+        if realTransport then
+            local buckets = {}
+            local function send(prefix, text, distribution, target)
+                assert(#text <= 255, "addon message over 255 bytes")
+                local bucket = buckets[prefix] or { tokens = PREFIX_BURST, at = world.now }
+                buckets[prefix] = bucket
+                bucket.tokens = math.min(PREFIX_BURST, bucket.tokens + (world.now - bucket.at) * PREFIX_PER_SEC)
+                bucket.at = world.now
+                if bucket.tokens < 1 then
+                    return 3 -- Enum.SendAddonMessageResult.AddonMessageThrottle
+                end
+                bucket.tokens = bucket.tokens - 1
+                peer.chunkBytes = (peer.chunkBytes or 0) + #text
+                world.queue[#world.queue + 1] = { chunk = true, from = fullName, prefix = prefix,
+                    text = text, distribution = distribution, target = target }
+                return 0
+            end
+            env.C_ChatInfo = {
+                SendAddonMessage = send,
+                SendAddonMessageLogged = send,
+                SendChatMessage = function() end,
+                RegisterAddonMessagePrefix = function() return true end,
+            }
+            env.Enum = { SendAddonMessageResult = { Success = 0, AddonMessageThrottle = 3,
+                NotInGroup = 5, ChannelThrottle = 8, GeneralError = 9 } }
+            env.securecallfunction = function(fn, ...) return fn(...) end
+            env.geterrorhandler = function()
+                return function(err) world.errors[#world.errors + 1] = fullName .. ": " .. tostring(err) end
+            end
+            -- The client's xpcall passes arguments through; Lua 5.1's does not.
+            env.xpcall = function(fn, handler, ...)
+                local args, n = { ... }, select("#", ...)
+                return xpcall(function() return fn(unpack(args, 1, n)) end, handler)
+            end
+            env.GetFramerate = function() return 60 end
+            env.Ambiguate = function(name) return name end
+            env.strlen, env.strsub, env.strfind, env.format = string.len, string.sub, string.find, string.format
+            env.tinsert, env.tremove = table.insert, table.remove
+            env.table = setmetatable({ wipe = env.wipe }, { __index = table })
+            env.issecurevariable = function() return false end
+            for _, path in ipairs(TRANSPORT) do
+                LoadInto(env, path, SF)
+            end
+            SF.LootHelperComm:Init()
+            -- Record each logical message with its envelope size.
+            local comm = SF.LootHelperComm
+            local realSend = comm.Send
+            comm.Send = function(self, kind, msgType, payload, distribution, target, prio, sendOpts)
+                local realRaw = self.SendCommMessage
+                local bytes = 0
+                local wire = env.C_EncodingUtil.SerializeCBOR(payload or {})
+                bytes = math.ceil(#wire / 3) * 4
+                if sendOpts and sendOpts.enc == "B64CBORZ" then bytes = nil end
+                world.sent[#world.sent + 1] = { from = fullName, kind = kind, msgType = msgType,
+                    payload = WireCopy(payload), distribution = distribution, target = target, bytes = bytes or 0 }
+                return realSend(self, kind, msgType, payload, distribution, target, prio, sendOpts)
+            end
+            AddTimer(peer, 0.1, function()
+                for _, frame in ipairs(peer.frames) do
+                    if frame.shown and frame.scripts.OnUpdate then
+                        frame.scripts.OnUpdate(frame, 0.1)
+                    end
+                end
+            end, 0.1)
+        end
+
+        if not realTransport then SF.LootHelperComm = {
+            Send = function(_, kind, msgType, payload, distribution, target, _, sendOpts)
                 local message = {
                     from = fullName,
                     kind = kind,
@@ -238,9 +326,11 @@ function H.NewWorld(opts)
                 message.bytes = WireSize(message.payload)
                 world.sent[#world.sent + 1] = message
                 world.queue[#world.queue + 1] = message
+                local callback = sendOpts and sendOpts.callback
+                if callback then callback(nil, message.bytes, message.bytes, true) end
                 return true
             end,
-        }
+        } end
 
         for _, path in ipairs(MODULES) do
             LoadInto(env, path, SF)
@@ -285,6 +375,16 @@ function H.NewWorld(opts)
             end
         end
         local sender = world.peers[message.from]
+        if message.chunk then
+            for _, peer in ipairs(targets) do
+                if peer.online and sender.online and not (world.dropChunk and world.dropChunk(message, peer)) then
+                    local ace = peer.env.LibStub("AceComm-3.0")
+                    ace.frame.scripts.OnEvent(ace.frame, "CHAT_MSG_ADDON", message.prefix,
+                        message.text, message.distribution, message.from)
+                end
+            end
+            return
+        end
         for _, peer in ipairs(targets) do
             if peer.online and sender.online and not (world.drop and world.drop(message, peer)) then
                 local payload = WireCopy(message.payload)
@@ -315,7 +415,7 @@ function H.NewWorld(opts)
         self:Deliver()
         while true do
             guard = guard + 1
-            assert(guard < 100000, "timer storm")
+            assert(guard < (opts.realTransport and 5000000 or 100000), "timer storm")
             local nextIndex, nextTimer
             for i = #self.timers, 1, -1 do
                 if self.timers[i].cancelled then

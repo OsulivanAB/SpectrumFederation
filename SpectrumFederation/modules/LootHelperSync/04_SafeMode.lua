@@ -203,6 +203,11 @@ function Sync:_PauseBulkRequests(reason)
     if type(self.state.requests) ~= "table" then return end
     for _, req in pairs(self.state.requests) do
         if type(req) == "table" and self:_RequestKindUsesBulk(req.kind) then
+            -- A paused catch-up page keeps its retry: ending it would release
+            -- the backfill hold on partial history.
+            if req.kind == "EXT_ROWS_REQ" and not req.paused and (tonumber(req.attempt) or 0) > 0 then
+                req.attempt = req.attempt - 1
+            end
             req.paused = true
             req.pausedReason = reason
             self:_CancelRequestTimer(req)

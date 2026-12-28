@@ -983,6 +983,7 @@ function Sync:_ResetSessionState(reason)
     self.state.externalRowPulls = nil
     self.state.externalRowPullScheduled = nil
     self.state.externalRowServes = nil
+    self.state.externalRowSends = nil
 
     -- Clear session metadata
     self.state.helpers = {}

@@ -377,6 +377,10 @@ function Sync:_FailRequest(req, reason)
             tonumber(req.maxRetries) or 0 + 1, tostring(req.lastTarget), tostring(reason))
     end
 
+    if req.kind == "EXT_ROWS_REQ" and self._OnExternalRowRequestFailed then
+        self:_OnExternalRowRequestFailed(req)
+    end
+
     self:_MInc("sync.req.failed.total", 1)
     self:_MInc("sync.req.failed.kind." .. tostring(req.kind or "UNKNOWN"), 1)
     self:_MInc("sync.req.failed.reason." .. tostring(reason or "UNKNOWN"), 1)
