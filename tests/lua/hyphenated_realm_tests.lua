@@ -84,6 +84,9 @@ do -- Session sync works when same-realm senders arrive without a realm.
     local row = a:Rows("RC_LOOT_COUNCIL")[1]
     equal(row and row:GetEventData().member, WINNER_STORED, "award: recorded against the saved member id")
     equal(a:OutcomeFor(fromLocal.awardKey), "ASSIGNED", "award: the first helm is assigned")
+    local outcome = a:Rows("BIS_OUTCOME")[1]
+    equal(outcome and outcome:GetEventData().awardMember, WINNER_STORED,
+        "award: the outcome occupies the saved member's slots")
 
     local second = a:History("1800000101-2", WINNER_RC, 19002)
     local secondKey = a.SF.LootLog.BuildRCLootCouncilCanonical(COORD, WINNER_RC, second).awardKey
