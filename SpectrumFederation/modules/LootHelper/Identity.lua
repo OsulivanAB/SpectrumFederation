@@ -2810,8 +2810,22 @@ local function ApplyItemAware(profile, lootLog)
         end,
     })
     result.bisAppendRank = rank
-    if type(result.orderedLogs) == "table" then
-        result.orderedLogs[#result.orderedLogs + 1] = lootLog
+    local ordered = result.orderedLogs
+    if type(ordered) == "table" then
+        local at = #ordered + 1
+        -- orderedLogs stays in replay order for the source: CanAppendOutOfOrder
+        -- judges its outcome by what follows it. A counter-0 source has no
+        -- predecessor or dependent, so replay emits it before the first row it
+        -- sorts ahead of.
+        if eventType == types.RC_LOOT_COUNCIL and (tonumber(GetLogCounter(lootLog)) or 0) <= 0 then
+            for i = 1, #ordered do
+                if Identity.CompareLogs(lootLog, ordered[i]) then
+                    at = i
+                    break
+                end
+            end
+        end
+        table.insert(ordered, at, lootLog)
     end
     RefreshBisDerived(result)
     if Identity.WriteProjection then

@@ -259,6 +259,34 @@ do -- A source that an override already names must replay.
     end
 end
 
+-- Another writer's newer override already holds the slot when an earlier
+-- source and its outcome arrive. Replay gives the slot to the earlier outcome,
+-- so the late source must not count as proof that the outcome is in order.
+do
+    local w, _, b, r = Produce(2, HEAD, { -10, -5 }, { "Cara-Garona", "Cara-Garona" })
+    w.now = w.now + 30 -- newer override, without running the network
+    local named = r[2].source._externalId
+    local override = assert(b.SF.LootLog.new("BIS_OVERRIDE", {
+        action = "ASSIGN",
+        viewMember = "Cara-Garona",
+        awardRef = { kind = "RC", id = named },
+        sourceLogId = named,
+        preOpAuthorMax = {},
+        assignmentScopeMembers = { "Cara-Garona" },
+        assignedSlots = { "Head" },
+        slotBinding = "BOUND",
+    }, { author = FOLLOWER, counter = 900, profile = b:Profile(), skipPermission = true }))
+    Insert(b, r[2].source)
+    Insert(b, override:ToTable())
+    b.replays = 0
+    check(Deliver(b, { r[1].source }), "newer override: the late source equals a full replay")
+    check(Deliver(b, { r[1].outcome }), "newer override: its outcome equals a full replay")
+    equal(b:OutcomeFor(r[1].source._externalId), "ASSIGNED", "newer override: the earlier outcome holds the slot")
+    local state = b:Profile()._identityProjection.bis.state
+    check(state.outcomeWinner[r[1].source._externalId] ~= nil, "newer override: the outcome is the recorded winner")
+    check(state.assignments[override:GetID()] == nil, "newer override: the conflicting override is rejected")
+end
+
 do -- Random delivery orders never diverge from a full replay.
     math.randomseed(20261228)
     local diverged, inserts, replays = 0, 0, 0
