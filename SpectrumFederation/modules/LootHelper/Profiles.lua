@@ -2781,6 +2781,7 @@ function LootProfile:TryAddRCLootCouncilAward(canonical)
 	if not eventType or not eventData then
 		return false, "invalid_award"
 	end
+	eventData.member = self:_SavedRealmSpelling(memberId)
 
 	-- skipPermission is required here: LootLog.new() otherwise checks the
 	-- UI-selected lootHelperDB.activeProfile, which can differ from this
@@ -2837,6 +2838,7 @@ function LootProfile:TryAddBonusRoll(canonical)
 	if not eventType or not eventData then
 		return false, "invalid_award"
 	end
+	eventData.member = self:_SavedRealmSpelling(memberId)
 	local logEntry = SF.LootLog.new(eventType, eventData, {
 		profile = self,
 		author = canonical.awarder,
@@ -2881,7 +2883,7 @@ function LootProfile:EvaluateRCBisConflict(opts)
     end
     local awardMember = opts.memberId or opts.awardMember
     -- Occupancy and spec are keyed by the roster's spelling; logs keep the caller's.
-    awardMember = awardMember and ProjectionId(self, awardMember) or awardMember
+    awardMember = awardMember and ProjectionId(self, self:_SavedRealmSpelling(awardMember)) or awardMember
     local response = opts.response
     local meta = opts.meta
     if meta == nil and (opts.responseId ~= nil or opts.typeCode ~= nil or opts.isAwardReason ~= nil) then
@@ -4050,13 +4052,33 @@ function LootProfile:getMemberByID(id)
     if type(id) ~= "string" or id == "" then return nil end
     id = NormalizeMemberId(id)
 
+    -- A row under the same spelling wins over one that only matches after the
+    -- realm is normalized.
+    local exact, other = id:lower(), nil
     for _, m in ipairs(self._members or {}) do
         local mid = m.GetFullIdentifier and m:GetFullIdentifier() or m.identifier
         if type(mid) == "string" and mid ~= "" and SameMember(id, mid) then
-            return m
+            if NormalizeMemberId(mid):lower() == exact then
+                return m
+            end
+            other = other or m
         end
     end
-    return nil
+    return other
+end
+
+-- The saved id for a member named under the other realm spelling ("AzjolNerub"
+-- for a saved "Azjol-Nerub"), so new rows keep joining that member's history.
+-- Anything else is returned as given.
+function LootProfile:_SavedRealmSpelling(memberId)
+    local member = self:getMemberByID(memberId)
+    local saved = member and (member.GetFullIdentifier and member:GetFullIdentifier() or member.identifier)
+    if type(saved) == "string" and saved ~= ""
+        and NormalizeMemberId(saved):lower() ~= NormalizeMemberId(memberId):lower()
+    then
+        return saved
+    end
+    return memberId
 end
 
 -- Every member id with the member getMemberByID would return for it, in
@@ -4072,7 +4094,8 @@ function LootProfile:getMemberEntries()
         return normalized and normalized:lower() or nil
     end
 
-    local firstByKey = {}
+    local identityKey = normalize and nameUtil.IdentityKey
+    local firstByKey, firstByIdentity = {}, {}
     for _, m in ipairs(self._members or {}) do
         local mid = m.GetFullIdentifier and m:GetFullIdentifier() or m.identifier
         if type(mid) == "string" and mid ~= "" then
@@ -4080,13 +4103,22 @@ function LootProfile:getMemberEntries()
             if key and not firstByKey[key] then
                 firstByKey[key] = m
             end
+            local identity = identityKey and identityKey(mid)
+            if identity and not firstByIdentity[identity] then
+                firstByIdentity[identity] = m
+            end
         end
     end
 
     local entries = {}
     for _, id in ipairs(self:getMemberIds()) do
-        local key = Key(NormalizeMemberId(id))
-        entries[#entries + 1] = { id = id, member = key and firstByKey[key] or nil }
+        local normalized = NormalizeMemberId(id)
+        local key = Key(normalized)
+        local member = key and firstByKey[key] or nil
+        if not member and identityKey then
+            member = firstByIdentity[identityKey(normalized)]
+        end
+        entries[#entries + 1] = { id = id, member = member }
     end
     return entries
 end

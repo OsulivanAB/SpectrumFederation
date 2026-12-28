@@ -86,6 +86,8 @@ Bonus rolls use the same history fields with a distinct prefix:
 
 `BonusRoll|<normalizedAwarder>|<history.id>|<normalizedWinner>|<itemString>|<normalizedOwner or "">`
 
+The realm in each name uses Blizzard's normalized form (no spaces or hyphens), which is what RCLootCouncil builds from `GetNormalizedRealmName()`. The awarder therefore matches whether it came from a short AceComm sender, a display realm name, or the master looter's own client. A winner saved on the roster under the display spelling (`Azjol-Nerub`) keeps that saved id on new rows.
+
 The human-readable response label is audit data only and is not part of the key. Spectrum ignores RC `delete_history`; a new `history.id` is a new Spectrum event.
 
 ## Sync isolation

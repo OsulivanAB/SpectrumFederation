@@ -321,6 +321,9 @@ end
 -- @return string|nil
 function Sync:_PlayerIdentityKey(name)
     if type(name) ~= "string" or name == "" then return nil end
+    if SF.NameUtil and SF.NameUtil.IdentityKey then
+        return SF.NameUtil.IdentityKey(name)
+    end
     local normalized = (self._NormalizeNameRealmForCompare and self:_NormalizeNameRealmForCompare(name)) or name
     if type(normalized) ~= "string" or normalized == "" then return nil end
     return normalized:lower()

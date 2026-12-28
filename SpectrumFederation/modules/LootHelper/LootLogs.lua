@@ -340,11 +340,22 @@ function LootLog.IsExternalHistoryEvent(eventType)
     return eventType == EVENT_TYPES.RC_LOOT_COUNCIL or eventType == EVENT_TYPES.BONUS_ROLL
 end
 
+-- History identity uses Blizzard's normalized realm, as RCLootCouncil and the
+-- master looter's own client do, so every admin derives the same award key
+-- from a short sender, a display realm name or a normalized one.
+function LootLog.NormalizeHistoryPlayerId(nameOrNameRealm)
+    local id = LootLog.NormalizePlayerId(nameOrNameRealm)
+    if id and SF.NameUtil and SF.NameUtil.CompactRealm then
+        return SF.NameUtil.CompactRealm(id)
+    end
+    return id
+end
+
 function LootLog.MakeHistoryExternalId(prefix, awarder, historyId, winner, itemLink, owner)
-    local normalizedAwarder = LootLog.NormalizePlayerId(awarder)
-    local normalizedWinner = LootLog.NormalizePlayerId(winner)
+    local normalizedAwarder = LootLog.NormalizeHistoryPlayerId(awarder)
+    local normalizedWinner = LootLog.NormalizeHistoryPlayerId(winner)
     local itemString = LootLog.ExtractItemString(itemLink)
-    local normalizedOwner = LootLog.NormalizePlayerId(owner) or ""
+    local normalizedOwner = LootLog.NormalizeHistoryPlayerId(owner) or ""
     if type(prefix) ~= "string" or prefix == ""
         or not normalizedAwarder or not normalizedWinner
         or type(historyId) ~= "string" or historyId == ""
@@ -373,8 +384,8 @@ function LootLog.BuildRCLootCouncilCanonical(awarder, winner, history)
     if type(history) ~= "table" then
         return nil
     end
-    local normalizedAwarder = LootLog.NormalizePlayerId(awarder)
-    local normalizedWinner = LootLog.NormalizePlayerId(winner)
+    local normalizedAwarder = LootLog.NormalizeHistoryPlayerId(awarder)
+    local normalizedWinner = LootLog.NormalizeHistoryPlayerId(winner)
     local itemLink = history.lootWon
     if type(itemLink) ~= "string" or itemLink == "" then
         return nil
@@ -401,7 +412,7 @@ function LootLog.BuildRCLootCouncilCanonical(awarder, winner, history)
         itemLink = itemLink,
         response = response,
         rcAwardId = rcAwardId,
-        owner = LootLog.NormalizePlayerId(history.owner),
+        owner = LootLog.NormalizeHistoryPlayerId(history.owner),
         itemString = LootLog.ExtractItemString(itemLink),
         responseId = history.responseID,
         typeCode = history.typeCode,
@@ -439,8 +450,8 @@ function LootLog.BuildBonusRollCanonical(awarder, winner, history)
     if type(history) ~= "table" or not LootLog.IsBonusRollHistory(history) then
         return nil
     end
-    local normalizedAwarder = LootLog.NormalizePlayerId(awarder)
-    local normalizedWinner = LootLog.NormalizePlayerId(winner)
+    local normalizedAwarder = LootLog.NormalizeHistoryPlayerId(awarder)
+    local normalizedWinner = LootLog.NormalizeHistoryPlayerId(winner)
     local itemLink = history.lootWon
     if type(itemLink) ~= "string" or itemLink == "" then
         return nil
@@ -467,7 +478,7 @@ function LootLog.BuildBonusRollCanonical(awarder, winner, history)
         itemLink = itemLink,
         itemString = itemString,
         rcAwardId = rcAwardId,
-        owner = LootLog.NormalizePlayerId(history.owner),
+        owner = LootLog.NormalizeHistoryPlayerId(history.owner),
         responseId = "BONUS_ROLL",
         timestamp = timestamp,
         awardKey = awardKey,

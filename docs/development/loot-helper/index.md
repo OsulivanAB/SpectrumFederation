@@ -59,6 +59,10 @@ When adding an event:
 5. add readable Loot Logs UI formatting;
 6. verify sync deduplication and counter behavior.
 
+### Player identity and realm spelling
+
+`SF.NameUtil.SamePlayer` compares names without case, and ignores spaces and hyphens in the realm: `GetRealmName()` returns `Azjol-Nerub`, while `UnitFullName`, cross-realm sender names and RCLootCouncil use `AzjolNerub`. This affects comparison and lookup only. Stored member, admin and author ids are not rewritten, and author counters are still keyed by the stored author spelling. Use `SamePlayer` or `NameUtil.IdentityKey`, not string equality, to match a live sender to a saved id. Apostrophes and other characters are kept.
+
 ### Linked character identities
 
 `modules/LootHelper/Identity.lua` reconstructs profile-scoped linked identities from append-only history. Characters remain distinct members. There is no Main/Primary, no synthetic roster collapse, and no live Main Swap rewrite.

@@ -91,6 +91,33 @@ end
 -- Comparison
 -- ============================================================================
 
+--- Return "Name-Realm" with the realm in Blizzard's normalized form.
+-- GetNormalizedRealmName() drops spaces and hyphens ("Azjol-Nerub" becomes
+-- "AzjolNerub"). UnitFullName, cross-realm sender names and RCLootCouncil use
+-- that form, while GetRealmName() and ids saved from it keep the hyphen. Two
+-- realms cannot differ only by those characters.
+-- @param id string Canonical "Name-Realm"
+-- @return string
+function NameUtil.CompactRealm(id)
+    if type(id) ~= "string" then
+        return id
+    end
+    local name, realm = id:match("^([^%-]+)%-(.+)$")
+    if not name then
+        return id
+    end
+    return name .. "-" .. (realm:gsub("[%s%-]", ""))
+end
+
+--- Key under which two identifiers are the same player. For comparison and
+-- lookup only: stored ids are never rewritten to this form.
+-- @param nameOrNameRealm string
+-- @return string|nil
+function NameUtil.IdentityKey(nameOrNameRealm)
+    local normalized = NameUtil.NormalizeNameRealm(nameOrNameRealm)
+    return normalized and NameUtil.CompactRealm(normalized):lower() or nil
+end
+
 --- Compare two player identifiers for equality
 -- @param a string First player identifier
 -- @param b string Second player identifier
@@ -99,17 +126,17 @@ end
 -- Rules:
 -- - Normalizes both inputs before comparison
 -- - Case-INsensitive comparison (player names are case-insensitive in WoW)
+-- - Spaces and hyphens in the realm are ignored (see CompactRealm)
 -- - Returns false if either input is invalid
 function NameUtil.SamePlayer(a, b)
-    local normA = NameUtil.NormalizeNameRealm(a)
-    local normB = NameUtil.NormalizeNameRealm(b)
-    
-    if not normA or not normB then
+    local keyA = NameUtil.IdentityKey(a)
+    local keyB = NameUtil.IdentityKey(b)
+
+    if not keyA or not keyB then
         return false
     end
-    
-    -- Case-insensitive comparison
-    return normA:lower() == normB:lower()
+
+    return keyA == keyB
 end
 
 -- ============================================================================
