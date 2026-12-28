@@ -113,7 +113,14 @@ C_Club = {
     end,
 }
 function GetRealmName() return "Garona" end
-function strtrim(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
+-- WoW's strtrim is native. Skip the two gsubs when neither end can be whitespace.
+function strtrim(s)
+    if type(s) == "string" then
+        local first, last = s:byte(1), s:byte(-1)
+        if not first or (first > 32 and last > 32) then return s end
+    end
+    return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
 function UnitFullName() return world.unitName, "Garona" end
 function UnitName() return world.unitName end
 function UnitGUID(unit)
@@ -160,39 +167,55 @@ local function runOneDueTimer()
 end
 
 -- Size-correlated CBOR stand-in (not bit-identical to Retail, but wrapper-byte aware).
-local function serTable(t, depth)
-    depth = (depth or 0) + 1
-    if depth > 20 then
-        return "?"
-    end
+-- Appends into one buffer: capacity scenarios serialize thousands of entries, and
+-- concatenating at every nesting level dominated their runtime.
+local function byText(a, b)
+    return tostring(a) < tostring(b)
+end
+
+local function serInto(out, n, t, depth)
     local ty = type(t)
-    if ty == "nil" then
-        return "N"
-    elseif ty == "boolean" then
-        return t and "T" or "F"
-    elseif ty == "number" then
-        return "#" .. tostring(t)
-    elseif ty == "string" then
-        return "$" .. tostring(#t) .. ":" .. t
+    if depth > 20 then
+        out[n + 1] = "?"
     elseif ty == "table" then
-        local keys = {}
+        local keys, stringsOnly = {}, true
         for k in pairs(t) do
             keys[#keys + 1] = k
+            if type(k) ~= "string" then stringsOnly = false end
         end
-        table.sort(keys, function(a, b)
-            return tostring(a) < tostring(b)
-        end)
-        local parts = { "{" }
+        -- All-string keys sort the same without converting each comparison.
+        if stringsOnly then
+            table.sort(keys)
+        else
+            table.sort(keys, byText)
+        end
+        n = n + 1
+        out[n] = "{"
         for i = 1, #keys do
             local k = keys[i]
-            parts[#parts + 1] = tostring(k) .. "="
-            parts[#parts + 1] = serTable(t[k], depth)
-            parts[#parts + 1] = ";"
+            out[n + 1] = tostring(k)
+            out[n + 2] = "="
+            n = serInto(out, n + 2, t[k], depth + 1) + 1
+            out[n] = ";"
         end
-        parts[#parts + 1] = "}"
-        return table.concat(parts)
+        out[n + 1] = "}"
+    elseif ty == "nil" then
+        out[n + 1] = "N"
+    elseif ty == "boolean" then
+        out[n + 1] = t and "T" or "F"
+    elseif ty == "number" then
+        out[n + 1] = "#" .. tostring(t)
+    elseif ty == "string" then
+        out[n + 1] = "$" .. tostring(#t) .. ":" .. t
+    else
+        out[n + 1] = "?"
     end
-    return "?"
+    return n + 1
+end
+
+local function serTable(t)
+    local out = {}
+    return table.concat(out, "", 1, serInto(out, 0, t, 1))
 end
 
 C_EncodingUtil = {
