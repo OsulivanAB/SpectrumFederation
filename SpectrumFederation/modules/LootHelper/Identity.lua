@@ -213,6 +213,48 @@ function Identity.CompareLogs(a, b)
     return aId < bId
 end
 
+-- One external award keeps one identity whichever realm spelling a log names.
+local function HistoryIdentity(id)
+    local compact = SF.LootLog and SF.LootLog.CompactHistoryId
+    if compact then
+        return compact(id)
+    end
+    return id
+end
+
+-- The row a reference names: the exact id, or the same award stored under the
+-- other spelling. The second lookup is built only if a reference misses.
+local function ReferenceResolver(logs, byId)
+    local aliases
+    return function(id)
+        if type(id) ~= "string" or id == "" then
+            return nil
+        end
+        local log = byId[id]
+        if log then
+            return log
+        end
+        local identity = HistoryIdentity(id)
+        log = byId[identity]
+        if log then
+            return log
+        end
+        if not aliases then
+            aliases = {}
+            for i = 1, #logs do
+                local stored = logs[i]._externalId
+                if type(stored) == "string" then
+                    local today = HistoryIdentity(stored)
+                    if today ~= stored and (not aliases[today] or stored < aliases[today]._externalId) then
+                        aliases[today] = logs[i]
+                    end
+                end
+            end
+        end
+        return aliases[identity]
+    end
+end
+
 -- Causal-then-deterministic order: per-author counters, writer-observed
 -- preOpAuthorMax, sourceLogId / sourceLogIds / targetAssignmentId edges,
 -- then CompareLogs among ready events.
@@ -354,12 +396,13 @@ function Identity.OrderLogs(logs)
         end
     end
 
+    local resolveReference = ReferenceResolver(logs, byId)
     local function addSourceEdges(data, succLog)
         local function addOne(sourceId)
             if type(sourceId) ~= "string" or sourceId == "" then
                 return
             end
-            local sourceLog = byId[sourceId]
+            local sourceLog = resolveReference(sourceId)
             if sourceLog then
                 addEdge(sourceLog, succLog)
             end
@@ -1919,6 +1962,7 @@ function Identity.Replay(logs, opts)
         end
     end
     causalRank = logRank
+    local resolveReference = ReferenceResolver(ordered, logById)
 
     local function ensureLocal(memberId)
         memberId = EnsureMember(partition, memberId)
@@ -2172,9 +2216,7 @@ function Identity.Replay(logs, opts)
                 end
                 SF.LootHelperBis.ApplyLog(bisState, log, {
                     rank = i,
-                    FindLog = function(id)
-                        return logById[id]
-                    end,
+                    FindLog = resolveReference,
                     GetIdentityMembers = function(memberId)
                         return ComponentList(partition, NormalizeId(memberId))
                     end,
@@ -2536,7 +2578,7 @@ local function IndexCausalLog(index, lootLog)
     end
     local preds = CollectCausalSourceIds(GetLogData(lootLog))
     for i = 1, #preds do
-        local pred = preds[i]
+        local pred = HistoryIdentity(preds[i])
         local bucket = index[pred]
         if not bucket then
             bucket = {}
@@ -2553,7 +2595,7 @@ local function UnindexCausalLog(index, lootLog)
     end
     local preds = CollectCausalSourceIds(GetLogData(lootLog))
     for i = 1, #preds do
-        local bucket = index[preds[i]]
+        local bucket = index[HistoryIdentity(preds[i])]
         if bucket then
             bucket[id] = nil
         end
@@ -2594,7 +2636,9 @@ local function ItemAwareFanOutSafe(profile, lootLog)
     end
     local preds = CollectCausalSourceIds(GetLogData(lootLog))
     for i = 1, #preds do
-        if not byId[preds[i]] then
+        if not byId[preds[i]]
+            and not (profile.FindHistoryLogId and profile:FindHistoryLogId(preds[i]))
+        then
             return false
         end
     end
@@ -2605,7 +2649,7 @@ local function ItemAwareFanOutSafe(profile, lootLog)
     if type(profile._causalDependents) ~= "table" then
         Identity.RebuildCausalDependents(profile)
     end
-    local dependents = profile._causalDependents and profile._causalDependents[selfId]
+    local dependents = profile._causalDependents and profile._causalDependents[HistoryIdentity(selfId)]
     if dependents then
         for dependentId in pairs(dependents) do
             Identity._reverseDependencyLogVisits = (Identity._reverseDependencyLogVisits or 0) + 1
@@ -2649,6 +2693,7 @@ function Identity.CanAppendOutOfOrder(profile, lootLog)
     local data = GetLogData(lootLog)
     local awardKey = type(data) == "table" and data.awardKey or nil
     local authorKey = CanonicalAuthorKey(GetLogAuthor(lootLog))
+    awardKey = HistoryIdentity(awardKey)
     if type(awardKey) ~= "string" or awardKey == "" or not authorKey then
         return false
     end
@@ -2701,10 +2746,10 @@ function Identity.CanAppendOutOfOrder(profile, lootLog)
                 end
                 if isSource then
                     local ref = otherData.awardRef
-                    if otherData.awardKey == awardKey and GetLogType(other) == types.BIS_OUTCOME then
+                    if GetLogType(other) == types.BIS_OUTCOME and HistoryIdentity(otherData.awardKey) == awardKey then
                         return false
                     end
-                    if type(ref) == "table" and ref.id == awardKey then
+                    if type(ref) == "table" and HistoryIdentity(ref.id) == awardKey then
                         return false
                     end
                 end
@@ -2718,9 +2763,10 @@ function Identity.CanAppendOutOfOrder(profile, lootLog)
         return lowest == nil or lowest == 1
     end
 
+    local sourceIdentity = HistoryIdentity(data.sourceLogId)
     for i = #ordered, 1, -1 do
         local prior = ordered[i]
-        if GetLogId(prior) == data.sourceLogId then
+        if HistoryIdentity(GetLogId(prior)) == sourceIdentity then
             return true
         end
         local priorCounter = tonumber(GetLogCounter(prior)) or 0
@@ -2780,10 +2826,15 @@ local function ApplyItemAware(profile, lootLog)
             if type(id) ~= "string" or id == "" then
                 return nil
             end
-            if profile._logById then
-                return profile._logById[id]
+            local byId = profile._logById
+            if not byId then
+                return nil
             end
-            return nil
+            if byId[id] then
+                return byId[id]
+            end
+            local stored = profile.FindHistoryLogId and profile:FindHistoryLogId(id)
+            return stored and byId[stored] or nil
         end,
         GetIdentityMembers = function(memberId)
             memberId = NormalizeId(memberId)

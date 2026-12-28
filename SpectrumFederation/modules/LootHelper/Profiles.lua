@@ -2492,6 +2492,15 @@ end
 -- Rebuilt only after the history changes. Not part of the saved profile.
 local legacyHistoryIds = setmetatable({}, { __mode = "k" })
 
+-- The form in which award ids are compared. Stored ids are not changed.
+local function AwardIdentity(awardKey)
+	local compact = SF.LootLog and SF.LootLog.CompactHistoryId
+	if compact then
+		return compact(awardKey)
+	end
+	return awardKey
+end
+
 -- The stored id of the history row with this identity, in either realm spelling.
 function LootProfile:FindHistoryLogId(awardKey)
 	if type(awardKey) ~= "string" or awardKey == "" or not self._logIndex then
@@ -2606,7 +2615,7 @@ function LootProfile:_IndexSourceConsistentBisOutcomes()
 		local eventType = log.GetEventType and log:GetEventType() or log._eventType
 		local data = log.GetEventData and log:GetEventData() or log._data
 		if eventType == types.RC_LOOT_COUNCIL and type(data) == "table" and type(data.awardKey) == "string" and data.awardKey ~= "" then
-			rcByKey[data.awardKey] = log
+			rcByKey[AwardIdentity(data.awardKey)] = log
 		end
 	end
 	for i = 1, #logs do
@@ -2614,7 +2623,7 @@ function LootProfile:_IndexSourceConsistentBisOutcomes()
 		local eventType = log.GetEventType and log:GetEventType() or log._eventType
 		if eventType == types.BIS_OUTCOME then
 			local data = log.GetEventData and log:GetEventData() or log._data
-			local awardKey = type(data) == "table" and data.awardKey or nil
+			local awardKey = type(data) == "table" and AwardIdentity(data.awardKey) or nil
 			if type(awardKey) == "string" and not covered[awardKey]
 				and Bis and Bis.IsOutcomeSourceConsistent
 				and Bis.IsOutcomeSourceConsistent(data, rcByKey[awardKey]) then
@@ -2633,14 +2642,16 @@ function LootProfile:HasSourceConsistentBisOutcome(awardKey)
 	if not (Bis and Bis.IsOutcomeSourceConsistent) then
 		return false
 	end
-	local rcId = self:GetRCAwardLogId(awardKey)
+	local rcId = self:GetRCAwardLogId(awardKey) or self:FindHistoryLogId(awardKey)
 	local rcLog = rcId and self._logById and self._logById[rcId] or nil
+	local identity = AwardIdentity(awardKey)
 	local outcomeType = SF.LootLogEventTypes and SF.LootLogEventTypes.BIS_OUTCOME
 	for _, log in ipairs(self._lootLogs or {}) do
 		local eventType = log.GetEventType and log:GetEventType() or log._eventType
 		if eventType == outcomeType then
 			local data = log.GetEventData and log:GetEventData() or log._data
-			if type(data) == "table" and data.awardKey == awardKey and Bis.IsOutcomeSourceConsistent(data, rcLog) then
+			if type(data) == "table" and AwardIdentity(data.awardKey) == identity
+				and Bis.IsOutcomeSourceConsistent(data, rcLog) then
 				return true
 			end
 		end
@@ -2726,9 +2737,9 @@ function LootProfile:HiddenLootLogIds()
 				if type(id) == "string" then
 					hidden[id] = true
 				end
-				replacedBonusKeys[data.awardKey] = true
+				replacedBonusKeys[compact(data.awardKey)] = true
 			else
-				rcByKey[data.awardKey] = log
+				rcByKey[compact(data.awardKey)] = log
 			end
 		end
 	end
@@ -2739,8 +2750,8 @@ function LootProfile:HiddenLootLogIds()
 			local data = log.GetEventData and log:GetEventData() or log._data
 			local id = log.GetID and log:GetID() or log._id
 			if type(id) == "string" and type(data) == "table" then
-				local awardKey = data.awardKey
-				local rcLog = type(awardKey) == "string" and rcByKey[awardKey] or nil
+				local awardKey = type(data.awardKey) == "string" and compact(data.awardKey) or nil
+				local rcLog = awardKey and rcByKey[awardKey] or nil
 				local rcData = rcLog and ((rcLog.GetEventData and rcLog:GetEventData()) or rcLog._data)
 				local bonusSource = type(rcData) == "table" and rcData.responseId == "BONUS_ROLL"
 				if type(awardKey) == "string" and (replacedBonusKeys[awardKey] or bonusSource) then
@@ -3151,13 +3162,14 @@ function LootProfile:_DropProjectionThatKeepsBonusRollOutcome()
         return false
     end
     for awardKey, logId in pairs(winners) do
-        local source = self._logById[awardKey]
+        local sourceKey = self:FindHistoryLogId(awardKey)
+        local source = sourceKey and self._logById[sourceKey] or nil
         if type(source) ~= "table" and type(logId) == "string" then
             local outcome = self._logById[logId]
             local outcomeData = outcome and ((outcome.GetEventData and outcome:GetEventData()) or outcome._data)
             local sourceId = type(outcomeData) == "table" and outcomeData.sourceLogId or nil
             if type(sourceId) == "string" then
-                source = self._logById[sourceId]
+                source = self._logById[self:FindHistoryLogId(sourceId) or sourceId]
             end
         end
         local sourceData = source and ((source.GetEventData and source:GetEventData()) or source._data)
@@ -3238,7 +3250,7 @@ function LootProfile:_MaybeWriteAutomaticBisOutcome(rcLog, opts)
     end
     local covered = opts and opts.covered
     if type(covered) == "table" then
-        if covered[canonical.awardKey] then
+        if covered[AwardIdentity(canonical.awardKey)] then
             return false, "outcome_exists"
         end
     elseif self:HasSourceConsistentBisOutcome(canonical.awardKey) then
@@ -3396,7 +3408,7 @@ function LootProfile:_PumpAutomaticBisBackfill()
                 if built then
                     bonusLogs[#bonusLogs + 1] = built
                 end
-            elseif rcLog and not covered[awardKey] then
+            elseif rcLog and not covered[AwardIdentity(awardKey)] then
                 local quiet = opts.silent == true or #keys > 1
                 local writeOpts = {
                     silent = quiet,
@@ -3405,7 +3417,7 @@ function LootProfile:_PumpAutomaticBisBackfill()
                 }
                 local ok = self:_MaybeWriteAutomaticBisOutcome(rcLog, writeOpts)
                 if ok then
-                    covered[awardKey] = true
+                    covered[AwardIdentity(awardKey)] = true
                     job.wrote = (job.wrote or 0) + 1
                     wroteNow = wroteNow + 1
                 end
@@ -3536,7 +3548,7 @@ function LootProfile:_AppendMissingAwardsToAutomaticBisBackfill()
         local awardKey = type(data) == "table" and data.awardKey or nil
         local isLegacyBonus = eventType == types.RC_LOOT_COUNCIL and type(data) == "table" and data.responseId == "BONUS_ROLL"
         if eventType == types.RC_LOOT_COUNCIL and type(awardKey) == "string" and not seen[awardKey]
-            and (isLegacyBonus or not covered[awardKey]) then
+            and (isLegacyBonus or not covered[AwardIdentity(awardKey)]) then
             seen[awardKey] = true
             job.keys[#job.keys + 1] = awardKey
             job._awardTailDirty = true
@@ -3579,7 +3591,7 @@ function LootProfile:ReconcileMissingAutomaticBisOutcomes()
         local awardKey = type(data) == "table" and data.awardKey or nil
         local isLegacyBonus = eventType == types.RC_LOOT_COUNCIL and type(data) == "table" and data.responseId == "BONUS_ROLL"
         if eventType == types.RC_LOOT_COUNCIL and type(awardKey) == "string" and not queued[awardKey]
-            and (isLegacyBonus or not covered[awardKey]) then
+            and (isLegacyBonus or not covered[AwardIdentity(awardKey)]) then
             queued[awardKey] = true
             keys[#keys + 1] = awardKey
         end
@@ -3604,7 +3616,7 @@ function LootProfile:ApplyRCAutoBisOutcome(rcLog, canonical, opts)
     local awardKey = canonical.awardKey
     local covered = opts and opts.covered
     if type(covered) == "table" then
-        if covered[awardKey] then
+        if covered[AwardIdentity(awardKey)] then
             return false, "outcome_exists"
         end
     elseif self:HasSourceConsistentBisOutcome(awardKey) then

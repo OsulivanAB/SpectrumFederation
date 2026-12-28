@@ -244,4 +244,143 @@ do -- An ordinary award saved before the upgrade is not recorded again.
     equal(#w.errors, 0, "legacy award: no Lua errors" .. (w.errors[1] and (" " .. w.errors[1]) or ""))
 end
 
+-- Two updated clients can hold one award under different stored spellings. A
+-- dependent record names the writer's spelling and must still apply.
+local function CompactRC(peer, history)
+    local SF = peer.SF
+    local canonical = assert(SF.LootLog.BuildRCLootCouncilCanonical(COORD, WINNER_RC, history))
+    local data = SF.LootLog.BuildRCLootCouncilEventData(canonical)
+    data.member = WINNER_STORED
+    local log = assert(SF.LootLog.new("RC_LOOT_COUNCIL", data, {
+        profile = peer:Profile(), author = COORD, timestamp = canonical.timestamp,
+        externalId = canonical.awardKey, counter = 0, skipPermission = true,
+    }))
+    assert(peer:Profile():AddLootLog(log, { skipPermission = true, skipBroadcast = true }))
+    return log:GetID()
+end
+
+local function BisState(peer)
+    local profile = peer:Profile()
+    local state = profile:ApplyIdentityProjection({ force = true }).bis.state
+    local awards, active = 0, 0
+    for _, award in pairs(state.awards) do
+        if award.kind == "RC" then awards = awards + 1 end
+    end
+    for _, assignment in pairs(state.assignments) do
+        if assignment.active then active = active + 1 end
+    end
+    local head = profile:GetIdentityBisSlots(WINNER_STORED).Head
+    return string.format("%d award(s), %d assignment(s), head %s", awards, active, head.state)
+end
+
+local function TwoClients()
+    local w = H.NewWorld()
+    local a = w:Peer(COORD, REALM)
+    local b = w:Peer(ADMIN, REALM)
+    a:CreateProfile("Raid", { COORD, ADMIN, WINNER_STORED }, { ADMIN })
+    b:ImportFrom(a)
+    return w, a, b
+end
+
+local ONE = "1 award(s), 1 assignment(s), head "
+local assigned
+
+for _, case in ipairs({
+    { label = "coordinator has the old spelling", coord = OldRC, other = CompactRC },
+    { label = "coordinator has the new spelling", coord = CompactRC, other = OldRC },
+}) do
+    local label = case.label
+    local w, a, b = TwoClients()
+    local history = a:History("1800000200-1", WINNER_RC, 19001)
+    local coordId = case.coord(a, history)
+    local otherId = case.other(b, history)
+    a.Sync:Enable(); b.Sync:Enable()
+    assert(a.Sync:StartSession(a.profileId))
+    w:Run(200)
+    equal(a:OutcomeFor(coordId), "ASSIGNED", label .. ": the coordinator assigns it")
+    equal(#b:Rows("BIS_OUTCOME"), 1, label .. ": the other client receives the outcome")
+    assigned = BisState(a)
+    equal(assigned:sub(1, #ONE), ONE, label .. ": one award and one slot")
+    equal(BisState(b), assigned, label .. ": the other client applies it")
+    equal(Ids(b, "RC_LOOT_COUNCIL"), otherId, label .. ": its stored id is unchanged")
+    equal(Ids(a, "RC_LOOT_COUNCIL"), coordId, label .. ": no row is exchanged")
+    check(b:Profile():HasSourceConsistentBisOutcome(otherId), label .. ": the award counts as decided")
+    local hidden = b:Profile():HiddenLootLogIds()
+    check(not hidden[b:Rows("BIS_OUTCOME")[1]:GetID()], label .. ": the outcome stays listed")
+    a.online = false
+    w:Run(10)
+    b.Sync.state.isCoordinator = true
+    b.Sync.state.coordinator = b.id
+    b:Profile():ReconcileMissingAutomaticBisOutcomes()
+    w:Run(30)
+    equal(#b:Rows("BIS_OUTCOME"), 1, label .. ": a takeover writes no second outcome")
+    equal(#w.errors, 0, label .. ": no Lua errors" .. (w.errors[1] and (" " .. w.errors[1]) or ""))
+end
+
+-- A coordinator's decision, made outside the pair under test.
+local function Decided(history, spell)
+    local _, source = TwoClients()
+    local id = spell(source, history)
+    local data = source:Rows("RC_LOOT_COUNCIL")[1]:GetEventData()
+    assert(source:Profile():ApplyRCAutoBisOutcome(source:Rows("RC_LOOT_COUNCIL")[1], {
+        awardKey = id, winner = data.member, response = data.response,
+        responseId = data.responseId, itemLink = data.itemLink, itemString = data.itemString,
+    }, { silent = true }))
+    return source, source:Rows("BIS_OUTCOME")[1]:ToTable()
+end
+
+local function Merge(peer, row)
+    peer:Profile():MergeLogTables({ row })
+end
+
+do -- A client holding both spellings still counts one award and one slot.
+    local _, a, b = TwoClients()
+    local history = a:History("1800000201-2", WINNER_RC, 19001)
+    OldRC(b, history)
+    CompactRC(b, history)
+    local _, outcomeOld = Decided(history, OldRC)
+    local source = Decided(history, OldRC)
+    Merge(b, outcomeOld)
+    equal(BisState(b):sub(1, #ONE), ONE, "both spellings: one award and one slot")
+    local _, outcomeNew = Decided(history, CompactRC)
+    outcomeNew._id = outcomeNew._id .. "-2"
+    outcomeNew._author = ADMIN
+    Merge(b, outcomeNew)
+    equal(BisState(b):sub(1, #ONE), ONE, "both spellings: a second outcome adds no credit")
+    equal(BisState(b), BisState(source), "both spellings: same result as a single-spelling client")
+end
+
+do -- The outcome arrives before this client records the award itself.
+    local _, a, b = TwoClients()
+    local history = a:History("1800000202-3", WINNER_RC, 19001)
+    local source, outcome = Decided(history, OldRC)
+    b:Profile():ApplyIdentityProjection({ force = true })
+    Merge(b, outcome)
+    local row = assert(b.SF.LootLog.BuildRCLootCouncilCanonical(COORD, WINNER_RC, history))
+    CompactRC(b, history)
+    local live = b:Profile():GetIdentityProjection().bis.state
+    local n = 0
+    for _, assignment in pairs(live.assignments) do
+        if assignment.active then n = n + 1 end
+    end
+    equal(n, 1, "late source: the waiting outcome applies without a forced rebuild")
+    equal(BisState(b), BisState(source), "late source: matches a full replay")
+    check(row.awardKey ~= outcome._data.sourceLogId, "late source: the spellings really differ")
+end
+
+do -- A gear override written against one spelling applies to the other.
+    local _, a, b = TwoClients()
+    local history = a:History("1800000203-4", WINNER_RC, 19001)
+    local oldId = OldRC(a, history)
+    CompactRC(b, history)
+    assert(a:Profile():ApplyBisOverride("ASSIGN", {
+        viewMember = WINNER_STORED, awardRef = { kind = "RC", id = oldId },
+        assignedSlots = { "Head" }, slotBinding = "BOUND",
+    }))
+    Merge(b, a:Rows("BIS_OVERRIDE")[1]:ToTable())
+    local expected = BisState(a)
+    equal(expected:sub(1, #ONE), ONE, "override: the writer assigns the slot")
+    equal(BisState(b), expected, "override: the other spelling applies it")
+end
+
 finish()

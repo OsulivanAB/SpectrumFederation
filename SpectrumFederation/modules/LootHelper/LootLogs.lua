@@ -373,7 +373,9 @@ function LootLog.MakeHistoryExternalId(prefix, awarder, historyId, winner, itemL
 end
 
 -- History ids saved before realms were normalized keep the hyphen. This is the
--- form built today, for matching only: stored ids are never rewritten.
+-- form built today. It is the identity of an external award: clients can store
+-- either spelling, so derived state and references between logs are compared in
+-- this form. Stored ids are never rewritten.
 function LootLog.CompactHistoryId(id)
     local compact = SF.NameUtil and SF.NameUtil.CompactRealm
     -- Most ids have no field with a second dash or a space after one.
