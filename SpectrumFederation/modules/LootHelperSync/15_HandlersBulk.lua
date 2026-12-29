@@ -765,7 +765,7 @@ function Sync:_CompleteProfileSnapshot(sender, payload, profile, info)
 
     -- Set as active profile (use profileId now)
     if info.activate and SF.SetActiveProfileById then
-        SF:SetActiveProfileById(profileId)
+        SF:SetActiveProfileById(profileId, true)
     end
 
     if type(payload.requestId) == "string" and payload.requestId ~= "" then

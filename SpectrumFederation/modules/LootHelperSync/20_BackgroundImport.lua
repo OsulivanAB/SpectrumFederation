@@ -5,7 +5,8 @@
 -- built. A reload or logout drops the work and the session asks again.
 -- Messages that need the profile wait behind it, in arrival order, but only if
 -- their sender and session could be accepted. While they wait, a change of
--- session or coordinator waits behind them too, so it cannot reject them.
+-- session, coordinator or session safe mode waits behind them too, so it
+-- applies in the order it arrived.
 
 local addonName, SF = ...
 SF.LootHelperSync = SF.LootHelperSync or {}
@@ -27,18 +28,24 @@ local NEEDS_PROFILE = {
     "CONSUMABLES_OBS_DECISION",
 }
 
--- These change the session or who is in charge of it.
+-- These change the session, who is in charge of it, or its safe mode.
 local CHANGES_AUTHORITY = {
     "SES_START",
     "SES_REANNOUNCE",
     "SES_HEARTBEAT",
     "SES_END",
     "COORD_TAKEOVER",
+    "SAFE_MODE_SET",
 }
 
--- At most this many different announcements wait at once. Repeats share a
--- place, and anything past the limit is dropped: heartbeats announce again.
+-- Limits for the coordinator and for each profile admin. Everyone else shares
+-- one set, so they cannot crowd those out or pile up work. Past the first limit
+-- an announcement is dropped: heartbeats announce again. An end is not
+-- repeated, so ends have their own places and the newest is kept.
 local MAX_QUEUED_AUTHORITY = 8
+local MAX_QUEUED_END = 2
+-- Loot-mode changes held per sender who may prove to be the owner.
+local MAX_OWNER_CANDIDATES = 8
 
 local function JobKey(profileId)
     return "profile:" .. tostring(profileId)
@@ -97,9 +104,94 @@ local function UnderAny(sync, check)
     if check(sync.state) then return true end
     local queued = sync._queuedAuthority
     for i = 1, queued and #queued or 0 do
-        if check(queued[i].authority) then return true end
+        local authority = queued[i].authority
+        if authority and check(authority) then return true end
     end
     return false
+end
+
+-- The safe mode an announcement carries, for the types that apply it.
+local function SafeModeOf(sync, msgType, payload)
+    local MSG = sync.MSG
+    if msgType == MSG.SES_END or msgType == MSG.COORD_TAKEOVER then return nil end
+    local mode = type(payload) == "table" and payload.safeMode
+    if type(mode) ~= "table" then return nil end
+    return { enabled = mode.enabled == true, rev = tonumber(mode.rev) or 0 }
+end
+
+-- True when applying it would change that state. An older revision does not.
+local function ChangesSafeMode(mode, enabled, rev)
+    return mode ~= nil and mode.rev >= rev and (mode.rev > rev or mode.enabled ~= enabled)
+end
+
+-- Function The session and its safe mode as they will be once everything
+-- queued has applied.
+-- @return table authority
+-- @return boolean safeModeEnabled
+-- @return number safeModeRev
+function Sync:_QueuedSessionState()
+    local sm = self:_EnsureSafeModeState()
+    local authority = self.state
+    local enabled, rev = sm.sessionEnabled == true, tonumber(sm.sessionRev) or 0
+    local queued = self._queuedAuthority
+    for i = 1, queued and #queued or 0 do
+        local entry = queued[i]
+        if entry.authority then
+            -- Leaving a session resets its safe mode.
+            if not entry.authority.active or entry.authority.sessionId ~= authority.sessionId then
+                enabled, rev = false, 0
+            end
+            authority = entry.authority
+        end
+        if entry.safeMode and entry.safeMode.rev >= rev then
+            enabled, rev = entry.safeMode.enabled, entry.safeMode.rev
+        end
+    end
+    return authority, enabled, rev
+end
+
+local function Unqueue(queued, entry)
+    for i = 1, #queued do
+        if queued[i] == entry then
+            table.remove(queued, i)
+            return
+        end
+    end
+end
+
+-- Function Forget queued announcements that a local end or leave replaces.
+-- @return nil
+function Sync:_DiscardQueuedAuthority()
+    local queued = self._queuedAuthority
+    local jobs = SF.LootJobs
+    for i = queued and #queued or 0, 1, -1 do
+        jobs.Remove(queued[i].call)
+        queued[i] = nil
+    end
+end
+
+-- Function Whose places a queued announcement uses.
+-- @param sender string
+-- @param profileId string|nil The profile it names
+-- @return string The sender for the coordinator and admins, else "" (shared)
+function Sync:_AnnouncerBucket(sender, profileId)
+    local name = self:_NormalizeNameRealmForCompare(sender) or ""
+    local coordinator = self.state.coordinator
+    if coordinator and self:_SamePlayer(sender, coordinator) then
+        return name
+    end
+    local ids = { profileId, self.state.profileId }
+    for i = 1, 2 do
+        local id = ids[i]
+        if type(id) == "string" then
+            if self:IsSenderAuthorized(id, sender) then return name end
+            local admins = self._importAdmins and self._importAdmins[id]
+            for j = 1, admins and #admins or 0 do
+                if self:_SamePlayer(admins[j], sender) then return name end
+            end
+        end
+    end
+    return ""
 end
 
 -- Function Apply an announcement now, or after the accepted messages that are
@@ -117,69 +209,161 @@ function Sync:_OrderAuthorityMessage(sender, msgType, payload, handle)
 
     local queued = self._queuedAuthority or {}
     self._queuedAuthority = queued
-    if not self:_AuthoritySenderOk(msgType, sender, payload) then return false end
+    local modeOnly = msgType == self.MSG.SAFE_MODE_SET
     local ending = msgType == self.MSG.SES_END
-    -- The current coordinator repeating itself changes nothing: handle it now.
-    if not ending and self.state.active and SameAuthority(self, payload, self.state) then
+    if modeOnly then
+        if type(payload) ~= "table" then return false end
+    elseif not self:_AuthoritySenderOk(msgType, sender, payload) then
         return false
     end
-    if not UnderAny(self, function(authority)
+
+    local sm = self:_EnsureSafeModeState()
+    local mode = SafeModeOf(self, msgType, payload)
+    local tail, tailEnabled, tailRev = self:_QueuedSessionState()
+    local changesNow = ChangesSafeMode(mode, sm.sessionEnabled == true, tonumber(sm.sessionRev) or 0)
+    local changesAtTail = ChangesSafeMode(mode, tailEnabled, tailRev)
+    -- The current coordinator repeating itself changes nothing: handle it now.
+    if not changesNow and not changesAtTail then
+        if modeOnly then return false end
+        if not ending and self.state.active and SameAuthority(self, payload, self.state) then
+            return false
+        end
+    end
+    local revoked
+    if modeOnly then
+        revoked = self._IgnoreRevokedCoordinatorControl
+            and self:_IgnoreRevokedCoordinatorControl(sender, payload.coordinator)
+    else
+        revoked = self._RevokedRouteBlocksIncomingSession and self:_RevokedRouteBlocksIncomingSession(payload)
+    end
+    if revoked or not UnderAny(self, function(authority)
+            if modeOnly then return self:_SafeModeSetOk(sender, payload, authority) end
             return self:_AuthorityEpochOk(msgType, sender, payload, authority)
         end)
-        or (self._RevokedRouteBlocksIncomingSession and self:_RevokedRouteBlocksIncomingSession(payload))
     then
         return false
     end
 
-    for i = 1, #queued do
-        local entry = queued[i]
-        if entry.msgType == msgType and SameAuthority(self, entry.named, payload) then
-            entry.handle = handle
-            return true
+    -- It sets nothing that is not already queued last. Its newer details
+    -- replace the last entry's only if nothing was held since. An end repeats
+    -- only the identical end: another may be rejected at its turn.
+    local last = queued[#queued]
+    local repeats = not changesAtTail
+    if repeats and not modeOnly then
+        if ending then
+            repeats = last ~= nil and last.ending and SameAuthority(self, last.named, payload)
+        else
+            repeats = tail.active == true and SameAuthority(self, payload, tail)
         end
     end
-    if #queued >= MAX_QUEUED_AUTHORITY then
-        if SF.Debug then
-            SF.Debug:Verbose("SYNC", "Dropping %s from %s: too many announcements are waiting",
-                tostring(msgType), tostring(sender))
+    if repeats then
+        if last and last.msgType == msgType and jobs.IsLast(last.call) then
+            last.handle = handle
         end
         return true
     end
 
-    local named = {
-        sessionId = payload.sessionId,
-        profileId = payload.profileId,
-        coordinator = payload.coordinator,
-        coordEpoch = payload.coordEpoch,
-    }
+    local bucket = self:_AnnouncerBucket(sender, payload.profileId)
+    local count, oldest = 0, nil
+    for i = 1, #queued do
+        if queued[i].bucket == bucket and queued[i].ending == ending then
+            count = count + 1
+            oldest = oldest or queued[i]
+        end
+    end
+    if count >= (ending and MAX_QUEUED_END or MAX_QUEUED_AUTHORITY) then
+        if not ending then
+            if SF.Debug then
+                SF.Debug:Verbose("SYNC", "Dropping %s from %s: too many announcements are waiting",
+                    tostring(msgType), tostring(sender))
+            end
+            return true
+        end
+        jobs.Remove(oldest.call)
+        Unqueue(queued, oldest)
+    end
+
     local entry = {
         msgType = msgType,
         handle = handle,
-        named = named,
-        -- What the session would be after this applies. An end resets it.
-        authority = ending and { active = false } or {
-            active = true,
-            sessionId = named.sessionId,
-            profileId = named.profileId,
-            coordinator = named.coordinator,
-            coordEpoch = named.coordEpoch,
+        bucket = bucket,
+        ending = ending,
+        safeMode = mode,
+        named = {
+            sessionId = payload.sessionId,
+            profileId = payload.profileId,
+            coordinator = payload.coordinator,
+            coordEpoch = payload.coordEpoch,
         },
     }
-    queued[#queued + 1] = entry
-    local function apply()
-        for i = 1, #queued do
-            if queued[i] == entry then
-                table.remove(queued, i)
-                break
-            end
-        end
+    -- What the session would be after this applies. An end resets it, and a
+    -- safe mode change leaves it alone.
+    if ending then
+        entry.authority = { active = false }
+    elseif not modeOnly then
+        entry.authority = {
+            active = true,
+            sessionId = payload.sessionId,
+            profileId = payload.profileId,
+            coordinator = payload.coordinator,
+            coordEpoch = payload.coordEpoch,
+        }
+    end
+    entry.call = function()
+        Unqueue(queued, entry)
         entry.handle()
         self:_NotifyImportState()
     end
-    -- A full queue finishes everything first, so this then runs in order.
-    if not jobs.Defer(jobs.TailKey(), apply) then
-        apply()
+    queued[#queued + 1] = entry
+    if not jobs.DeferBounded(jobs.TailKey(), entry.call) then
+        entry.call()
     end
+    return true
+end
+
+-- Function Hold a loot-mode change from a sender who may prove to be the owner
+-- once the profile is built. Its handler decides then. These never finish the
+-- import, and each sender has few places, the newest kept.
+-- @return boolean True when the message was held
+function Sync:_HoldOwnerCandidate(sender, payload, handle, key)
+    local jobs = SF.LootJobs
+    local log = payload.log
+    local types = SF.LootLogEventTypes or {}
+    if type(log) ~= "table" or log._eventType ~= types.LOOT_MODE_CHANGE then return false end
+    if not (SF.LootLog and SF.LootLog.ValidateTable
+        and SF.LootLog.ValidateTable(log, { allowUnknownEventType = false }))
+    then
+        return false
+    end
+    if not UnderAny(self, function(authority) return self:ValidateSessionPayload(payload, authority) end) then
+        return false
+    end
+
+    local bucket = self:_NormalizeNameRealmForCompare(sender)
+    if not bucket then return false end
+    self._ownerCandidates = self._ownerCandidates or {}
+    local mine = self._ownerCandidates[bucket]
+    -- The roster check is costly; a sender with changes held has passed it.
+    if not (mine and mine[1]) then
+        if not self:IsRequesterInGroup(sender) then return false end
+        mine = {}
+        self._ownerCandidates[bucket] = mine
+    end
+    if #mine >= MAX_OWNER_CANDIDATES then
+        jobs.Remove(table.remove(mine, 1))
+    end
+    local call
+    call = function()
+        for i = 1, #mine do
+            if mine[i] == call then
+                table.remove(mine, i)
+                break
+            end
+        end
+        handle()
+    end
+    if not jobs.DeferBounded(key, call) then return false end
+    mine[#mine + 1] = call
     return true
 end
 
@@ -260,6 +444,12 @@ function Sync:_NoteWaitingAdminGrant(profileId, log)
     local eventType = log._eventType or log.eventType
     local types = SF.LootLogEventTypes or {}
     if type(data) ~= "table" or type(data.member) ~= "string" then return end
+    -- A log the handler cannot read grants nothing.
+    if not (SF.LootLog and SF.LootLog.ValidateTable
+        and SF.LootLog.ValidateTable(log, { allowUnknownEventType = false }))
+    then
+        return
+    end
     if eventType == types.ADMIN_ADDED
         or (eventType == types.ROLE_CHANGE and SF.MemberRoles and data.newRole == SF.MemberRoles.ADMIN)
     then
@@ -292,13 +482,19 @@ function Sync:_HoldForProfileImport(sender, msgType, payload, handle)
     if not behindAuthority and not jobs.IsPending(key) then
         return false
     end
+    if behindAuthority then
+        key = jobs.TailKey()
+    end
     if not UnderAny(self, function(authority)
             return self:_MayWaitForProfile(sender, msgType, payload, authority)
         end)
     then
+        if msgType == self.MSG.NEW_LOG and self:_HoldOwnerCandidate(sender, payload, handle, key) then
+            return true
+        end
         -- Its handler rejects it now. A snapshot must not start a second or a
         -- blocking import meanwhile.
-        return msgType == self.MSG.PROFILE_SNAPSHOT and jobs.HasJob(key)
+        return msgType == self.MSG.PROFILE_SNAPSHOT and jobs.HasJob(JobKey(profileId))
     end
 
     local import = imports[profileId]
@@ -310,9 +506,6 @@ function Sync:_HoldForProfileImport(sender, msgType, payload, handle)
     end
     if msgType == self.MSG.NEW_LOG then
         self:_NoteWaitingAdminGrant(profileId, payload.log)
-    end
-    if behindAuthority then
-        key = jobs.TailKey()
     end
     return jobs.Defer(key, handle)
 end
@@ -353,6 +546,7 @@ function Sync:_ImportNewProfileInBackground(sender, payload)
         sender = sender,
         requestId = payload.requestId,
         activeAtStart = SF.lootHelperDB.activeProfileId,
+        selectionAtStart = SF.profileSelectionSerial or 0,
     }
     self._profileImports[profileId] = import
 
@@ -427,8 +621,10 @@ function Sync:_ImportNewProfileInBackground(sender, payload)
             return
         end
 
-        -- A profile the player picked while this ran stays selected.
+        -- Any choice the player made while this ran stands, even one that
+        -- returned to the same profile.
         local activate = SF.lootHelperDB.activeProfileId == import.activeAtStart
+            and (SF.profileSelectionSerial or 0) == import.selectionAtStart
         self:_CompleteProfileSnapshot(sender, payload, profile, {
             isNew = true,
             rebuilt = true,

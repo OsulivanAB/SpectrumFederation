@@ -1065,4 +1065,661 @@ for _, ending in ipairs({ "failure", "end", "reset" }) do
     NoErrors(w, label)
 end
 
+------------------------------------------------------------------------------
+-- Loot-mode changes from a linked owner who is not an admin
+------------------------------------------------------------------------------
+local REWARD, POINTS = "reward_pot", "point_based"
+
+local function HeldCandidates(peer)
+    local most, total = 0, 0
+    for _, list in pairs(peer.Sync._ownerCandidates or {}) do
+        most = math.max(most, #list)
+        total = total + #list
+    end
+    return most, total
+end
+
+local forgedCount = 0
+-- A copy of a real NEW_LOG payload with its own identity, as anyone could send.
+local function Forge(payload, author, mode)
+    forgedCount = forgedCount + 1
+    local copy = H.Copy(payload)
+    local log = copy.log
+    log._author = author
+    log._counter = 1000 + forgedCount
+    log._id = author .. ":" .. log._counter
+    log._timestamp = log._timestamp + forgedCount
+    log._fingerprint = nil
+    if mode then log._data = { oldMode = log._data.oldMode, newMode = mode } end
+    return copy
+end
+
+local function HasLog(peer, id)
+    local profile = peer:Profile()
+    for _, log in ipairs(profile and profile._lootLogs or {}) do
+        if log:GetID() == id then return true end
+    end
+    return false
+end
+
+-- Joiner b is importing; d plays a character linked to the owner whose admin
+-- grant was removed. prepare(a) changes the profile before the session.
+local function OwnerAltRaid(linkFirst)
+    local w = H.NewWorld()
+    local a, b, d = w:Peer(COORD), w:Peer(JOINER), w:Peer(CONTROL)
+    w:Peer(FILLER)
+    w:Peer(WINNER)
+    local jobs = Sliced(b)
+    a:CreateProfile("Raid", MEMBERS, { JOINER })
+    History(w, a, 24)
+    if linkFirst then
+        assert(a:Profile():LinkCharacters(COORD, CONTROL, { skipPermission = true }))
+        assert(a:Profile():RemoveAdminMemberId(CONTROL))
+    end
+    for _, peer in ipairs({ a, b, d }) do
+        peer.profileId = a.profileId
+        peer.Sync:Enable()
+    end
+    StartJoin(w, a)
+    assert(jobs.HasJob("profile:" .. a.profileId) and d:Profile(), "importing, and the alt has the profile")
+    -- No catch-up for b: what it keeps is what was held.
+    w.drop = function(message, peer) return peer == b and message.msgType == "AUTH_LOGS" end
+    return w, a, b, d, jobs
+end
+
+local function AdminOf(peer, id)
+    return peer.Sync:IsSenderAuthorized(peer.profileId, id)
+end
+
+do
+    local w, a, b, d, jobs = OwnerAltRaid(true)
+    check(not AdminOf(a, CONTROL) and a:Profile():IsEffectiveOwner(CONTROL), "owner alt: linked, not an admin")
+    check(d:Profile():IsEffectiveOwner(CONTROL), "owner alt: its own client agrees")
+
+    w.now = w.now + 1
+    assert(d:Profile():SetLootMode(REWARD))
+    w:Run(2)
+    local real = Sent(w, CONTROL, "NEW_LOG")
+    equal(#real, 1, "owner alt: one change was sent")
+    check(jobs.HasJob("profile:" .. a.profileId), "owner alt: still importing")
+
+    -- An unlinked member, and the alt using an event owners have no right to.
+    local unlinked = Forge(real[1].payload, FILLER, POINTS)
+    b.Sync:OnBulkMessage(FILLER, "NEW_LOG", unlinked, "RAID")
+    local points
+    for _, log in ipairs(a:Profile()._lootLogs) do
+        if log:GetEventType() == "POINT_CHANGE" then points = log:ToTable() end
+    end
+    local award = Forge({ sessionId = real[1].payload.sessionId, profileId = a.profileId, log = points }, CONTROL)
+    b.Sync:OnBulkMessage(CONTROL, "NEW_LOG", award, "RAID")
+
+    -- Forged and malformed candidates, from members and from outside the group.
+    local ids = {}
+    for i = 1, 700 do
+        for _, sender in ipairs({ FILLER, WINNER, "Stranger-Garona" }) do
+            local forged = Forge(real[1].payload, sender, POINTS)
+            b.Sync:OnBulkMessage(sender, "NEW_LOG", forged, "RAID")
+            ids[#ids + 1] = forged.log._id
+        end
+        local bad = Forge(real[1].payload, WINNER, POINTS)
+        if i % 3 == 0 then bad.log = nil
+        elseif i % 3 == 1 then bad.log._id = nil
+        else bad.sessionId = "SES:other" end
+        b.Sync:OnBulkMessage(WINNER, "NEW_LOG", bad, "RAID")
+    end
+    check(jobs.HasJob("profile:" .. a.profileId), "owner alt: a flood does not finish the import")
+    local most, total = HeldCandidates(b)
+    check(most <= 8 and total <= 32, "owner alt: few places per sender (" .. most .. ", " .. total .. ")")
+    for sender in pairs(b.Sync._ownerCandidates or {}) do
+        check(not sender:lower():find("stranger"), "owner alt: nothing kept from outside the group")
+    end
+    check(total > 8, "owner alt: members' candidates are held")
+
+    Drain(w, b)
+    check(HasLog(b, real[1].payload.log._id), "owner alt: the owner's change applied")
+    equal(b:Profile()._lootMode, REWARD, "owner alt: the loot mode follows it")
+    check(not HasLog(b, unlinked.log._id), "owner alt: an unlinked sender is refused")
+    check(not HasLog(b, award.log._id), "owner alt: the alt cannot write other events")
+    local applied = 0
+    for _, id in ipairs(ids) do if HasLog(b, id) then applied = applied + 1 end end
+    equal(applied, 0, "owner alt: no forged change applied")
+    equal(select(2, HeldCandidates(b)), 0, "owner alt: nothing is left held")
+    check(not jobs.IsPending("profile:" .. a.profileId), "owner alt: the lane is idle")
+    NoErrors(w, "owner alt")
+end
+
+-- Many changes during one import: the newest are kept.
+do
+    local w, a, b, d = OwnerAltRaid(true)
+    for i = 1, 13 do
+        w.now = w.now + 1
+        assert(d:Profile():SetLootMode(i % 2 == 1 and REWARD or POINTS))
+        w:Run(1)
+    end
+    Drain(w, b)
+    equal(b:Profile()._lootMode, REWARD, "many changes: the last one stands")
+    NoErrors(w, "many changes")
+end
+
+-- Linking and unlinking during the import keep their place in the order.
+do
+    local w, a, b, d, jobs = OwnerAltRaid(false)
+    w.now = w.now + 1
+    assert(a:Profile():LinkCharacters(COORD, CONTROL))
+    w:Run(2)
+    w.now = w.now + 1
+    assert(a:Profile():RemoveAdminMemberId(CONTROL))
+    w:Run(2)
+    w.now = w.now + 1
+    assert(d:Profile():SetLootMode(REWARD))
+    w:Run(2)
+    local real = Sent(w, CONTROL, "NEW_LOG")
+    local linked = real[#real].payload
+    w.now = w.now + 1
+    assert(a:Profile():UnlinkCharacter(CONTROL))
+    w:Run(2)
+    local after = Forge(linked, CONTROL, POINTS)
+    b.Sync:OnBulkMessage(CONTROL, "NEW_LOG", after, "RAID")
+    check(jobs.HasJob("profile:" .. a.profileId), "link order: still importing")
+    Drain(w, b)
+    check(HasLog(b, linked.log._id), "link order: a change after the link applied")
+    check(not HasLog(b, after.log._id), "link order: a change after the unlink is refused")
+    equal(b:Profile()._lootMode, REWARD, "link order: the mode is the owner's")
+    NoErrors(w, "link order")
+end
+
+-- Held candidates alone never force the import, even when b leaves.
+do
+    local w, a, b, d, jobs = OwnerAltRaid(true)
+    w.now = w.now + 1
+    assert(d:Profile():SetLootMode(REWARD))
+    w:Run(2)
+    check(jobs.HasWaiting(), "leave: a change is held")
+    b.Sync:Disable()
+    check(jobs.HasJob("profile:" .. a.profileId), "leave: it does not finish the import")
+    Drain(w, b)
+    check(b:Profile() ~= nil and not b.Sync.state.active, "leave: the profile is kept and the session stays left")
+    NoErrors(w, "leave")
+end
+
+-- A grant the handler cannot read admits nobody.
+do
+    local w, a, b, jobs = Raid()
+    StartJoin(w, a)
+    local sid, pid = b.Sync.state.sessionId, a.profileId
+    b.Sync:OnBulkMessage(a.id, "NEW_LOG", { sessionId = sid, profileId = pid,
+        log = { _eventType = "ADMIN_ADDED", _data = { member = WINNER } } }, "RAID")
+    w.now = w.now + 1
+    assert(a:Profile():getMemberByID(WINNER):IncrementPoints({ profile = a:Profile() }))
+    w:Run(2)
+    local template = Sent(w, COORD, "NEW_LOG")
+    for _ = 1, 600 do
+        b.Sync:OnBulkMessage(WINNER, "NEW_LOG", Forge(template[#template].payload, WINNER), "RAID")
+    end
+    check(jobs.HasJob("profile:" .. pid), "bad grant: a flood from the named member does not finish the import")
+    Drain(w, b)
+    NoErrors(w, "bad grant")
+end
+
+------------------------------------------------------------------------------
+-- Safe mode applies to held bulk messages in arrival order
+------------------------------------------------------------------------------
+-- c is an admin whose log messages are captured and delivered by hand.
+local function CapturedLogs(count)
+    local w, a, b, jobs, c = Raid({ control = true })
+    StartJoin(w, a)
+    assert(jobs.HasJob("profile:" .. a.profileId) and c:Profile(), "importing")
+    w.drop = function(message, peer)
+        return peer == b and (message.msgType == "AUTH_LOGS"
+            or (message.msgType == "NEW_LOG" and message.from == CONTROL))
+    end
+    for i = 1, count do
+        w.now = w.now + 1
+        assert(c:Profile():getMemberByID(MEMBERS[(i % #MEMBERS) + 1]):IncrementPoints({ profile = c:Profile() }))
+    end
+    w:Run(2)
+    local logs = Sent(w, CONTROL, "NEW_LOG")
+    assert(#logs >= count, "captured")
+    local drops = { n = 0 }
+    local inc = b.Sync._MInc
+    b.Sync._MInc = function(self, key, n)
+        if key == "sync.msg.drop.safe_mode.total" then drops.n = drops.n + (n or 1) end
+        return inc(self, key, n)
+    end
+    local function Send(i)
+        b.Sync:OnBulkMessage(c.id, "NEW_LOG", H.Copy(logs[i].payload), "RAID")
+    end
+    local function Applied(i) return HasLog(b, logs[i].payload.log._id) end
+    return w, a, b, c, jobs, Send, Applied, drops
+end
+
+do
+    local w, a, b, c, jobs, Send, Applied, drops = CapturedLogs(3)
+    Send(1)
+    assert(a.Sync:SetSessionSafeModeEnabled(true, "test"))
+    w:Run(2)
+    check(not b.Sync:IsSessionSafeModeEnabled(), "safe mode: the change waits its turn")
+    Send(2)
+    assert(a.Sync:SetSessionSafeModeEnabled(false, "test"))
+    w:Run(2)
+    Send(3)
+    check(jobs.HasJob("profile:" .. a.profileId), "safe mode: still importing")
+    Drain(w, b)
+    check(Applied(1), "safe mode: bulk from before it applies")
+    check(not Applied(2), "safe mode: bulk from during it is dropped")
+    check(Applied(3), "safe mode: bulk from after it cleared applies")
+    equal(drops.n, 1, "safe mode: the drop is counted once")
+    check(not b.Sync:IsSessionSafeModeEnabled(), "safe mode: ends cleared")
+    NoErrors(w, "safe mode")
+end
+
+-- Safe mode is on now, but the change that clears it is already queued.
+do
+    local w, a, b, c, jobs, Send, Applied, drops = CapturedLogs(2)
+    assert(a.Sync:SetSessionSafeModeEnabled(true, "test"))
+    w:Run(2)
+    check(b.Sync:IsSessionSafeModeEnabled(), "queued clear: safe mode applied at once")
+    Send(1)
+    assert(a:Profile():SetRaidCheckMinimumItemLevel(615))
+    w:Run(2)
+    assert(a.Sync:SetSessionSafeModeEnabled(false, "test"))
+    w:Run(2)
+    Send(2)
+    Drain(w, b)
+    check(not Applied(1), "queued clear: bulk under safe mode is dropped")
+    check(Applied(2), "queued clear: bulk after the clear applies")
+    equal(drops.n, 1, "queued clear: one drop")
+    NoErrors(w, "queued clear")
+end
+
+-- Heard only through the coordinator's heartbeat.
+do
+    local w, a, b, c, jobs, Send, Applied = CapturedLogs(2)
+    Send(1)
+    local previous = w.drop
+    w.drop = function(message, peer)
+        return previous(message, peer) or (peer == b and message.msgType == "SAFE_MODE_SET")
+    end
+    assert(a.Sync:SetSessionSafeModeEnabled(true, "test"))
+    a.Sync:BroadcastSessionHeartbeat()
+    w:Run(2)
+    Send(2)
+    Drain(w, b)
+    check(b.Sync:IsSessionSafeModeEnabled(), "heartbeat safe mode: applied")
+    check(Applied(1), "heartbeat safe mode: bulk from before it applies")
+    check(not Applied(2), "heartbeat safe mode: bulk from after it is dropped")
+    NoErrors(w, "heartbeat safe mode")
+end
+
+-- A successor takes over and enables it, heard through its heartbeats, all
+-- behind what is already held.
+do
+    local w, a, b, c, jobs, Send, Applied = CapturedLogs(3)
+    Send(1)
+    local previous = w.drop
+    w.drop = function(message, peer)
+        return previous(message, peer) or (peer == b and message.msgType == "SAFE_MODE_SET")
+    end
+    Takeover(w, c)
+    w:Run(2)
+    c.Sync:BroadcastSessionHeartbeat()
+    w:Run(2)
+    Send(2)
+    assert(c.Sync:SetSessionSafeModeEnabled(true, "test"))
+    c.Sync:BroadcastSessionHeartbeat()
+    w:Run(2)
+    equal(b.Sync.state.coordinator, a.id, "takeover safe mode: the transition waits")
+    check(jobs.HasJob("profile:" .. a.profileId), "takeover safe mode: still importing")
+    Send(3)
+    Drain(w, b)
+    equal(b.Sync.state.coordinator, c.id, "takeover safe mode: successor applied")
+    check(b.Sync:IsSessionSafeModeEnabled(), "takeover safe mode: enabled")
+    check(Applied(1), "takeover safe mode: bulk from before the takeover applies")
+    check(Applied(2), "takeover safe mode: bulk from before safe mode applies")
+    check(not Applied(3), "takeover safe mode: bulk from after it is dropped")
+    NoErrors(w, "takeover safe mode")
+end
+
+-- The player's own safe mode judges a message as it arrives.
+do
+    local w, a, b, c, jobs, Send, Applied = CapturedLogs(2)
+    Send(1)
+    b.Sync:SetLocalSafeModeEnabled(true, "test")
+    Send(2)
+    Drain(w, b)
+    check(Applied(1), "local safe mode: what had arrived applies")
+    check(not Applied(2), "local safe mode: later bulk is dropped")
+    NoErrors(w, "local safe mode")
+end
+
+------------------------------------------------------------------------------
+-- A choice the player makes during an import stands
+------------------------------------------------------------------------------
+local function Chooser()
+    local w, a, b, jobs = Raid()
+    LoadInto(b, "SpectrumFederation/modules/Settings/Store.lua")
+    local store = b.SF.SettingsStore
+    local mine, other = b.SF.LootProfile.new("Mine"), b.SF.LootProfile.new("Other")
+    for _, profile in ipairs({ mine, other }) do
+        b.SF.lootHelperDB.profiles[profile:GetProfileId()] = profile
+    end
+    assert(store:SetActiveLootHelperProfileId(mine:GetProfileId()))
+    StartJoin(w, a)
+    assert(jobs.HasJob("profile:" .. a.profileId), "importing")
+    local function Choose(profile)
+        assert(store:SetActiveLootHelperProfileId(profile and profile:GetProfileId() or nil))
+    end
+    return w, a, b, Choose, mine:GetProfileId(), mine, other
+end
+
+for label, choose in pairs({
+    ["A, B, A"] = function(Choose, mine, other) Choose(other) Choose(mine) end,
+    ["A again"] = function(Choose, mine) Choose(mine) end,
+    ["A, none, A"] = function(Choose, mine) Choose(nil) Choose(mine) end,
+}) do
+    local w, a, b, Choose, mineId, mine, other = Chooser()
+    choose(Choose, mine, other)
+    Drain(w, b)
+    check(b:Profile() ~= nil, label .. ": the session profile is stored")
+    equal(b.SF.lootHelperDB.activeProfileId, mineId, label .. ": the player's choice stays")
+    NoErrors(w, label)
+end
+
+-- The choice also stands when the import is finished at once or cancelled.
+do
+    local w, a, b, Choose, mineId, mine, other = Chooser()
+    w.now = w.now + 1
+    assert(a:Profile():getMemberByID(WINNER):IncrementPoints({ profile = a:Profile() }))
+    w:Run(2)
+    Choose(other) Choose(mine)
+    b.Sync:_ResetSessionState("test")
+    check(b.SF.lootHelperDB.profiles[a.profileId] ~= nil, "choice then leave: the import is finished")
+    equal(b.SF.lootHelperDB.activeProfileId, mineId, "choice then leave: the choice stays")
+    Drain(w, b)
+    equal(b.SF.lootHelperDB.activeProfileId, mineId, "choice then leave: and afterwards")
+    NoErrors(w, "choice then leave")
+end
+do
+    local w, a, b, Choose, mineId, mine, other = Chooser()
+    Choose(other) Choose(mine)
+    b.SF:ResetAllLootHelperSettings()
+    Drain(w, b)
+    equal(b.SF.lootHelperDB.activeProfileId, nil, "choice then reset: nothing is selected")
+    equal(next(b.SF.lootHelperDB.profiles), nil, "choice then reset: nothing comes back")
+    NoErrors(w, "choice then reset")
+end
+do
+    local w, a, b, Choose, mineId, mine, other = Chooser()
+    local publish, calls = b.Sync._CompleteProfileSnapshot, 0
+    b.Sync._CompleteProfileSnapshot = function(...)
+        calls = calls + 1
+        if calls == 1 then error("simulated publish failure") end
+        return publish(...)
+    end
+    Choose(other) Choose(mine)
+    Drain(w, b)
+    equal(b.SF.lootHelperDB.activeProfileId, mineId, "choice then failure: the choice stays")
+    w.errors = {}
+end
+
+-- Choosing no profile is a choice too.
+do
+    local w, a, b, jobs = Raid()
+    LoadInto(b, "SpectrumFederation/modules/Settings/Store.lua")
+    StartJoin(w, a)
+    assert(jobs.HasJob("profile:" .. a.profileId) and b.SF.lootHelperDB.activeProfileId == nil, "importing, none chosen")
+    assert(b.SF.SettingsStore:SetActiveLootHelperProfileId(nil))
+    Drain(w, b)
+    equal(b.SF.lootHelperDB.activeProfileId, nil, "none chosen: it stays that way")
+    NoErrors(w, "none chosen")
+end
+
+-- Sync selecting the same profile again is not the player choosing.
+do
+    local w, a, b, _, mineId = Chooser()
+    b.Sync:RebuildProfile(mineId, "test")
+    Drain(w, b)
+    equal(b.SF.lootHelperDB.activeProfileId, a.profileId, "no choice: the session profile is selected")
+    NoErrors(w, "no choice")
+end
+
+-- Two imports queued together: the second still follows when nobody chose,
+-- and neither takes over after a choice.
+for _, chooses in ipairs({ false, true }) do
+    local label = "two imports" .. (chooses and " with a choice" or "")
+    local w, a, b, Choose, mineId, mine, other = Chooser()
+    local first = a.profileId
+    assert(a.Sync:EndSession("test", true))
+    w:Run(3)
+    a:CreateProfile("Second", MEMBERS, { JOINER, CONTROL })
+    History(w, a, 8)
+    local second = a.profileId
+    assert(a.Sync:StartSession(second))
+    w:Run(15)
+    local jobs = b.SF.LootJobs
+    check(jobs.HasJob("profile:" .. first) and jobs.HasJob("profile:" .. second), label .. ": both are queued")
+    if chooses then Choose(other) Choose(mine) end
+    Drain(w, b)
+    check(b.SF.lootHelperDB.profiles[first] ~= nil and b.SF.lootHelperDB.profiles[second] ~= nil,
+        label .. ": both stored")
+    equal(b.SF.lootHelperDB.activeProfileId, chooses and mineId or second, label .. ": selection")
+    NoErrors(w, label)
+end
+
+------------------------------------------------------------------------------
+-- A session end is not lost behind many accepted changes
+------------------------------------------------------------------------------
+do
+    local w, a, b, jobs, c = Raid({ control = true })
+    StartJoin(w, a)
+    w.now = w.now + 1
+    assert(a:Profile():getMemberByID(WINNER):IncrementPoints({ profile = a:Profile() }))
+    w:Run(2)
+    check(jobs.HasWaiting(), "end: a change is held")
+    -- The raid lead passes back and forth, each change announced for real.
+    local holder = a
+    for i = 1, 5 do
+        local nextHolder = holder == a and c or a
+        Takeover(w, nextHolder)
+        w:Run(2)
+        nextHolder.Sync:BroadcastSessionHeartbeat()
+        assert(nextHolder.Sync:SetSessionSafeModeEnabled(i % 2 == 1, "test"))
+        w:Run(2)
+        holder = nextHolder
+    end
+    assert(holder.Sync:EndSession("test", true))
+    w:Run(3)
+    check(jobs.HasJob("profile:" .. a.profileId), "end: still importing")
+    Drain(w, b)
+    check(not b.Sync.state.active, "end: the session ended")
+    NoErrors(w, "end")
+end
+
+-- One sender announcing without limit keeps few places and cannot crowd out
+-- the coordinator's end.
+for _, forged in ipairs({ "COORD_TAKEOVER", "SES_END" }) do
+    local label = "crowding with " .. forged
+    local w, a, b, jobs = Raid()
+    StartJoin(w, a)
+    w.now = w.now + 1
+    assert(a:Profile():getMemberByID(WINNER):IncrementPoints({ profile = a:Profile() }))
+    w:Run(2)
+    local state = b.Sync.state
+    local sid, pid, epoch = state.sessionId, state.profileId, state.coordEpoch
+    local function P(who, at)
+        return { sessionId = sid, profileId = pid, coordinator = who, coordEpoch = at }
+    end
+    for i = 1, 600 do
+        b.Sync:OnControlMessage(FILLER, forged, P(FILLER, epoch + i), "RAID")
+    end
+    check(#(b.Sync._queuedAuthority or {}) <= 8,
+        label .. ": few places for one sender (" .. #(b.Sync._queuedAuthority or {}) .. ")")
+    check(jobs.HasJob("profile:" .. pid), label .. ": the import is not finished")
+    local changes = 0
+    local takeover = b.Sync.HandleCoordinatorTakeover
+    b.Sync.HandleCoordinatorTakeover = function(self, sender, payload)
+        if sender == a.id then changes = changes + 1 end
+        return takeover(self, sender, payload)
+    end
+    b.Sync:OnControlMessage(a.id, "COORD_TAKEOVER", P(a.id, epoch + 900), "RAID")
+    local ends = 0
+    local handler = b.Sync.HandleSessionEnd
+    b.Sync.HandleSessionEnd = function(self, sender, payload)
+        if sender == a.id then ends = ends + 1 end
+        return handler(self, sender, payload)
+    end
+    b.Sync:OnControlMessage(a.id, "SES_END", P(a.id, epoch + 1000), "RAID")
+    Drain(w, b)
+    equal(changes, 1, label .. ": the coordinator's change is delivered")
+    check(not state.active, label .. ": the session ends")
+    equal(ends, 1, label .. ": the coordinator's end is delivered")
+    NoErrors(w, label)
+end
+
+-- Another sender's queued end does not stand in for the coordinator's.
+do
+    local w, a, b, jobs = Raid()
+    StartJoin(w, a)
+    w.now = w.now + 1
+    assert(a:Profile():getMemberByID(WINNER):IncrementPoints({ profile = a:Profile() }))
+    w:Run(2)
+    local state = b.Sync.state
+    local sid, pid, epoch = state.sessionId, state.profileId, state.coordEpoch
+    local senders = {}
+    local handler = b.Sync.HandleSessionEnd
+    b.Sync.HandleSessionEnd = function(self, sender, payload)
+        senders[#senders + 1] = sender
+        return handler(self, sender, payload)
+    end
+    local function End(who, at)
+        b.Sync:OnControlMessage(who, "SES_END",
+            { sessionId = sid, profileId = pid, coordinator = who, coordEpoch = at }, "RAID")
+    end
+    End(FILLER, epoch + 5)
+    End(a.id, epoch + 1)
+    End(a.id, epoch + 1)
+    check(jobs.HasJob("profile:" .. pid), "second end: still importing")
+    Drain(w, b)
+    equal(table.concat(senders, ","), FILLER .. "," .. a.id, "second end: both are delivered, the repeat once")
+    check(not state.active, "second end: the session ended")
+    NoErrors(w, "second end")
+end
+
+-- Many members who are not admins share one set of places.
+do
+    local w, a, b, jobs = Raid()
+    StartJoin(w, a)
+    w.now = w.now + 1
+    assert(a:Profile():getMemberByID(WINNER):IncrementPoints({ profile = a:Profile() }))
+    w:Run(2)
+    local state = b.Sync.state
+    local sid, pid, epoch = state.sessionId, state.profileId, state.coordEpoch
+    for i = 1, 40 do
+        local who = "Raider" .. i .. "-Garona"
+        for _, msgType in ipairs({ "COORD_TAKEOVER", "SES_END" }) do
+            b.Sync:OnControlMessage(who, msgType,
+                { sessionId = sid, profileId = pid, coordinator = who, coordEpoch = epoch + i }, "RAID")
+        end
+    end
+    check(#(b.Sync._queuedAuthority or {}) <= 10,
+        "many senders: non-admins share their places (" .. #(b.Sync._queuedAuthority or {}) .. ")")
+    check(jobs.HasJob("profile:" .. pid), "many senders: the import is not finished")
+    Drain(w, b)
+    NoErrors(w, "many senders")
+end
+
+-- An end has its own place: the sender's other changes all stay.
+do
+    local w, a, b, jobs = Raid()
+    StartJoin(w, a)
+    w.now = w.now + 1
+    assert(a:Profile():getMemberByID(WINNER):IncrementPoints({ profile = a:Profile() }))
+    w:Run(2)
+    local modes, ends = 0, 0
+    local onMode, onEnd = b.Sync.HandleSafeModeSet, b.Sync.HandleSessionEnd
+    b.Sync.HandleSafeModeSet = function(self, ...) modes = modes + 1 return onMode(self, ...) end
+    b.Sync.HandleSessionEnd = function(self, ...) ends = ends + 1 return onEnd(self, ...) end
+    for i = 1, 3 do
+        assert(a.Sync:SetSessionSafeModeEnabled(i % 2 == 1, "test"))
+        w:Run(2)
+    end
+    assert(a.Sync:EndSession("test", true))
+    w:Run(3)
+    check(jobs.HasJob("profile:" .. a.profileId), "own changes: still importing")
+    Drain(w, b)
+    equal(modes, 3, "own changes: all delivered")
+    equal(ends, 1, "own changes: and the end")
+    check(not b.Sync.state.active, "own changes: the session ended")
+    NoErrors(w, "own changes")
+end
+
+-- A repeat is never moved ahead of what arrived between the two.
+do
+    local w, a, b, c, jobs, Send, Applied = CapturedLogs(3)
+    Send(1)
+    Takeover(w, c)
+    w:Run(2)
+    Send(2)
+    local queued = #(b.Sync._queuedAuthority or {})
+    c.Sync:BroadcastSessionHeartbeat()
+    c.Sync:BroadcastSessionHeartbeat()
+    w:Run(2)
+    check(#(b.Sync._queuedAuthority or {}) <= queued + 1, "repeats: heartbeats do not pile up")
+    Send(3)
+    local seen = {}
+    local handler = b.Sync.HandleNewLog
+    b.Sync.HandleNewLog = function(self, sender, payload)
+        seen[#seen + 1] = self.state.coordinator
+        return handler(self, sender, payload)
+    end
+    Drain(w, b)
+    equal(seen[1], a.id, "repeats: what arrived first runs under the old coordinator")
+    equal(seen[#seen], c.id, "repeats: what arrived later runs under the new one")
+    NoErrors(w, "repeats")
+end
+
+-- A repeat with newer details replaces the queued one only while nothing else
+-- has arrived since.
+do
+    local w, a, b, c, jobs, Send = CapturedLogs(2)
+    Send(1)
+    local state = b.Sync.state
+    local epoch = state.coordEpoch + 1
+    local function Heartbeat(marker)
+        b.Sync:OnControlMessage(a.id, "SES_HEARTBEAT", { sessionId = state.sessionId, profileId = state.profileId,
+            coordinator = a.id, coordEpoch = epoch, marker = marker }, "RAID")
+    end
+    local seen = {}
+    local handler = b.Sync.HandleSessionHeartbeat
+    b.Sync.HandleSessionHeartbeat = function(self, sender, payload)
+        if payload.marker then seen[#seen + 1] = payload.marker end
+        return handler(self, sender, payload)
+    end
+    Heartbeat(1)
+    Heartbeat(2)
+    Send(2)
+    Heartbeat(3)
+    Drain(w, b)
+    equal(table.concat(seen, ","), "2", "repeat details: the last one before the write")
+    NoErrors(w, "repeat details")
+end
+
+-- A local leave drops queued changes from others without finishing for them.
+do
+    local w, a, b, d, jobs = OwnerAltRaid(true)
+    w.now = w.now + 1
+    assert(d:Profile():SetLootMode(REWARD))
+    w:Run(2)
+    local state = b.Sync.state
+    b.Sync:OnControlMessage(a.id, "COORD_TAKEOVER", { sessionId = state.sessionId, profileId = state.profileId,
+        coordinator = a.id, coordEpoch = state.coordEpoch + 5 }, "RAID")
+    check(#(b.Sync._queuedAuthority or {}) == 1, "leave with a change queued: queued")
+    b.Sync:Disable()
+    check(jobs.HasJob("profile:" .. a.profileId), "leave with a change queued: not finished")
+    equal(#(b.Sync._queuedAuthority or {}), 0, "leave with a change queued: forgotten")
+    Drain(w, b)
+    check(not b.Sync.state.active, "leave with a change queued: the session is not rejoined")
+    NoErrors(w, "leave with a change queued")
+end
+
 finish()

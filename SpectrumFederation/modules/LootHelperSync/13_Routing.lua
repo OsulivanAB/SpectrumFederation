@@ -84,6 +84,20 @@ function Sync:OnControlMessage(sender, msgType, payload, distribution)
     return r1, r2
 end
 
+-- Function True when safe mode rejects a BULK message as it arrives. Session
+-- safe mode that a queued announcement will clear does not: the message then
+-- waits, and is checked again at its turn.
+-- @return boolean
+function Sync:_SafeModeDropsOnArrival()
+    if not self:IsSafeModeEnabled() then return false end
+    local queued = self._queuedAuthority
+    if queued and queued[1] and not self:IsLocalSafeModeEnabled() then
+        local _, enabled = self:_QueuedSessionState()
+        return enabled
+    end
+    return true
+end
+
 -- Function Route an incoming BULK message to the appropriate handler.
 -- @param sender string "Name-Realm" of sender
 -- @param msgType string Message type (from Sync.MSG)
@@ -112,20 +126,26 @@ function Sync:OnBulkMessage(sender, msgType, payload, distribution)
         self:_NoteCoordinatorTransportActivity(sender)
     end
 
-    if self:IsSafeModeEnabled() then
+    local function dropForSafeMode(enabled)
+        if not enabled then return false end
         if SF.Debug then
             SF.Debug:Verbose("SYNC", "Safe mode: dropping BULK %s from %s", tostring(msgType), tostring(sender))
         end
         self:_MInc("sync.msg.drop.safe_mode.total", 1)
         self:_MInc("sync.msg.drop.safe_mode.type." .. tostring(msgType or "UNKNOWN"), 1)
         self:_MInc("sync.msg.drop.safe_mode.prefixKey.BULK", 1)
-        return
+        return true
     end
+
+    if dropForSafeMode(self:_SafeModeDropsOnArrival()) then return end
 
     local t0 = debugprofilestop and debugprofilestop() or nil
 
     local r1, r2
     local function dispatch()
+        -- A held message is checked again at its turn: session safe mode may
+        -- have come on ahead of it.
+        if dropForSafeMode(self.IsSessionSafeModeEnabled and self:IsSessionSafeModeEnabled()) then return end
         if msgType == self.MSG.AUTH_LOGS then return self:HandleAuthLogs(sender, payload) end
         if msgType == self.MSG.PROFILE_SNAPSHOT then return self:HandleProfileSnapshot(sender, payload) end
         if msgType == self.MSG.NEW_LOG then return self:HandleNewLog(sender, payload) end

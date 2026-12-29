@@ -2199,7 +2199,7 @@ function Sync:_AfterProfileRebuild(profileId, reason)
         and type(SF.SetActiveProfileById) == "function"
     then
         pcall(function()
-            SF:SetActiveProfileById(profileId)
+            SF:SetActiveProfileById(profileId, true)
         end)
     end
 

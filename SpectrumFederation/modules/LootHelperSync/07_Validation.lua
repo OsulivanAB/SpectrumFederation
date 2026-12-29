@@ -2648,6 +2648,23 @@ function Sync:_AuthorityEpochOk(msgType, sender, payload, authority)
     return true
 end
 
+-- Function True when a SAFE_MODE_SET comes from the coordinator it names, for
+-- this session and at an acceptable epoch. Its handler and the import queue
+-- share this check.
+-- @param sender string "Name-Realm"
+-- @param payload table
+-- @param authority table|nil Defaults to self.state
+-- @return boolean
+function Sync:_SafeModeSetOk(sender, payload, authority)
+    authority = authority or self.state
+    if type(payload) ~= "table" then return false end
+    if not self:ValidateSessionPayload(payload, authority) then return false end
+    if type(payload.coordinator) ~= "string" or payload.coordinator == "" then return false end
+    if type(payload.coordEpoch) ~= "number" then return false end
+    if not self:_SamePlayer(sender, payload.coordinator) then return false end
+    return self:IsControlMessageAllowed(payload, sender, authority)
+end
+
 -- Function True when a session message comes from this authority's coordinator
 -- at its epoch. RC config and item level policy share it with the import queue.
 -- @param sender string "Name-Realm"

@@ -596,6 +596,9 @@ function Store:SetActiveLootHelperProfileId(profileId)
 			SF.lootHelperDB.activeProfileId = nil
 			SF.lootHelperDB.activeProfile = nil
 		end
+		if SF.NoteProfileSelection then
+			SF:NoteProfileSelection()
+		end
 		return true
 	end
 

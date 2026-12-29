@@ -279,6 +279,31 @@ function Jobs.IsPending(key)
     return false
 end
 
+-- True while a held call is running.
+function Jobs.IsReplaying()
+    return replaying ~= nil
+end
+
+-- True when this held call is the last thing queued.
+function Jobs.IsLast(call)
+    return tail >= head and queue[tail].call == call
+end
+
+-- Drop one held call that has not run.
+function Jobs.Remove(call)
+    for i = head, tail do
+        if queue[i] and queue[i].call == call then
+            for j = i, tail - 1 do
+                queue[j] = queue[j + 1]
+            end
+            queue[tail] = nil
+            tail = tail - 1
+            return true
+        end
+    end
+    return false
+end
+
 -- Complete every queued item up to the last one for this key, in order, now.
 -- For callers that cannot wait: it blocks for the remaining work.
 function Jobs.Finish(key)
@@ -325,7 +350,7 @@ function Jobs.TailKey()
 end
 
 -- Finish every job that has calls held behind it. Used before a change that
--- those calls must be applied ahead of.
+-- those calls must be applied ahead of. Bounded calls alone force nothing.
 function Jobs.FinishWaiting()
     -- A held call already runs at its place in the queue; what follows it
     -- must wait its turn.
@@ -335,7 +360,7 @@ function Jobs.FinishWaiting()
     local keys = {}
     for i = head, tail do
         local item = queue[i]
-        if item and not item.run then
+        if item and not item.run and not item.bounded then
             keys[item.key] = true
         end
     end
@@ -353,7 +378,7 @@ function Jobs.Defer(key, call)
     local waiting = 0
     for i = head, tail do
         local item = queue[i]
-        if item and item.key == key and not item.run then
+        if item and item.key == key and not item.run and not item.bounded then
             waiting = waiting + 1
         end
     end
@@ -362,6 +387,17 @@ function Jobs.Defer(key, call)
         return false
     end
     Push({ key = key, call = call })
+    Schedule()
+    return true
+end
+
+-- Like Defer for calls whose number the caller limits. They do not count
+-- toward MAX_WAITING and never finish a job on their own.
+function Jobs.DeferBounded(key, call)
+    if replaying == key or not Jobs.IsPending(key) then
+        return false
+    end
+    Push({ key = key, call = call, bounded = true })
     Schedule()
     return true
 end

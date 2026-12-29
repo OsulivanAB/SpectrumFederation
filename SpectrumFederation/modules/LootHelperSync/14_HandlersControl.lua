@@ -1295,22 +1295,11 @@ end
 -- @param payload table {sessionId, profileId, coordinator, coordEpoch, safeMode={enabled, setBy, reason}}
 -- @return nil
 function Sync:HandleSafeModeSet(sender, payload)
-    if type(payload) ~= "table" then return end
-
-    local ok = self:ValidateSessionPayload(payload)
-    if not ok then return end
-    
-    if type(payload.coordinator) ~= "string" or payload.coordinator == "" then return end
-    if type(payload.coordEpoch) ~= "number" then return end
-
-    -- Anti-spoof: must come from coordinator
-    if not self:_SamePlayer(sender, payload.coordinator) then return end
+    -- Session, anti-spoof (must come from the coordinator) and epoch gating
+    if not self:_SafeModeSetOk(sender, payload) then return end
     if self._IgnoreRevokedCoordinatorControl and self:_IgnoreRevokedCoordinatorControl(sender, payload.coordinator) then
         return
     end
-
-    -- Epoch gating
-    if not self:IsControlMessageAllowed(payload, sender) then return end
 
     local safeModeChanged = self:_ApplySessionSafeModeFromPayload(payload.safeMode, "SAFE_MODE_SET")
 

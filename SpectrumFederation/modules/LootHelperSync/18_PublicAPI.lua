@@ -899,6 +899,10 @@ function Sync:_ResetSessionState(reason)
     -- from others that change the session wait in the same queue instead.
     if SF.LootJobs then
         SF.LootJobs.FinishWaiting()
+        -- A local end or leave replaces changes from others still queued.
+        if self._DiscardQueuedAuthority and not SF.LootJobs.IsReplaying() then
+            self:_DiscardQueuedAuthority()
+        end
     end
 
     local earlyPrep = SF.RaidEquipment and SF.RaidEquipment.EarlyPreparation
