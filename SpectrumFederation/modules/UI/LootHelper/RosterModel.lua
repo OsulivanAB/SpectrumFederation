@@ -169,7 +169,7 @@ local function CountBisSlots(profile, memberId)
 	local possible = (Bis and Bis.SLOTS and #Bis.SLOTS) or 16
 	local used = 0
 	if profile and Bis and Bis.LiveOccupancyFromProjection then
-		local projection = profile.GetIdentityProjection and profile:GetIdentityProjection() or nil
+		local projection = profile.GetSlotProjection and profile:GetSlotProjection() or nil
 		local occupancy = Bis.LiveOccupancyFromProjection(projection, memberId)
 		if Bis.SLOTS then
 			for i = 1, #Bis.SLOTS do

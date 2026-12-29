@@ -361,7 +361,7 @@ end
 -- all in one second. Bravo writes a counted row first; Aaron has seen it and
 -- Anna has not. The master looter is Amy. Replay makes Aaron's outcome wait for
 -- Bravo's row, so Anna's takes the slot.
-local function Race(eventType, data)
+local function Race(eventType, data, annaSetting)
     local winner = "Cara-Garona"
     local function Peer(name, source)
         local world = H.NewWorld()
@@ -396,6 +396,13 @@ local function Race(eventType, data)
     end
     local rows = { P = counted:ToTable() }
     rows.S1, rows.OA = Record(wa, aaron, 1)
+    if annaSetting then
+        wn.now = second
+        local log = assert(anna.SF.LootLog.new("SAFEMODE_CHANGE", { enabled = true },
+            { profile = anna:Profile(), skipPermission = true }))
+        assert(anna:Profile():AddLootLog(log, { skipPermission = true, skipBroadcast = true }))
+        rows.Q = log:ToTable()
+    end
     rows.S2, rows.OB = Record(wn, anna, 2)
 
     local _, receiver = Peer("Echo-Garona", base)
@@ -431,7 +438,7 @@ for _, case in ipairs({
     equal(HeadHolder(receiver), rows.OB._id, label .. " race: the replay winner holds the slot")
 
     -- The counted row arrives after the outcome that saw it. It sorts last but
-    -- does not replay last, so the order must not be taken as complete.
+    -- does not replay last, so the cached order must not be trusted.
     receiver, rows = Race(eventType, data)
     for _, name in ipairs({ "S1", "OA", "S2", "OB", "P" }) do
         Insert(receiver, rows[name])
@@ -439,6 +446,18 @@ for _, case in ipairs({
     receiver:Profile():HiddenLootLogIds()
     check(MatchesReplay(receiver), label .. " late: reading the winners replays")
     equal(HeadHolder(receiver), rows.OB._id, label .. " late: the replay winner holds the slot")
+end
+
+do -- A row the projection ignores arrives out of order. Kept at the end of the
+    -- order, it would let Anna's outcome be appended where replay does not put it.
+    local receiver, rows = Race("ATTENDANCE_CHANGE", { member = "Dane-Garona", change = "INCREMENT" }, true)
+    local exact = true
+    for _, name in ipairs({ "S1", "S2", "P", "OA", "Q", "OB" }) do
+        Insert(receiver, rows[name])
+        exact = exact and MatchesReplay(receiver)
+    end
+    check(exact, "late setting row: every step equals a full replay")
+    equal(HeadHolder(receiver), rows.OB._id, "late setting row: the replay winner holds the slot")
 end
 
 do -- A burst of counted rows in one second stays on the fast path.
@@ -471,11 +490,261 @@ do -- Ten live awards with an attendance change after each.
         assert(a:Profile():AddLootLog(log, { skipPermission = true, skipBroadcast = true }))
         Insert(b, log:ToTable())
         w:Run(5)
+        -- The reads a roster, gear board or loot log refresh makes.
+        b:Profile():GetIdentityBisSlots(TEN[i])
+        b:Profile():HiddenLootLogIds()
         exact = exact and MatchesReplay(b)
     end
     equal(#b:Rows("BIS_OUTCOME"), 10, "attendance between awards: every outcome arrived")
     equal(b.replays, 0, "attendance between awards: no full replay")
     check(exact, "attendance between awards: state equals a full replay")
+end
+
+-- Cara is a Holy Paladin: a two-hander takes both weapon slots, a one-hander
+-- takes one and leaves the off-hand for a shield. Aaron has seen Bravo's row
+-- and awards a two-hander; Anna has not and awards a one-hander in the same
+-- second. Replay makes Aaron's wait, so Anna's is assigned and the off-hand
+-- stays free. Bravo's clock is skew seconds ahead of everyone else's.
+local TWOHAND, ONEHAND, SHIELD = 51000, 52000, 53000
+local CARA = "Cara-Garona"
+
+local function ArmedPeer(name, from)
+    local world = H.NewWorld()
+    local peer = world:Peer(name)
+    local plain = peer.env.GetItemInfoInstant
+    peer.env.GetItemInfoInstant = function(item)
+        local id = tonumber(item) or tonumber(tostring(item):match("item:(%d+)")) or 0
+        if id >= SHIELD and id < SHIELD + 1000 then return id, "Armor", "Shields", "INVTYPE_SHIELD", 0, 4, 6 end
+        if id >= ONEHAND and id < SHIELD then return id, "Weapon", "Sword", "INVTYPE_WEAPON", 0, 2, 7 end
+        if id >= TWOHAND and id < ONEHAND then return id, "Weapon", "Sword", "INVTYPE_2HWEAPON", 0, 2, 8 end
+        return plain(item)
+    end
+    if from then peer:ImportFrom(from) end
+    return peer, world
+end
+
+local function AddRow(peer, eventType, data, opts)
+    opts = opts or {}
+    opts.profile, opts.skipPermission = peer:Profile(), true
+    if eventType == "SPEC_CHANGE" and not data.preOpAuthorMax then
+        data.preOpAuthorMax = peer.SF.LootHelperIdentity.SnapshotPreOpAuthorMax(peer:Profile())
+    end
+    local log = assert(peer.SF.LootLog.new(eventType, data, opts))
+    assert(peer:Profile():AddLootLog(log, { skipPermission = true, skipBroadcast = true }))
+    return log:ToTable()
+end
+
+local function WeaponAward(peer, historyId, itemId, equipLoc)
+    local history = peer:History(historyId, CARA, itemId, { equipLoc = equipLoc })
+    local ok, err, key = peer:Award("Amy-Garona", CARA, history)
+    assert(ok, tostring(err))
+    return Rows(peer, key)
+end
+
+local function WeaponRace(eventType, data, skew)
+    local owner, ownerWorld = ArmedPeer("Bravo-Garona")
+    owner:CreateProfile("Raid", { "Bravo-Garona", "Aaron-Garona", "Anna-Garona", "Echo-Garona", CARA, "Dane-Garona" },
+        { "Aaron-Garona", "Anna-Garona", "Echo-Garona" })
+    owner:Profile():getMemberByID(CARA).class = "PALADIN"
+    AddRow(owner, "SPEC_CHANGE", { member = CARA, specId = 65, class = "PALADIN", specName = "Holy" })
+    local base = ArmedPeer("Base-Garona", owner)
+    local aaron, aaronWorld = ArmedPeer("Aaron-Garona", owner)
+    local anna, annaWorld = ArmedPeer("Anna-Garona", owner)
+
+    local second = math.floor(ownerWorld.now) + 600
+    local rows = {}
+    ownerWorld.now = second + skew
+    local copy = {}
+    for k, v in pairs(data) do copy[k] = v end
+    rows.P = AddRow(owner, eventType, copy)
+    Insert(aaron, rows.P)
+    aaronWorld.now, annaWorld.now = second, second
+    rows.S1, rows.OA = WeaponAward(aaron, (second - 1) .. "-1", TWOHAND + 1, "INVTYPE_2HWEAPON")
+    rows.S2, rows.OB = WeaponAward(anna, (second - 2) .. "-2", ONEHAND + 2, "INVTYPE_WEAPON")
+
+    -- A follower that receives the late row last, live.
+    local function Receiver()
+        local peer, world = ArmedPeer("Echo-Garona", base)
+        world.now = second + 100
+        for _, name in ipairs({ "S1", "OA", "S2", "OB", "P" }) do Insert(peer, rows[name]) end
+        local Identity = peer.SF.LootHelperIdentity
+        local replay = Identity.Replay
+        peer.replays = 0
+        Identity.Replay = function(...)
+            peer.replays = peer.replays + 1
+            return replay(...)
+        end
+        return peer
+    end
+    return Receiver, rows, second
+end
+
+local function Text(value)
+    local out = {}
+    Serialize(value, out)
+    return table.concat(out)
+end
+
+local function SlotView(peer)
+    local profile = peer:Profile()
+    local slots = profile:GetIdentityBisSlots(CARA)
+    local held = {}
+    for _, slot in ipairs({ "Weapon", "OffHand" }) do
+        held[#held + 1] = slot .. "=" .. tostring(slots[slot].assignmentId)
+    end
+    return {
+        held = table.concat(held, " "),
+        slots = Text(slots),
+        armor = Text(profile:GetIdentityArmor(CARA)),
+        hidden = Text(profile:HiddenLootLogIds()),
+    }
+end
+
+local function NextAward(peer, second)
+    local _, outcome = WeaponAward(peer, (second + 50) .. "-9", SHIELD + 9, "INVTYPE_SHIELD")
+    local data = outcome._data
+    return data.outcome .. " " .. table.concat(data.assignedSlots, ",")
+end
+
+for _, case in ipairs({
+    { label = "attendance, writer clock 6s ahead", skew = 6, eventType = "ATTENDANCE_CHANGE",
+        data = { member = "Dane-Garona", change = "INCREMENT" } },
+    { label = "points, writer clock an hour ahead", skew = 3600, eventType = "POINT_CHANGE",
+        data = { member = "Dane-Garona", change = "INCREMENT" } },
+    { label = "spec change, equal clocks", skew = 0, eventType = "SPEC_CHANGE",
+        data = { member = "Dane-Garona", specId = 72, class = "WARRIOR", specName = "Fury" } },
+}) do
+    local label = case.label
+    local Receiver, rows, second = WeaponRace(case.eventType, case.data, case.skew)
+    local expected = "Weapon=" .. rows.OB._id .. " OffHand=nil"
+
+    local replayed = Receiver()
+    replayed:Profile():ApplyIdentityProjection({ force = true })
+    local truth = SlotView(replayed)
+    equal(truth.held, expected, label .. ": a replay gives the weapon slot to the later writer only")
+
+    local reader = Receiver()
+    local view = SlotView(reader)
+    equal(view.held, expected, label .. ": the gear board shows the replay assignments")
+    equal(view.slots, truth.slots, label .. ": slot cells equal a replay")
+    equal(view.armor, truth.armor, label .. ": armor equals a replay")
+    equal(view.hidden, truth.hidden, label .. ": the listed winners equal a replay")
+    check(MatchesReplay(reader), label .. ": awards and assignments equal a replay")
+    equal(reader.replays, 1, label .. ": the first read replays once")
+    SlotView(reader)
+    reader:Profile():GetGearOverrideCompatibleAwards(CARA, "OffHand")
+    equal(reader.replays, 1, label .. ": repeated reads do not replay again")
+
+    -- The next award with no read in between: its decision is written to history.
+    equal(NextAward(replayed, second), "ASSIGNED OffHand", label .. ": after a replay the shield is assigned")
+    local writer = Receiver()
+    equal(NextAward(writer, second), "ASSIGNED OffHand", label .. ": the next award decides as after a replay")
+    check(MatchesReplay(writer), label .. ": state after the next award equals a replay")
+end
+
+local function CountReplays(peer)
+    local Identity = peer.SF.LootHelperIdentity
+    local replay = Identity.Replay
+    peer.replays = 0
+    Identity.Replay = function(...)
+        peer.replays = peer.replays + 1
+        return replay(...)
+    end
+end
+
+local function ReadThrice(peer)
+    for _ = 1, 3 do
+        peer:Profile():HiddenLootLogIds()
+        peer:Profile():GetIdentityBisSlots(CARA)
+        peer:Profile():GetIdentityArmor(CARA)
+    end
+end
+
+do -- A causal cycle: replay orders it by fallback, and reads must not loop on that.
+    local peer = ArmedPeer("Echo-Garona")
+    peer:CreateProfile("Raid", { "Echo-Garona", CARA })
+    peer:Profile():getMemberByID(CARA).class = "PALADIN"
+    local rows = {}
+    for i, author in ipairs({ "Yan-Garona", "Zed-Garona" }) do
+        local other = i == 1 and "Zed-Garona" or "Yan-Garona"
+        rows[i] = assert(peer.SF.LootLog.new("SPEC_CHANGE", { member = CARA, specId = 65, class = "PALADIN",
+            specName = "Holy", preOpAuthorMax = { { author = other, counter = 1 } } },
+            { profile = peer:Profile(), author = author, counter = 1, skipPermission = true })):ToTable()
+    end
+    peer:Profile():MergeLogTables(rows)
+    check(peer:Profile()._identityProjection.orderFellBack, "cycle: replay fell back")
+    CountReplays(peer)
+    ReadThrice(peer)
+    equal(peer.replays, 0, "cycle: a replayed order is read as it is")
+    AddRow(peer, "ATTENDANCE_CHANGE", { member = CARA, change = "INCREMENT" })
+    ReadThrice(peer)
+    equal(peer.replays, 1, "cycle: one replay after an append, then none")
+end
+
+do -- A projection restored from SavedVariables: plain copies of the same rows.
+    local Receiver = WeaponRace("ATTENDANCE_CHANGE", { member = "Dane-Garona", change = "INCREMENT" }, 0)
+    local peer = Receiver()
+    local function Plain(value)
+        if type(value) ~= "table" then return value end
+        local out = {}
+        for k, v in pairs(value) do out[k] = Plain(v) end
+        return out
+    end
+    local profile = peer:Profile()
+    profile:ApplyIdentityProjection({ force = true })
+    AddRow(peer, "ATTENDANCE_CHANGE", { member = CARA, change = "INCREMENT" })
+    peer.replays = 0
+    local saved = profile._identityProjection
+    check(saved.orderValidated == false, "restored: the appended order is not yet marked valid")
+    profile._identityProjection = Plain(saved)
+    ReadThrice(peer)
+    equal(peer.replays, 0, "restored: an order that holds is accepted")
+    check(profile._identityProjection.orderValidated, "restored: and marked valid")
+
+    -- The same after a late row someone had seen: the check still finds it.
+    Receiver = WeaponRace("ATTENDANCE_CHANGE", { member = "Dane-Garona", change = "INCREMENT" }, 60)
+    peer = Receiver()
+    profile = peer:Profile()
+    profile._identityProjection = Plain(profile._identityProjection)
+    ReadThrice(peer)
+    equal(peer.replays, 1, "restored: an order that does not hold is replayed once")
+end
+
+do -- A replaced row voids the cached order; a row the projection ignores joins it.
+    local peer = ArmedPeer("Echo-Garona")
+    peer:CreateProfile("Raid", { "Echo-Garona", CARA })
+    peer:Profile():ApplyIdentityProjection({ force = true })
+    CountReplays(peer)
+    local row = AddRow(peer, "SAFEMODE_CHANGE", { enabled = true })
+    local profile = peer:Profile()
+    equal(#profile._identityProjection.orderedLogs, #profile._lootLogs, "ignored row: kept in the order")
+    ReadThrice(peer)
+    equal(peer.replays, 0, "ignored row: no replay")
+    local changed = {}
+    for k, v in pairs(row) do changed[k] = v end
+    changed._data = { enabled = false }
+    changed._fingerprint = nil
+    profile:MergeLogTables({ changed }, { allowReplaceExisting = true })
+    equal(profile._identityProjection.orderedLogs, nil, "replaced row: the cached order is void")
+    ReadThrice(peer)
+    equal(peer.replays, 1, "replaced row: one replay, then none")
+end
+
+do -- A 40-row attendance burst, then reads: no replay.
+    local _, _, b, r = Produce(2, HEAD, 0, { "Cara-Garona", "Dane-Garona" })
+    Insert(b, r[1].source)
+    Insert(b, r[1].outcome)
+    b.replays = 0
+    for i = 1, 40 do
+        AddRow(b, "ATTENDANCE_CHANGE", { member = MEMBERS[(i % #MEMBERS) + 1], change = "INCREMENT" },
+            { author = COORD, counter = r[1].outcome._counter + i, timestamp = r[2].source._timestamp })
+    end
+    for _ = 1, 3 do
+        b:Profile():HiddenLootLogIds()
+        b:Profile():GetIdentityBisSlots(MEMBERS[3])
+    end
+    equal(b.replays, 0, "40-row burst: no replay on append or read")
+    check(MatchesReplay(b), "40-row burst: state equals a replay")
 end
 
 finish()

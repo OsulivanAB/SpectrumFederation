@@ -96,6 +96,7 @@ local function buildProfile(n, rewardPot)
         counts.projection = counts.projection + 1
         return projection
     end
+    profile.GetSlotProjection = profile.GetIdentityProjection
     -- Same shape as production LootProfile display helpers.
     function profile:GetRaidCheckAttendanceDisplay(id)
         counts.attendance = counts.attendance + 1

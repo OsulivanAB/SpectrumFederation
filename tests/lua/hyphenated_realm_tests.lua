@@ -387,6 +387,28 @@ do -- The outcome arrives before this client records the award itself.
     check(row.awardKey ~= outcome._data.sourceLogId, "late source: the spellings really differ")
 end
 
+do -- Both spellings stored, then an appended row: the cached order still holds,
+    -- so reads must not replay.
+    local _, a, b = TwoClients()
+    local history = a:History("1800000209-1", WINNER_RC, 30001)
+    OldRC(b, history)
+    CompactRC(b, history)
+    local _, outcome = Decided(history, OldRC)
+    Merge(b, outcome)
+    local log = assert(b.SF.LootLog.new("ATTENDANCE_CHANGE", { member = COORD, change = "INCREMENT" },
+        { profile = b:Profile(), skipPermission = true, timestamp = 1900000000 }))
+    assert(b:Profile():AddLootLog(log, { skipPermission = true, skipBroadcast = true }))
+    check(b:Profile()._identityProjection.orderValidated == false, "both spellings: the append has to be checked")
+    local Identity = b.SF.LootHelperIdentity
+    local replay, replays = Identity.Replay, 0
+    Identity.Replay = function(...) replays = replays + 1 return replay(...) end
+    for _ = 1, 3 do
+        b:Profile():HiddenLootLogIds()
+        b:Profile():GetIdentityBisSlots(WINNER_STORED)
+    end
+    equal(replays, 0, "both spellings: reads after an append do not replay")
+end
+
 do -- A gear override written against one spelling applies to the other.
     local _, a, b = TwoClients()
     local history = a:History("1800000203-4", WINNER_RC, 19001)

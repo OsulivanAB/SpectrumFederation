@@ -723,6 +723,9 @@ function LootProfile:_ReplaceLogById(logId, replacementLog)
 
     local previous = self._lootLogs[idx]
     self._lootLogs[idx] = replacementLog
+    if self._identityProjection then
+        self._identityProjection.orderedLogs = nil
+    end
     self._logIndex = self._logIndex or {}
     self._logById = self._logById or {}
     self._logFingerprintIndex = self._logFingerprintIndex or {}
@@ -1067,6 +1070,17 @@ function LootProfile:GetIdentityProjection()
     return self:ApplyIdentityProjection({ force = true })
 end
 
+-- Slot state, specs and award winners depend on replay order. A cached
+-- projection that no longer holds it is replayed before it is read.
+function LootProfile:GetSlotProjection()
+    local Identity = SF.LootHelperIdentity
+    local result = self:GetIdentityProjection()
+    if result and Identity and Identity.CachedOrderHolds and not Identity.CachedOrderHolds(self) then
+        return self:ApplyIdentityProjection({ force = true })
+    end
+    return result
+end
+
 function LootProfile:GetIdentityMembers(memberId)
     local Identity = SF.LootHelperIdentity
     memberId = ProjectionId(self, memberId)
@@ -1205,7 +1219,7 @@ end
 
 function LootProfile:GetIdentityArmor(memberId)
     memberId = ProjectionId(self, memberId)
-    local result = self:GetIdentityProjection()
+    local result = self:GetSlotProjection()
     if memberId and result and result.armor then
         return result.armor[memberId] or {}
     end
@@ -1214,7 +1228,7 @@ end
 
 function LootProfile:GetIdentityBisSlots(memberId)
     memberId = ProjectionId(self, memberId)
-    local result = self:GetIdentityProjection()
+    local result = self:GetSlotProjection()
     if memberId and result and result.bis and result.bis.slotsByMember then
         return result.bis.slotsByMember[memberId]
     end
@@ -1223,7 +1237,7 @@ end
 
 function LootProfile:GetIdentityAwardPool(memberId)
     memberId = ProjectionId(self, memberId)
-    local result = self:GetIdentityProjection()
+    local result = self:GetSlotProjection()
     if memberId and result and result.bis and result.bis.poolByMember then
         return result.bis.poolByMember[memberId] or {}
     end
@@ -1232,7 +1246,7 @@ end
 
 function LootProfile:GetIdentityLegacyOrigins(memberId)
     memberId = ProjectionId(self, memberId)
-    local result = self:GetIdentityProjection()
+    local result = self:GetSlotProjection()
     if memberId and result and result.bis and result.bis.legacyOriginsByMember then
         return result.bis.legacyOriginsByMember[memberId] or {}
     end
@@ -1264,7 +1278,7 @@ function LootProfile:GetGearOverrideCompatibleAwards(memberId, slot)
     if not (Bis and Bis.ClassifyItem and Bis.ItemFitsSlot) then
         return options
     end
-    local result = self:GetIdentityProjection()
+    local result = self:GetSlotProjection()
     local state = result and result.bis and result.bis.state
     local board = result and result.bis and result.bis.slotsByMember and result.bis.slotsByMember[memberId]
     local cell = board and board[slot]
@@ -1308,7 +1322,7 @@ function LootProfile:PlaceGearOverrideAward(memberId, slot, awardRef)
     if type(slot) ~= "string" or type(awardRef) ~= "table" then
         return false, "Select loot for an equipment slot."
     end
-    local result = self:GetIdentityProjection()
+    local result = self:GetSlotProjection()
     local state = result and result.bis and result.bis.state
     local board = self:GetIdentityBisSlots(memberId)
     local cell = board and board[slot]
@@ -2661,11 +2675,10 @@ end
 
 -- Replay can reject an earlier source-consistent ASSIGNED when the slot is
 -- already occupied and accept a later OVERFLOW. The visible row is that
--- outcomeWinner. A fresh identity projection is reused; a stale one is
--- rebuilt once for this pass. NOT_BIS winners stay stored and hidden.
+-- outcomeWinner. A projection that holds replay order is reused; otherwise it
+-- is rebuilt once for this pass. NOT_BIS winners stay stored and hidden.
 -- Historical rows are left in place.
 function LootProfile:_AutomaticBisDisplayWinners()
-	local logs = self._lootLogs or {}
 	local function winnersOf(result)
 		local state = result and result.bis and result.bis.state
 		if state and type(state.outcomeWinner) == "table" then
@@ -2673,18 +2686,7 @@ function LootProfile:_AutomaticBisDisplayWinners()
 		end
 		return nil
 	end
-	local projection = self._identityProjection
-	local ordered = projection and projection.orderedLogs
-	if type(ordered) == "table" and #ordered == #logs then
-		local winners = winnersOf(projection)
-		if winners then
-			return winners
-		end
-	end
-	if self.ApplyIdentityProjection then
-		return winnersOf(self:ApplyIdentityProjection({ force = true }))
-	end
-	return nil
+	return winnersOf(self:GetSlotProjection())
 end
 
 function LootProfile:HiddenLootLogIds()
@@ -2954,6 +2956,8 @@ function LootProfile:EvaluateRCBisConflict(opts)
     local entry = self:MatchBisQualifyingResponse(response, meta)
     local qualified = entry ~= nil
     local classif = Bis.ClassifyItem(opts.itemLink or opts.itemString)
+    -- Before the spec read: a replay here rewrites member specs.
+    local projection = self:GetSlotProjection()
     local member = awardMember and self.getMemberByID and self:getMemberByID(awardMember) or nil
     local storedSpec = member and member.GetSpecId and member:GetSpecId() or nil
     local specId = Bis.ResolveRecipientSpec(awardMember, storedSpec)
@@ -2964,7 +2968,7 @@ function LootProfile:EvaluateRCBisConflict(opts)
     local occupancy = {}
     if awardMember and Bis.LiveOccupancyFromProjection then
         occupancy = Bis.LiveOccupancyFromProjection(
-            self:GetIdentityProjection(),
+            projection,
             awardMember,
             opts.excludeAwardKey
         )
@@ -3856,7 +3860,7 @@ function LootProfile:ApplyBisOverride(action, opts)
         end
         eventData.awardRef = { kind = ref.kind, id = ref.id }
         eventData.sourceLogId = ref.id
-        local result = self:GetIdentityProjection()
+        local result = self:GetSlotProjection()
         local state = result and result.bis and result.bis.state
         local key = SF.LootHelperBis and SF.LootHelperBis.AwardRefKey and SF.LootHelperBis.AwardRefKey(ref.kind, ref.id)
         local award = state and key and state.awards and state.awards[key]
@@ -3891,7 +3895,7 @@ function LootProfile:ApplyBisOverride(action, opts)
         eventData.slotBinding = opts.slotBinding
         local ownerMember
         local award
-        local result = self:GetIdentityProjection()
+        local result = self:GetSlotProjection()
         local state = result and result.bis and result.bis.state
         if state and state.awards then
             local key = SF.LootHelperBis.AwardRefKey(opts.awardRef.kind, opts.awardRef.id)
@@ -3974,7 +3978,7 @@ function LootProfile:ApplyBisOverride(action, opts)
         if type(opts.legacyOriginLogId) ~= "string" or opts.legacyOriginLogId == "" then
             return false, "Select a legacy opportunity."
         end
-        local result = self:GetIdentityProjection()
+        local result = self:GetSlotProjection()
         local state = result and result.bis and result.bis.state
         local ownerMember
         local award
@@ -4426,6 +4430,9 @@ function LootProfile:_InsertLog(lootLog, opts)
         else
             self:ApplyIdentityProjection({ force = true })
         end
+    elseif appendedInOrder and Identity and Identity.AppendToCachedOrder then
+        -- A row that sorts earlier stays out, so the order reads as incomplete.
+        Identity.AppendToCachedOrder(self, lootLog)
     end
 
     return true
