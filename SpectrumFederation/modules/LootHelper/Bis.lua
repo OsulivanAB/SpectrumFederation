@@ -113,6 +113,17 @@ local AMBIGUOUS_SPECIAL_ITEM = {
     [270909] = true, -- Slumbering Coil Curio
 }
 
+-- Long loops check lane.running so a background import can pause between items.
+-- Outside a job that costs one table read per item. JobLane.lua loads first.
+local lane = SF.LootJobs or {}
+
+local function SortRows(list, less)
+    if lane.running then
+        return lane.Sort(list, less)
+    end
+    return table.sort(list, less)
+end
+
 local VALID_SLOT = {}
 for i = 1, #Bis.SLOTS do
     VALID_SLOT[Bis.SLOTS[i]] = true
@@ -1024,8 +1035,8 @@ end
 
 local function PackPending(board, pending, reserved)
     reserved = reserved or {}
-    table.sort(pending, AssignmentCausal)
-    for i = 1, #pending do
+    SortRows(pending, AssignmentCausal)
+    for i = 1, #pending do if lane.running then lane.Step() end
         local asg = pending[i]
         if board.cells[1] == nil and not reserved[1] then
             board.cells[1] = asg
@@ -1042,8 +1053,8 @@ local function ProjectScopeFamily(assignments, family, reserved)
     local pending = {}
     local names = family == "ring" and RING_SLOTS or TRINKET_SLOTS
     local indexOf = family == "ring" and RING_INDEX or TRINKET_INDEX
-    table.sort(assignments, AssignmentCausal)
-    for i = 1, #assignments do
+    SortRows(assignments, AssignmentCausal)
+    for i = 1, #assignments do if lane.running then lane.Step() end
         local asg = assignments[i]
         if asg.slotBinding == Bis.BINDING.BOUND then
             local idx
@@ -1096,7 +1107,7 @@ local function MergeFamilyBoards(dst, src, reserved)
 end
 
 local function ProjectOrdinarySlot(assignments)
-    table.sort(assignments, AssignmentCausal)
+    SortRows(assignments, AssignmentCausal)
     local occupant = assignments[1]
     local overflow = {}
     for i = 2, #assignments do
@@ -1122,7 +1133,7 @@ function Bis.ProjectComponent(state, memberIds, opts)
     end
 
     if not slotsOnly then
-        for _, award in pairs(state.awards) do
+        for _, award in pairs(state.awards) do if lane.running then lane.Step() end
             if ownerInComponent(award.member) and not award.reversed then
                 pool[#pool + 1] = award
             end
@@ -1134,7 +1145,7 @@ function Bis.ProjectComponent(state, memberIds, opts)
 
     local grouped = {}
     local groupOrder = {}
-    for _, asg in pairs(state.assignments) do
+    for _, asg in pairs(state.assignments) do if lane.running then lane.Step() end
         if asg.active and ownerInComponent(asg.awardOwner) then
             local include = true
             if asg.legacyOriginLogId then
@@ -1177,10 +1188,10 @@ function Bis.ProjectComponent(state, memberIds, opts)
     local reservedRing = ReservedFamilyIndices(state, memberIds, "ring")
     local reservedTrinket = ReservedFamilyIndices(state, memberIds, "trinket")
 
-    for gi = 1, #groupOrder do
+    for gi = 1, #groupOrder do if lane.running then lane.Step() end
         local group = grouped[groupOrder[gi]]
         local byFamily = { ring = {}, trinket = {}, ordinary = {}, weapon = {} }
-        for i = 1, #group.assignments do
+        for i = 1, #group.assignments do if lane.running then lane.Step() end
             local asg = group.assignments[i]
             local family = asg.family
             if family == "ring" then
@@ -1261,7 +1272,7 @@ function Bis.ProjectComponent(state, memberIds, opts)
 
     table.sort(weaponOccupants, AssignmentCausal)
     local usedWeapon = {}
-    for i = 1, #weaponOccupants do
+    for i = 1, #weaponOccupants do if lane.running then lane.Step() end
         local asg = weaponOccupants[i]
         local ok = true
         for s = 1, #asg.assignedSlots do
@@ -2053,7 +2064,7 @@ function Bis.BuildMemberSlotMap(state, identityOf)
         processed[key] = view
         return view
     end
-    for memberId, group in pairs(identityOf) do
+    for memberId, group in pairs(identityOf) do if lane.running then lane.Step() end
         local view = projectFor(memberId)
         slotsByMember[memberId] = view.slots
         poolByMember[memberId] = view.pool
@@ -2239,7 +2250,7 @@ function Bis.LegacyOriginsForDisplay(state, memberId, identityOf)
     if type(origins) ~= "table" then
         return out
     end
-    for originId, rec in pairs(origins) do
+    for originId, rec in pairs(origins) do if lane.running then lane.Step() end
         if type(rec) == "table" then
             local include = false
             if rec.kind == "local" and rec.member and set[rec.member] then

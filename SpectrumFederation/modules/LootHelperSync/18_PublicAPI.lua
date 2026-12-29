@@ -895,6 +895,10 @@ end
 -- @param reason string|nil Human-readable reason for reset.
 -- @return nil
 function Sync:_ResetSessionState(reason)
+    if SF.LootJobs then
+        SF.LootJobs.FinishWaiting()
+    end
+
     local earlyPrep = SF.RaidEquipment and SF.RaidEquipment.EarlyPreparation
     if earlyPrep and earlyPrep.OnSessionReset then
         earlyPrep:OnSessionReset(reason)

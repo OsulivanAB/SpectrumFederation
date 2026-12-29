@@ -661,6 +661,7 @@ function Sync:HandleProfileSnapshot(sender, payload)
     local isNew = false
 
     if not profile then
+        if self:_ImportNewProfileInBackground(sender, payload) then return end
         profile = self:CreateProfileFromMeta(meta)
         if not profile then return end
         isNew = true
@@ -688,14 +689,40 @@ function Sync:HandleProfileSnapshot(sender, payload)
         end
         return
     end
+    self:_CompleteProfileSnapshot(sender, payload, profile, {
+        isNew = isNew,
+        inserted = inserted,
+        fromCoordinator = fromCoordinator,
+        activate = true,
+    })
+end
+
+-- Function Store and announce an imported PROFILE_SNAPSHOT.
+-- @param sender string
+-- @param payload table
+-- @param profile table The imported profile
+-- @param info table { isNew, inserted, fromCoordinator, activate, rebuilt, statusNextFrame }
+-- @return nil
+function Sync:_CompleteProfileSnapshot(sender, payload, profile, info)
+    local profileId = payload.profileId
+    local isNew, inserted = info.isNew, info.inserted
+    -- A background import can finish after the session it was requested for,
+    -- possibly into a newer session for the same profile.
+    local sameSession = self.state.sessionId == payload.sessionId
+    local sessionProfile = sameSession or self.state.profileId == profileId
+
     if self._NoteConsumablesSnapshot then
-        self:_NoteConsumablesSnapshot(profile, fromCoordinator)
+        self:_NoteConsumablesSnapshot(profile, info.fromCoordinator)
     end
     if self._RefreshConsumablesHistoryGate then
         self:_RefreshConsumablesHistoryGate(profile)
     end
 
-    self.state.rcConfigSeq = tonumber(profile._rcConfigSeq) or 0
+    if sameSession then
+        self.state.rcConfigSeq = tonumber(profile._rcConfigSeq) or 0
+    elseif sessionProfile then
+        self.state.rcConfigSeq = math.max(tonumber(self.state.rcConfigSeq) or 0, tonumber(profile._rcConfigSeq) or 0)
+    end
 
     -- Store new profile in canonical map (keyed by profileId)
     if isNew then
@@ -717,7 +744,12 @@ function Sync:HandleProfileSnapshot(sender, payload)
     -- the coordinator's grant without a removal. That rebuild must stay on
     -- catch-up, the same as session start. A later snapshot uses the ordinary
     -- reason and still revokes when catch-up was never established.
-    self:RebuildProfile(profileId, isNew and "profile_snapshot_new" or "profile_snapshot")
+    local rebuildReason = isNew and "profile_snapshot_new" or "profile_snapshot"
+    if info.rebuilt then
+        self:_AfterProfileRebuild(profileId, rebuildReason)
+    else
+        self:RebuildProfile(profileId, rebuildReason)
+    end
     -- A catch-up snapshot is admitted only after this rebuild. Refresh the
     -- takeover clock once the sender is a canonical admin. An unproven import
     -- still leaves the clock alone.
@@ -730,7 +762,7 @@ function Sync:HandleProfileSnapshot(sender, payload)
     end
 
     -- Set as active profile (use profileId now)
-    if SF.SetActiveProfileById then
+    if info.activate and SF.SetActiveProfileById then
         SF:SetActiveProfileById(profileId)
     end
 
@@ -739,10 +771,12 @@ function Sync:HandleProfileSnapshot(sender, payload)
     end
 
     -- Clear profile request dedupe marker on successful import
-    if self.state._profileReqInFlight == self.state.sessionId then
-        self.state._profileReqInFlight = nil
+    if sessionProfile then
+        if self.state._profileReqInFlight == self.state.sessionId then
+            self.state._profileReqInFlight = nil
+        end
+        self.state.pendingProfileSnapshot = nil
     end
-    self.state.pendingProfileSnapshot = nil
 
     if SF.Debug then
         SF.Debug:Info("SYNC", "Imported PROFILE_SNAPSHOT %s (%d new logs)",
@@ -757,11 +791,17 @@ function Sync:HandleProfileSnapshot(sender, payload)
         earlyPrep:FlushDeferredPrepNotice()
     end
 
-    self:RunAfter(0, function()
+    local function sendStatus()
        if not self.state.active then return end
-       if self.state.sessionId ~= payload.sessionId then return end
+       -- A newer session's own join status was skipped while this imported.
+       if self.state.sessionId ~= payload.sessionId and not info.statusNextFrame then return end
        if self.state.profileId ~= profileId then return end
        if self.state.isCoordinator then return end
        self:SendJoinStatus()
-    end)
+    end
+    if info.statusNextFrame then
+        C_Timer.After(0, sendStatus)
+    else
+        self:RunAfter(0, sendStatus)
+    end
 end

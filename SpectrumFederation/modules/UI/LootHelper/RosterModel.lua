@@ -220,7 +220,12 @@ function Model:Build(profile)
     local meta = {}
 
     if not profile then
-        meta.emptyText = "No active profile.\nCreate or select a LootHelper profile in settings."
+        local sync = SF.LootHelperSync
+        if sync and sync.IsReceivingSessionProfile and sync:IsReceivingSessionProfile() then
+            meta.emptyText = SF.LocaleText("LOOT_PROFILE_RECEIVING", "Receiving the raid's loot profile...")
+        else
+            meta.emptyText = "No active profile.\nCreate or select a LootHelper profile in settings."
+        end
         if SF.Debug then
             SF.Debug:Verbose("LH_ROSTER", "Build: No profile provided")
         end

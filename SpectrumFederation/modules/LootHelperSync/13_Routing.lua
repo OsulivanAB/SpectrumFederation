@@ -70,6 +70,10 @@ function Sync:OnControlMessage(sender, msgType, payload, distribution)
         return nil
     end
 
+    if self._HoldForProfileImport and self:_HoldForProfileImport(sender, msgType, payload, dispatch) then
+        return
+    end
+
     r1, r2 = dispatch()
 
     if t0 then
@@ -140,6 +144,10 @@ function Sync:OnBulkMessage(sender, msgType, payload, distribution)
                 tostring(msgType), tostring(sender), tostring(distribution))
         end
         return nil
+    end
+
+    if self._HoldForProfileImport and self:_HoldForProfileImport(sender, msgType, payload, dispatch) then
+        return
     end
 
     r1, r2 = dispatch()

@@ -155,6 +155,17 @@ function Integration.GetSessionProfile()
     return profile
 end
 
+-- A new profile may still be importing when an award arrives. Finish it first:
+-- the award cannot be recorded without it.
+local function GetSessionProfileForAward()
+    local SF = ParentAddon()
+    local sync = SF and SF.LootHelperSync
+    if sync and sync.FinishProfileImport and sync.state then
+        sync:FinishProfileImport(sync.state.profileId)
+    end
+    return Integration.GetSessionProfile()
+end
+
 -- Settings edit the session profile while a session is live; otherwise the
 -- selected Loot Helper profile, matching existing Settings conventions.
 function Integration.GetSettingsProfile()
@@ -434,7 +445,7 @@ function Integration.ProcessBonusRoll(canonical, source)
         return "seen"
     end
 
-    local profile, profileErr = Integration.GetSessionProfile()
+    local profile, profileErr = GetSessionProfileForAward()
     if not profile then
         return profileErr or "no_profile"
     end
@@ -467,7 +478,7 @@ function Integration.ProcessCanonicalAward(canonical, source)
         return "seen"
     end
 
-    local profile, profileErr = Integration.GetSessionProfile()
+    local profile, profileErr = GetSessionProfileForAward()
     if not profile then
         return profileErr or "no_profile"
     end

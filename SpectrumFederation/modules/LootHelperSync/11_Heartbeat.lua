@@ -361,6 +361,11 @@ function Sync:RequestProfileSnapshot(reason, opts)
     if type(self.state.profileId) ~= "string" or self.state.profileId == "" then return false end
     opts = type(opts) == "table" and opts or {}
 
+    -- A snapshot is here and still being built.
+    if self.IsProfileImportPending and self:IsProfileImportPending(self.state.profileId) then
+        return true
+    end
+
     -- Lightweight dedupe: don't spam profile requests for same session
     if self.state._profileReqInFlight == self.state.sessionId then
         return false
@@ -680,6 +685,9 @@ function Sync:SendJoinStatus()
 
     local profile = self:FindLocalProfileById(profileId)
     if not profile then
+        -- The import sends this status again when it publishes the profile.
+        if self.IsProfileImportPending and self:IsProfileImportPending(profileId) then return end
+
         -- Bootstrap from helpers (preferred) or coordinator (fallback)
         self:RequestProfileSnapshot("join-status")
 
