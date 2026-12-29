@@ -12,10 +12,12 @@ local addonName, SF = ...
 local lane = SF.LootJobs or {}
 
 local function SortRows(list, less)
+    -- Not tail calls: the caller stays on the stack for error traces.
     if lane.running then
-        return lane.Sort(list, less)
+        lane.Sort(list, less)
+    else
+        table.sort(list, less)
     end
-    return table.sort(list, less)
 end
 
 local LootProfile = {}

@@ -661,7 +661,7 @@ function Sync:HandleProfileSnapshot(sender, payload)
     local isNew = false
 
     if not profile then
-        if self:_ImportNewProfileInBackground(sender, payload) then return end
+        if self._ImportNewProfileInBackground and self:_ImportNewProfileInBackground(sender, payload) then return end
         profile = self:CreateProfileFromMeta(meta)
         if not profile then return end
         isNew = true
