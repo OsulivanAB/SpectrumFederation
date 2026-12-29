@@ -322,4 +322,39 @@ do -- Random delivery orders never diverge from a full replay.
     check(replays < inserts / 2, "random: most inserts avoid a replay (" .. replays .. " of " .. inserts .. ")")
 end
 
+-- A row that observed an author's counters waits, in replay, for that author's
+-- counter-0 rows when the counted ones are missing here.
+do
+    local _, _, b, r = Produce(1, HEAD, 0, { "Cara-Garona" })
+    local SF = b.SF
+    local source, outcome = r[1].source, r[1].outcome
+    local at = source._timestamp
+    local function Stored(eventType, data, author, counter, timestamp)
+        local log = assert(SF.LootLog.new(eventType, data, {
+            profile = b:Profile(), author = author, counter = counter, timestamp = timestamp, skipPermission = true,
+        }))
+        assert(b:Profile():AddLootLog(log, { skipPermission = true, skipBroadcast = true }))
+    end
+    outcome._timestamp = at + 2
+    outcome._data.preOpAuthorMax = { { author = COORD, counter = outcome._counter - 1 } }
+    outcome._fingerprint = SF.LootLog.ComputeFingerprintFromTable(outcome)
+    Insert(b, source)
+    Stored("ARMOR_CHANGE", { member = "Cara-Garona", slot = "Head", action = "USED",
+        preOpAuthorMax = { { author = "Zed-Garona", counter = 3 } } }, FOLLOWER, 1, at + 1)
+    Stored("ATTENDANCE_CHANGE", { member = "Dane-Garona", change = "INCREMENT" }, "Cara-Garona", 1, at + 4)
+    Insert(b, outcome)
+    b:Profile():ApplyIdentityProjection({ force = true })
+    b.replays = 0
+    local canonical = assert(SF.LootLog.BuildRCLootCouncilCanonical("Zed-Garona", "Dane-Garona",
+        b:History((math.floor(b.world.now)) .. "-9", "Dane-Garona", RING + 1)))
+    local data = SF.LootLog.BuildRCLootCouncilEventData(canonical)
+    local late = assert(SF.LootLog.new("RC_LOOT_COUNCIL", data, {
+        profile = b:Profile(), author = "Zed-Garona", counter = 0, timestamp = at + 3,
+        externalId = canonical.awardKey, skipPermission = true,
+    }))
+    assert(b:Profile():AddLootLog(late, { skipPermission = true, skipBroadcast = true }))
+    check(MatchesReplay(b), "missing frontier: the late counter-0 row equals a replay")
+    check(b.replays >= 1, "missing frontier: and is replayed, not appended")
+end
+
 finish()

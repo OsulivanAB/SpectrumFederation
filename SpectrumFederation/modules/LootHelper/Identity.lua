@@ -2668,6 +2668,22 @@ end
 
 Identity.ItemAwareFanOutSafe = ItemAwareFanOutSafe
 
+-- Tests stored keys against one award identity. Compaction leaves the history
+-- id field alone, so a key without it is another award and is not compacted:
+-- the gate asks this of every stored award.
+local function AwardMatcher(identity)
+    if type(identity) ~= "string" or identity == "" then
+        return function() return false end
+    end
+    local historyField = identity:match("^[^|]*|[^|]*(|[^|]*|)")
+    return function(key)
+        if historyField and type(key) == "string" and not key:find(historyField, 1, true) then
+            return false
+        end
+        return HistoryIdentity(key) == identity
+    end
+end
+
 -- True when appending an RC row or BIS_OUTCOME that sorts before stored rows
 -- gives the same state as a full replay. An RC source carries the master
 -- looter's history time and its outcome the writer's server time, so this
@@ -2681,8 +2697,10 @@ Identity.ItemAwareFanOutSafe = ItemAwareFanOutSafe
 --                    replayed order, only RC rows may come before its source
 --                    or an earlier row from the same author.
 --
--- In both, no stored row may be waiting on the new one. ItemAwareFanOutSafe
--- still checks rows that name it by id.
+-- In both, no stored row may be waiting on the new one, whether it names the row
+-- (ItemAwareFanOutSafe) or an author frontier the row would satisfy. An award
+-- stored under both realm spellings always replays: replay alone decides which
+-- row records it and where an outcome belongs.
 function Identity.CanAppendOutOfOrder(profile, lootLog)
     local result = type(profile) == "table" and profile._identityProjection or nil
     local ordered = type(result) == "table" and result.orderedLogs or nil
@@ -2720,6 +2738,10 @@ function Identity.CanAppendOutOfOrder(profile, lootLog)
         return match
     end
 
+    local sourceIdentity = not isSource and HistoryIdentity(data.sourceLogId) or nil
+    local isThisAward = AwardMatcher(isSource and awardKey or sourceIdentity)
+    local sourceRows = 0
+    local observedAuthor = false
     local lowest
     local logs = profile._lootLogs or {}
     for i = 1, #logs do
@@ -2739,22 +2761,32 @@ function Identity.CanAppendOutOfOrder(profile, lootLog)
             local otherData = GetLogData(other)
             if type(otherData) == "table" then
                 local observed = otherData.preOpAuthorMax
-                if counter > 0 and type(observed) == "table" then
+                if type(observed) == "table" then
                     for j = 1, #observed do
                         local entry = observed[j]
-                        if type(entry) == "table" and sameAuthor(entry.author)
-                            and (tonumber(entry.counter) or 0) >= counter
-                        then
-                            return false
+                        if type(entry) == "table" and sameAuthor(entry.author) then
+                            local seen = tonumber(entry.counter) or 0
+                            if counter > 0 and seen >= counter then
+                                return false
+                            end
+                            if seen >= 1 then
+                                observedAuthor = true
+                            end
                         end
+                    end
+                end
+                if GetLogType(other) == types.RC_LOOT_COUNCIL and isThisAward(otherData.awardKey) then
+                    sourceRows = sourceRows + 1
+                    if isSource or sourceRows > 1 then
+                        return false
                     end
                 end
                 if isSource then
                     local ref = otherData.awardRef
-                    if GetLogType(other) == types.BIS_OUTCOME and HistoryIdentity(otherData.awardKey) == awardKey then
+                    if GetLogType(other) == types.BIS_OUTCOME and isThisAward(otherData.awardKey) then
                         return false
                     end
-                    if type(ref) == "table" and HistoryIdentity(ref.id) == awardKey then
+                    if type(ref) == "table" and isThisAward(ref.id) then
                         return false
                     end
                 end
@@ -2764,11 +2796,14 @@ function Identity.CanAppendOutOfOrder(profile, lootLog)
 
     if isSource then
         -- A counter-0 row is linked only into an author history that is
-        -- missing its first counters.
-        return lowest == nil or lowest == 1
+        -- missing its first counters: by that author's counted rows, or by a
+        -- row that observed them.
+        if lowest == nil then
+            return not observedAuthor
+        end
+        return lowest == 1
     end
 
-    local sourceIdentity = HistoryIdentity(data.sourceLogId)
     for i = #ordered, 1, -1 do
         local prior = ordered[i]
         if HistoryIdentity(GetLogId(prior)) == sourceIdentity then
