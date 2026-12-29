@@ -3442,7 +3442,11 @@ function C.MergeSnapshot(profile, data, opts)
         Notify()
         return true
     end
-    if fromCoordinator and sessionActive then
+    if fromCoordinator and opts.consumablesCoordEpoch ~= nil then
+        -- A background import finishes later. Its data keeps the epoch it
+        -- arrived under.
+        epoch = tonumber(opts.consumablesCoordEpoch) or 0
+    elseif fromCoordinator and sessionActive then
         epoch = tonumber(syncState.coordEpoch) or 0
     end
     local snapshotCurrent = true

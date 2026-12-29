@@ -305,9 +305,33 @@ function Jobs.Finish(key)
     Schedule()
 end
 
+-- True while a held call is queued.
+function Jobs.HasWaiting()
+    for i = head, tail do
+        if queue[i] and not queue[i].run then
+            return true
+        end
+    end
+    return false
+end
+
+-- The key of the last queued item. A call deferred behind it runs after
+-- everything queued now.
+function Jobs.TailKey()
+    if tail >= head then
+        return queue[tail].key
+    end
+    return active and active.key or nil
+end
+
 -- Finish every job that has calls held behind it. Used before a change that
 -- those calls must be applied ahead of.
 function Jobs.FinishWaiting()
+    -- A held call already runs at its place in the queue; what follows it
+    -- must wait its turn.
+    if replaying ~= nil then
+        return
+    end
     local keys = {}
     for i = head, tail do
         local item = queue[i]

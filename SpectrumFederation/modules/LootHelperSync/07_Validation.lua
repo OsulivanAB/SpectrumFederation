@@ -2540,17 +2540,18 @@ end
 -- @param incomingEpoch number|string Incoming epoch value
 -- @param incomingCoordinator string "Name-Realm" of incoming coordinator (for tie-break)
 -- @return number|nil 1 if incoming is newer, -1 if older, 0 if equal, nil if invalid
-function Sync:_CompareEpoch(incomingEpoch, incomingCoordinator)
+function Sync:_CompareEpoch(incomingEpoch, incomingCoordinator, authority)
+    authority = authority or self.state
     local inc = tonumber(incomingEpoch)
     if not inc then return nil end
 
-    local cur = tonumber(self.state.coordEpoch) or 0
+    local cur = tonumber(authority.coordEpoch) or 0
     if inc > cur then return 1 end
     if inc < cur then return -1 end
 
     -- tie-break on coordinator id for deterministic convergence
     local incC = self:_NormalizeNameRealmForCompare(incomingCoordinator) or ""
-    local curC = self:_NormalizeNameRealmForCompare(self.state.coordinator) or ""
+    local curC = self:_NormalizeNameRealmForCompare(authority.coordinator) or ""
     if incC == curC then return 0 end
     return (incC > curC) and 1 or -1
 end
@@ -2559,12 +2560,12 @@ end
 -- @param payload table Must include sessionId + coordEpoch where applicable
 -- @param sender string "Name-Realm" of sender
 -- @return boolean True if allowed, false otherwise
-function Sync:IsControlMessageAllowed(payload, sender)
+function Sync:IsControlMessageAllowed(payload, sender, authority)
     if type(payload) ~= "table" then return true end
     if type(payload.coordEpoch) ~= "number" then return true end
 
     local incomingCoordinator = payload.coordinator or sender
-    local cmp = self:_CompareEpoch(payload.coordEpoch, incomingCoordinator)
+    local cmp = self:_CompareEpoch(payload.coordEpoch, incomingCoordinator, authority)
     if cmp == nil then return false end
     return cmp >= 0
 end
@@ -2573,8 +2574,95 @@ end
 -- @param incomingEpoch number|string Incoming epoch value
 -- @param incomingCoordinator string "Name-Realm" of incoming coordinator (for tie-break)
 -- @return boolean True if incoming is newer, false otherwise
-function Sync:IsNewerEpoch(incomingEpoch, incomingCoordinator)
-    return self:_CompareEpoch(incomingEpoch, incomingCoordinator) == 1
+function Sync:IsNewerEpoch(incomingEpoch, incomingCoordinator, authority)
+    return self:_CompareEpoch(incomingEpoch, incomingCoordinator, authority) == 1
+end
+
+-- The message types that set the session or who coordinates it.
+local function AuthorityKind(sync, msgType)
+    local MSG = sync.MSG
+    if msgType == MSG.SES_START then return "start" end
+    if msgType == MSG.SES_REANNOUNCE then return "reannounce" end
+    if msgType == MSG.SES_HEARTBEAT then return "heartbeat" end
+    if msgType == MSG.COORD_TAKEOVER then return "takeover" end
+    if msgType == MSG.SES_END then return "end" end
+    return nil
+end
+
+-- Function True when an authority message is well formed and its sender is the
+-- coordinator it names. The handlers and the import queue share this check.
+-- @param msgType string
+-- @param sender string "Name-Realm"
+-- @param payload table
+-- @return boolean
+-- @return string|nil "fields" or "sender" when rejected
+function Sync:_AuthoritySenderOk(msgType, sender, payload)
+    local kind = AuthorityKind(self, msgType)
+    if not kind or type(payload) ~= "table" then return false, "fields" end
+    if type(payload.coordinator) ~= "string" then return false, "fields" end
+    if kind == "start" then
+        if type(payload.sessionId) ~= "string" or type(payload.profileId) ~= "string" then
+            return false, "fields"
+        end
+    else
+        if type(payload.sessionId) ~= "string" or payload.sessionId == "" then return false, "fields" end
+        if payload.coordinator == "" then return false, "fields" end
+        if kind ~= "end" and (type(payload.profileId) ~= "string" or payload.profileId == "") then
+            return false, "fields"
+        end
+    end
+    if type(payload.coordEpoch) ~= "number" then return false, "fields" end
+    if not self:_SamePlayer(sender, payload.coordinator) then return false, "sender" end
+    return true
+end
+
+-- Function True when an authority message is not older than the authority it
+-- would replace. Call after _AuthoritySenderOk.
+-- @param msgType string
+-- @param sender string "Name-Realm"
+-- @param payload table
+-- @param authority table self.state, or what a queued message would set
+-- @return boolean
+function Sync:_AuthorityEpochOk(msgType, sender, payload, authority)
+    local kind = AuthorityKind(self, msgType)
+    if kind == "end" then
+        -- Only relevant if we are currently in that session
+        if not authority.active or payload.sessionId ~= authority.sessionId then return false end
+        return self:IsControlMessageAllowed(payload, sender, authority)
+    end
+    local active = authority.active and authority.sessionId
+    local otherSession = active and payload.sessionId ~= authority.sessionId
+    if kind == "start" then
+        if not active then return true end
+        local cmp = self:_CompareEpoch(payload.coordEpoch, payload.coordinator, authority)
+        if not cmp then return false end
+        if otherSession then return cmp == 1 end
+        return cmp ~= -1
+    end
+    if otherSession and not self:IsNewerEpoch(payload.coordEpoch, payload.coordinator, authority) then
+        return false
+    end
+    if kind == "takeover" or not otherSession then
+        return self:IsControlMessageAllowed(payload, sender, authority)
+    end
+    return true
+end
+
+-- Function True when a session message comes from this authority's coordinator
+-- at its epoch. RC config and item level policy share it with the import queue.
+-- @param sender string "Name-Realm"
+-- @param payload table
+-- @param authority table|nil Defaults to self.state
+-- @return boolean
+function Sync:_SessionCoordinatorMessageOk(sender, payload, authority)
+    authority = authority or self.state
+    if not (authority and authority.active) then return false end
+    if type(payload) ~= "table" then return false end
+    if not self:ValidateSessionPayload(payload, authority) then return false end
+    local coordinator = authority.coordinator
+    if type(coordinator) ~= "string" or coordinator == "" then return false end
+    if not self:_SamePlayer(sender, coordinator) then return false end
+    return self:IsControlMessageAllowed(payload, sender, authority)
 end
 
 -- Function Validate whether sender is permitted to provide data for a profile (admin check).
@@ -2724,16 +2812,17 @@ end
 -- @param payload table Must include sessionId and optionally profileId
 -- @return boolean isValid True if valid, false otherwise
 -- @return string|nil errReason If not valid, reason why
-function Sync:ValidateSessionPayload(payload)
-    if not self.state.active then return false, "no active session" end
+function Sync:ValidateSessionPayload(payload, authority)
+    authority = authority or self.state
+    if not authority.active then return false, "no active session" end
     if type(payload) ~= "table" then return false, "payload not table" end
     if type(payload.sessionId) ~= "string" or payload.sessionId == "" then return false, "missing sessionId" end
 
-    if self.state.active and self.state.sessionId and payload.sessionId ~= self.state.sessionId then
+    if authority.sessionId and payload.sessionId ~= authority.sessionId then
         return false, "stale/other sessionId"
     end
 
-    if self.state.active and self.state.profileId and type(payload.profileId) == "string" and payload.profileId ~= self.state.profileId then
+    if authority.profileId and type(payload.profileId) == "string" and payload.profileId ~= authority.profileId then
         return false, "wrong profileId for this session"
     end
 

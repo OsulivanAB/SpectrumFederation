@@ -476,8 +476,9 @@ end
 -- Function Handle PROFILE_SNAPSHOT; import profile + logs then rebuild derived state.
 -- @param sender string "Name-Realm" of sender
 -- @param payload table {sessionId, requestId, profileId, profileMeta, logs=[...], adminUsers=[...], ...}
+-- @param provenance table|nil {coordEpoch} for a snapshot that arrived earlier
 -- @return nil
-function Sync:HandleProfileSnapshot(sender, payload)
+function Sync:HandleProfileSnapshot(sender, payload, provenance)
     if type(payload) ~= "table" then return end
 
     -- Must be for the current session
@@ -678,6 +679,7 @@ function Sync:HandleProfileSnapshot(sender, payload)
         allowUnknownEventType = true,
         allowReplaceExisting = replaceExisting,
         consumablesFromCoordinator = fromCoordinator,
+        consumablesCoordEpoch = provenance and provenance.coordEpoch,
     })
     if t0 then
         self:_MObserve("sync.merge.profile_snapshot.import_ms", debugprofilestop() - t0)

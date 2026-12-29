@@ -233,30 +233,18 @@ end
 -- @param payload table SES_REANNOUNCE payload
 -- @return nil
 function Sync:HandleSessionReannounce(sender, payload)
-    if type(payload) ~= "table" then return end
-    if type(payload.sessionId) ~= "string" or payload.sessionId == "" then return end
-    if type(payload.profileId) ~= "string" or payload.profileId == "" then return end
-    if type(payload.coordinator) ~= "string" or payload.coordinator == "" then return end
-    if type(payload.coordEpoch) ~= "number" then return end
-
     -- Anti-spoof: sender must equal the coordinator they claim to be
-    if not self:_SamePlayer(sender, payload.coordinator) then
+    if not self:_AuthoritySenderOk(self.MSG.SES_REANNOUNCE, sender, payload) then
         return
     end
     if self._RevokedRouteBlocksIncomingSession and self:_RevokedRouteBlocksIncomingSession(payload) then
         return
     end
 
-    -- If we're in a different session, require strictly newer epoch
-    if self.state.active and self.state.sessionId and payload.sessionId ~= self.state.sessionId then
-        if not self:IsNewerEpoch(payload.coordEpoch, payload.coordinator) then
-            return
-        end
-    else
-        -- Same session: must not be older
-        if not self:IsControlMessageAllowed(payload, sender) then
-            return
-        end
+    -- A different session needs a strictly newer epoch; the same session must
+    -- not be older.
+    if not self:_AuthorityEpochOk(self.MSG.SES_REANNOUNCE, sender, payload, self.state) then
+        return
     end
     if self._IncomingSameProfileHistoryRevoked and self:_IncomingSameProfileHistoryRevoked(payload) then
         return
@@ -383,15 +371,10 @@ end
 -- @param payload table SES_HEARTBEAT payload
 -- @return nil
 function Sync:HandleSessionHeartbeat(sender, payload)
-    if type(payload) ~= "table" then return end
-    if type(payload.sessionId) ~= "string" or payload.sessionId == "" then return end
-    if type(payload.profileId) ~= "string" or payload.profileId == "" then return end
-    if type(payload.coordinator) ~= "string" or payload.coordinator == "" then return end
-    if type(payload.coordEpoch) ~= "number" then return end
-
     -- Anti-spoof: sender must be the coordinator they claim
-    if not self:_SamePlayer(sender, payload.coordinator) then
-        if SF.Debug then
+    local ok, why = self:_AuthoritySenderOk(self.MSG.SES_HEARTBEAT, sender, payload)
+    if not ok then
+        if why == "sender" and SF.Debug then
             SF.Debug:Verbose("SYNC", "Rejecting heartbeat: sender=%s != coordinator=%s (anti-spoof)",
                 tostring(sender), tostring(payload.coordinator))
         end
@@ -406,22 +389,12 @@ function Sync:HandleSessionHeartbeat(sender, payload)
     -- Epoch gating:
     -- - If different sessionId, accept only if strictly newer epoch
     -- - If same sessionId (or we have none), accept if not older.
-    if self.state.active and self.state.sessionId and payload.sessionId ~= self.state.sessionId then
-        if not self:IsNewerEpoch(payload.coordEpoch, payload.coordinator) then
-            if SF.Debug then
-                SF.Debug:Verbose("SYNC", "Rejecting heartbeat: epoch not newer (sessionId changed, incomingEpoch=%s, currentEpoch=%s)",
-                    tostring(payload.coordEpoch), tostring(self.state.coordEpoch))
-            end
-            return
+    if not self:_AuthorityEpochOk(self.MSG.SES_HEARTBEAT, sender, payload, self.state) then
+        if SF.Debug then
+            SF.Debug:Verbose("SYNC", "Rejecting heartbeat: epoch gating failed (incomingEpoch=%s, currentEpoch=%s)",
+                tostring(payload.coordEpoch), tostring(self.state.coordEpoch))
         end
-    else
-        if not self:IsControlMessageAllowed(payload, sender) then
-            if SF.Debug then
-                SF.Debug:Verbose("SYNC", "Rejecting heartbeat: epoch gating failed (incomingEpoch=%s, currentEpoch=%s)",
-                    tostring(payload.coordEpoch), tostring(self.state.coordEpoch))
-            end
-            return
-        end
+        return
     end
     if self._IncomingSameProfileHistoryRevoked and self:_IncomingSameProfileHistoryRevoked(payload) then
         return
@@ -689,29 +662,17 @@ end
 -- @param payload table {sessionId, profileId, coordEpoch, coordinator}
 -- @return nil
 function Sync:HandleCoordinatorTakeover(sender, payload)
-    if type(payload) ~= "table" then return end
-    if type(payload.sessionId) ~= "string" or payload.sessionId == "" then return end
-    if type(payload.profileId) ~= "string" or payload.profileId == "" then return end
-    if type(payload.coordinator) ~= "string" or payload.coordinator == "" then return end
-    if type(payload.coordEpoch) ~= "number" then return end
-
     -- Anti-spoof: sender must equal the coordinator they claim to be
-    if not self:_SamePlayer(sender, payload.coordinator) then
+    if not self:_AuthoritySenderOk(self.MSG.COORD_TAKEOVER, sender, payload) then
         return
     end
     if self._RevokedRouteBlocksIncomingSession and self:_RevokedRouteBlocksIncomingSession(payload) then
         return
     end
 
-    -- If we're in a different active session, only accept if epoch is strictly newer
-    if self.state.active and self.state.sessionId and payload.sessionId ~= self.state.sessionId then
-        if not self:IsNewerEpoch(payload.coordEpoch, payload.coordinator) then
-            return
-        end
-    end
-
-    -- Ignore older epochs (same-session or takeover races)
-    if not self:IsControlMessageAllowed(payload, sender) then
+    -- A different session needs a strictly newer epoch. Older epochs are
+    -- ignored (same-session or takeover races).
+    if not self:_AuthorityEpochOk(self.MSG.COORD_TAKEOVER, sender, payload, self.state) then
         return
     end
     if self._IncomingSameProfileHistoryRevoked and self:_IncomingSameProfileHistoryRevoked(payload) then
@@ -1468,20 +1429,7 @@ end
 -- @param payload table {sessionId, profileId, seq, rcLootCouncilIntegration, coordinator?, coordEpoch?, rcConfigEpoch?}
 -- @return nil
 function Sync:HandleRCConfigSet(sender, payload)
-    if not (self.state and self.state.active) then
-        return
-    end
-    if type(payload) ~= "table" then
-        return
-    end
-    local ok = self:ValidateSessionPayload(payload)
-    if not ok then
-        return
-    end
-    if type(self.state.coordinator) ~= "string" or self.state.coordinator == "" then
-        return
-    end
-    if not self:_SamePlayer(sender, self.state.coordinator) then
+    if not (self.state and self:_SessionCoordinatorMessageOk(sender, payload)) then
         return
     end
     if self._IgnoreRevokedCoordinatorControl and self:_IgnoreRevokedCoordinatorControl(sender, self.state.coordinator) then
@@ -1491,9 +1439,6 @@ function Sync:HandleRCConfigSet(sender, payload)
         if not self:_SamePlayer(sender, payload.coordinator) then
             return
         end
-    end
-    if not self:IsControlMessageAllowed(payload, sender) then
-        return
     end
     local me = self._SelfId and self:_SelfId() or nil
     if me and self:_SamePlayer(sender, me) then
@@ -1612,26 +1557,10 @@ end
 -- Session members apply a coordinator-authored minimum item level.
 -- An older (coordEpoch, seq) is ignored so a late message cannot rewind it.
 function Sync:HandleRaidCheckItemLevelSet(sender, payload)
-    if not (self.state and self.state.active) then
-        return
-    end
-    if type(payload) ~= "table" then
-        return
-    end
-    local ok = self:ValidateSessionPayload(payload)
-    if not ok then
-        return
-    end
-    if type(self.state.coordinator) ~= "string" or self.state.coordinator == "" then
-        return
-    end
-    if not self:_SamePlayer(sender, self.state.coordinator) then
+    if not (self.state and self:_SessionCoordinatorMessageOk(sender, payload)) then
         return
     end
     if self._IgnoreRevokedCoordinatorControl and self:_IgnoreRevokedCoordinatorControl(sender, self.state.coordinator) then
-        return
-    end
-    if not self:IsControlMessageAllowed(payload, sender) then
         return
     end
     local me = self._SelfId and self:_SelfId() or nil

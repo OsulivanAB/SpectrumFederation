@@ -895,6 +895,8 @@ end
 -- @param reason string|nil Human-readable reason for reset.
 -- @return nil
 function Sync:_ResetSessionState(reason)
+    -- Local ends, leaves and restarts apply what was accepted first. Messages
+    -- from others that change the session wait in the same queue instead.
     if SF.LootJobs then
         SF.LootJobs.FinishWaiting()
     end
@@ -1063,6 +1065,10 @@ function Sync:_ResetSessionState(reason)
     end
 
     self:_ClearPersistedSessionState(reason or "ResetSessionState")
+    -- A profile still being received is no longer the session's.
+    if self._profileImports and next(self._profileImports) then
+        self:_NotifyImportState()
+    end
 end
 
 -- Function End the active session (optional broadcast).

@@ -130,8 +130,8 @@ local function History(w, a, rounds)
         local item = (i % 3 == 0 and 30000 or i % 3 == 1 and 10000 or 40000) + i
         a:Award(COORD, MEMBERS[(i % #MEMBERS) + 1], a:History("1700000000-" .. i, WINNER, item))
         local member = profile:getMemberByID(MEMBERS[((i * 3) % #MEMBERS) + 1])
-        member:IncrementPoints(profile)
-        if i % 4 == 0 then member:IncrementAttendance(profile) end
+        assert(member:IncrementPoints({ profile = profile }))
+        if i % 4 == 0 then assert(member:IncrementAttendance({ profile = profile })) end
         if i % 7 == 0 then
             a:BonusRoll(COORD, FILLER, a:History("1700000001-" .. i, FILLER, 10500 + i))
         end
@@ -243,6 +243,20 @@ do
     equal(order[#order], "next done", "the next job still runs")
     w.errors = {}
 
+    -- A held call that asks for waiting work to finish leaves what follows it.
+    order = {}
+    jobs.Post("a", job("a", 2))
+    jobs.Post("b", job("b", 2))
+    jobs.Defer("a", function()
+        jobs.FinishWaiting()
+        order[#order + 1] = "first"
+    end)
+    jobs.Defer("b", function() order[#order + 1] = "second" end)
+    check(jobs.HasWaiting() and jobs.TailKey() == "b", "held calls are reported")
+    Drain(w, peer)
+    equal(table.concat(order, ","), "a1,a2,b1,b2,first,second", "they run in queue order")
+    check(not jobs.HasWaiting() and jobs.TailKey() == nil, "and the lane is empty")
+
     -- Sort pauses and matches table.sort.
     local expected, got = {}, {}
     local seed = 7
@@ -331,7 +345,7 @@ do
         w.now = w.now + 1
         local _, _, key = a:Award(COORD, WINNER, a:History("1700000500-" .. i, WINNER, 10900 + i))
         keys[i] = key
-        a:Profile():getMemberByID(FILLER):IncrementPoints(a:Profile())
+        assert(a:Profile():getMemberByID(FILLER):IncrementPoints({ profile = a:Profile() }))
         w:Run(1)
         Frame(w, b)
     end
@@ -387,23 +401,6 @@ do
     equal(#w.sent, sent, "end: nothing is sent for the ended session")
     equal(b.Sync.state.rcConfigSeq or 0, 0, "end: ended session state is not written")
     NoErrors(w, "end")
-end
-
--- When something is waiting, the import finishes before the session changes.
-do
-    local w, a, b, jobs = Raid()
-    StartJoin(w, a)
-    w.now = w.now + 1
-    local _, _, key = a:Award(COORD, WINNER, a:History("1700000600-1", WINNER, 10950))
-    w:Run(1)
-    check(b:Profile() == nil, "end with waiting: still importing")
-    assert(a.Sync:EndSession())
-    w:Run(2)
-    check(b:Profile() ~= nil and not jobs.IsPending("profile:" .. a.profileId),
-        "end with waiting: finished at once")
-    check(b:Profile()._rcAwardIndex[key] ~= nil, "end with waiting: the award received first is applied first")
-    Drain(w, b)
-    NoErrors(w, "end with waiting")
 end
 
 -- A newer session for the same profile still hears from the joiner.
@@ -588,6 +585,484 @@ do
     Drain(w, b)
     check(b:Profile() ~= nil, "disconnect: the received snapshot is imported")
     NoErrors(w, "disconnect")
+end
+
+------------------------------------------------------------------------------
+-- Authority changes while accepted messages wait behind an import
+------------------------------------------------------------------------------
+
+local function Sent(w, from, msgType)
+    local out = {}
+    for _, message in ipairs(w.sent) do
+        if message.from == from and message.msgType == msgType then out[#out + 1] = message end
+    end
+    return out
+end
+
+-- Item level policy, RC config and an award with its BiS outcome, all from coordinator a
+-- while b is still importing.
+local function SendWhileImporting(w, a)
+    local profile = a:Profile()
+    assert(profile:SetRaidCheckMinimumItemLevel(615))
+    assert(profile:SetRaidCheckMinimumItemLevelRequired(true))
+    assert(profile:AddRCLootCouncilBisResponse("Offspec"))
+    w.now = w.now + 1
+    local ok, _, key = a:Award(COORD, WINNER, a:History("1700000800-1", WINNER, 10980))
+    assert(ok)
+    w:Run(2)
+    local _, outcomes = a:OutcomeFor(key)
+    assert(outcomes == 1, "the coordinator decided an outcome")
+    assert(#Sent(w, COORD, "RC_CONFIG_SET") > 0 and #Sent(w, COORD, "RAID_CHECK_ILVL_SET") > 0)
+    return key
+end
+
+-- Records what each held config message actually did, so a later repair by the
+-- successor cannot stand in for it.
+local function Observe(b)
+    local seen = {}
+    local function After(name, read)
+        local handler = b.Sync[name]
+        b.Sync[name] = function(...)
+            handler(...)
+            local profile = b:Profile()
+            if profile then read(profile) end
+        end
+    end
+    After("HandleRaidCheckItemLevelSet", function(profile)
+        local cfg = profile._raidCheckConfig
+        if cfg.requireMinimumItemLevel == true and cfg.minimumItemLevel == 615 then seen.policy = true end
+    end)
+    After("HandleRCConfigSet", function(profile)
+        if Canon(profile._rcLootCouncilIntegration.bisResponses):lower():find("offspec", 1, true) then seen.rc = true end
+    end)
+    return seen
+end
+
+local function Takeover(w, successor)
+    local state = successor.Sync.state
+    local epoch = state.coordEpoch
+    w.now = w.now + 1
+    assert(successor.Sync:TakeoverSession(state.sessionId, state.profileId, "test"))
+    assert(successor.Sync.state.coordEpoch > epoch, "a newer epoch")
+    return successor.Sync.state.coordEpoch
+end
+
+-- The takeover reaches the joiner only as a heartbeat, or as the takeover
+-- message itself.
+for _, via in ipairs({ "SES_HEARTBEAT", "COORD_TAKEOVER" }) do
+    local label = "takeover by " .. via
+    local w, a, b, jobs, c = Raid({ control = true })
+    StartJoin(w, a)
+    local seen = Observe(b)
+    -- The successor never receives these: only the joiner's held copies exist.
+    w.drop = function(message, peer) return peer == c and message.from == COORD end
+    local key = SendWhileImporting(w, a)
+    check(jobs.HasJob("profile:" .. a.profileId), label .. ": still importing")
+    local oldEpoch = b.Sync.state.coordEpoch
+
+    -- The current coordinator's heartbeat is still handled at once.
+    w.now = w.now + 20
+    local before = b.Sync.state.heartbeat.lastHeartbeatAt or 0
+    w:Run(30)
+    check((b.Sync.state.heartbeat.lastHeartbeatAt or 0) > before, label .. ": same coordinator heartbeats are not held")
+
+    w.drop = function(message, peer)
+        if peer ~= b then return false end
+        if via == "SES_HEARTBEAT" then
+            return message.msgType == "COORD_TAKEOVER" or message.msgType == "SES_REANNOUNCE"
+        end
+        return message.msgType == "SES_HEARTBEAT"
+    end
+    local epoch = Takeover(w, c)
+    w:Run(70)
+    check(jobs.HasJob("profile:" .. a.profileId), label .. ": the change does not finish the import at once")
+    equal(b.Sync.state.coordinator, a.id, label .. ": and waits behind what arrived first")
+    equal(b.Sync.state.coordEpoch, oldEpoch, label .. ": with the old epoch")
+
+    -- The successor's change arrives after its takeover, so it applies after it.
+    assert(c:Profile():SetRaidCheckMinimumItemLevel(630))
+    assert(c:Profile():SetRaidCheckMinimumItemLevelRequired(true))
+    -- The replaced coordinator's late change does not apply after it.
+    local stale = H.Copy(Sent(w, COORD, "RC_CONFIG_SET")[1].payload)
+    stale.seq, stale.recordAwards = stale.seq + 50, false
+    b.Sync:OnControlMessage(a.id, "RC_CONFIG_SET", stale, "RAID")
+    w:Run(1)
+
+    Drain(w, b)
+    equal(b.Sync.state.coordinator, c.id, label .. ": then the successor coordinates")
+    equal(b.Sync.state.coordEpoch, epoch, label .. ": at its epoch")
+    check(seen.policy, label .. ": the old coordinator's item level policy was applied")
+    check(seen.rc, label .. ": and its RC config")
+    check(b:Profile()._rcAwardIndex[key] ~= nil, label .. ": and the award")
+    local _, outcomes = b:OutcomeFor(key)
+    equal(outcomes, 1, label .. ": with its outcome exactly once")
+    equal(#b:Rows("RC_LOOT_COUNCIL", function(data) return data.awardKey == key end), 1, label .. ": the award once")
+    equal(b:Profile()._raidCheckConfig.minimumItemLevel, 630, label .. ": the successor's later policy applies")
+    equal(b:Profile()._rcLootCouncilIntegration.recordAwards, true,
+        label .. ": the replaced coordinator's late change does not")
+    NoErrors(w, label)
+end
+
+-- Session end: the awards received first are applied first, without a stall.
+do
+    local w, a, b, jobs = Raid()
+    StartJoin(w, a)
+    w.now = w.now + 1
+    local _, _, key = a:Award(COORD, WINNER, a:History("1700000810-1", WINNER, 10981))
+    w:Run(1)
+    assert(a.Sync:EndSession())
+    w:Run(2)
+    check(jobs.HasJob("profile:" .. a.profileId), "queued end: the import is not forced to finish")
+    check(b.Sync.state.active, "queued end: the session ends after what arrived first")
+    Drain(w, b)
+    check(not b.Sync.state.active, "queued end: the session ended")
+    check(b:Profile() ~= nil and b:Profile()._rcAwardIndex[key] ~= nil, "queued end: the award is applied")
+    NoErrors(w, "queued end")
+end
+
+-- A new session announced after a queued end waits for it too, and is judged
+-- against the ended session, whatever its epoch.
+do
+    local w, a, b, jobs = Raid()
+    StartJoin(w, a)
+    w.now = w.now + 1
+    a:Award(COORD, WINNER, a:History("1700000815-1", WINNER, 10988))
+    w:Run(1)
+    local state = b.Sync.state
+    local ended, profileId, epoch = state.sessionId, state.profileId, state.coordEpoch
+    b.Sync:OnControlMessage(a.id, "SES_END",
+        { sessionId = ended, profileId = profileId, coordinator = a.id, coordEpoch = epoch }, "RAID")
+    b.Sync:OnControlMessage(a.id, "SES_START",
+        { sessionId = "next", profileId = profileId, coordinator = a.id, coordEpoch = epoch - 100 }, "RAID")
+    check(jobs.HasJob("profile:" .. a.profileId) and state.sessionId == ended, "end then start: both wait")
+    Drain(w, b)
+    check(state.active and state.sessionId == "next", "end then start: applied in order")
+    NoErrors(w, "end then start")
+end
+
+-- Traffic that would not be accepted neither finishes the import nor takes a
+-- place in the queue.
+do
+    local w, a, b, jobs = Raid()
+    StartJoin(w, a)
+    w.now = w.now + 1
+    local _, _, key = a:Award(COORD, WINNER, a:History("1700000820-1", WINNER, 10982))
+    w:Run(1)
+    local state = b.Sync.state
+    local sid, pid, epoch = state.sessionId, state.profileId, state.coordEpoch
+    local function P(extra)
+        local payload = { sessionId = sid, profileId = pid, coordinator = a.id, coordEpoch = epoch }
+        for k, v in pairs(extra or {}) do payload[k] = v end
+        return payload
+    end
+    local function Importing(label)
+        check(jobs.HasJob("profile:" .. a.profileId), "abuse: " .. label .. " does not finish the import")
+        equal(state.coordinator, a.id, "abuse: " .. label .. " changes no authority")
+        check(state.active, "abuse: " .. label .. " keeps the session")
+    end
+
+    b.Sync:OnControlMessage(FILLER, "SES_END", P(), "RAID")
+    Importing("an end from someone else")
+    b.Sync:OnControlMessage(a.id, "SES_END", P({ coordEpoch = epoch - 1 }), "RAID")
+    Importing("a stale end")
+    b.Sync:OnControlMessage(FILLER, "COORD_TAKEOVER", P({ coordinator = FILLER, coordEpoch = epoch - 1 }), "RAID")
+    Importing("a stale takeover")
+    b.Sync:OnControlMessage(FILLER, "SES_START",
+        P({ coordinator = FILLER, sessionId = "other", coordEpoch = epoch - 5 }), "RAID")
+    Importing("a stale session start")
+    b.Sync:OnControlMessage(FILLER, "SES_REANNOUNCE", P({ coordEpoch = "9" }), "RAID")
+    Importing("a malformed reannounce")
+    b.Sync:OnControlMessage(a.id, "COORD_TAKEOVER", nil, "RAID")
+    Importing("a missing payload")
+    b.Sync:OnControlMessage(a.id, "SES_END", { sessionId = 5 }, "RAID")
+    Importing("a malformed end")
+
+    for i = 1, 20 do
+        b.Sync:OnControlMessage(FILLER, "COORD_TAKEOVER",
+            P({ coordinator = FILLER, coordEpoch = epoch - 1 - i }), "RAID")
+    end
+    Importing("a run of stale takeovers")
+
+    local log = H.Copy(Sent(w, COORD, "NEW_LOG")[1].payload)
+    for _ = 1, 600 do
+        b.Sync:OnBulkMessage(WINNER, "NEW_LOG", H.Copy(log), "RAID")
+    end
+    Importing("a flood of logs from a non-admin")
+    for _ = 1, 600 do
+        b.Sync:OnControlMessage(WINNER, "RC_CONFIG_SET", P({ seq = 99, coordinator = WINNER }), "RAID")
+        b.Sync:OnControlMessage(a.id, "RC_CONFIG_SET", P({ seq = 99, sessionId = "old" }), "RAID")
+    end
+    Importing("a flood of config from the wrong sender or session")
+    local snapshot = H.Copy(Sent(w, COORD, "PROFILE_SNAPSHOT")[1].payload)
+    for i = 1, 600 do
+        snapshot.requestId = "forged" .. i
+        b.Sync:OnBulkMessage(WINNER, "PROFILE_SNAPSHOT", snapshot, "WHISPER")
+    end
+    Importing("a flood of snapshots from a non-helper")
+    for i = 1, 600 do
+        b.Sync:OnBulkMessage(WINNER, "AUTH_LOGS",
+            { sessionId = sid, profileId = pid, requestId = "forged" .. i, logs = {} }, "WHISPER")
+    end
+    Importing("a flood of unrequested logs")
+    b.Sync:OnControlMessage(a.id, "SES_END", P(), "RAID")
+    Importing("a real end")
+
+    Drain(w, b)
+    check(not state.active, "abuse: the real end still has its place and applies")
+    check(b:Profile()._rcAwardIndex[key] ~= nil, "abuse: the accepted award is still applied")
+    equal(#b:Profile()._lootLogs, #a:Profile()._lootLogs, "abuse: and nothing else")
+    NoErrors(w, "abuse")
+end
+
+-- Repeated authority messages share one place; a long run of different ones is
+-- dropped rather than finishing the import.
+do
+    local w, a, b, jobs = Raid()
+    StartJoin(w, a)
+    w.now = w.now + 1
+    a:Award(COORD, WINNER, a:History("1700000830-1", WINNER, 10983))
+    w:Run(1)
+    local state = b.Sync.state
+    for i = 1, 1200 do
+        b.Sync:OnControlMessage(FILLER, "SES_HEARTBEAT", { sessionId = state.sessionId, profileId = state.profileId,
+            coordinator = FILLER, coordEpoch = state.coordEpoch + 1 + (i % 2) * i, sentAt = i }, "RAID")
+    end
+    check(jobs.HasJob("profile:" .. a.profileId), "bounded: a run of announcements does not finish the import")
+    Drain(w, b)
+    equal(state.coordinator, FILLER, "bounded: an accepted one is applied afterwards")
+    NoErrors(w, "bounded")
+end
+
+-- A heartbeat timeout does not take over while accepted messages still wait.
+do
+    local w, a, b, jobs = Raid()
+    StartJoin(w, a)
+    for i = 1, 3 do
+        w.now = w.now + 1
+        a:Award(COORD, WINNER, a:History("1700000840-" .. i, WINNER, 10984 + i))
+        w:Run(1)
+    end
+    while jobs.HasJob("profile:" .. a.profileId) do Frame(w, b) end
+    w:Run(35) -- a heartbeat after publishing starts the monitor
+    check(jobs.IsPending("profile:" .. a.profileId), "silent: held messages remain")
+    check(b.Sync:IsHeartbeatMonitorRunning(), "silent: the monitor is running")
+    b.Sync.RunWithJitter = function(_, _, _, fn) fn() end
+    a.online = false
+    w:Run(400)
+    check(not b.Sync.state.isCoordinator, "silent: no takeover ahead of them")
+    Drain(w, b)
+    w:Run(400)
+    check(b.Sync.state.isCoordinator, "silent: takeover once they are applied")
+    NoErrors(w, "silent")
+end
+
+-- Admins other than the coordinator are still accepted before the profile
+-- exists, including one promoted during the import.
+do
+    local w = H.NewWorld()
+    local a, b, c, d = w:Peer(COORD), w:Peer(JOINER), w:Peer(CONTROL), w:Peer(FILLER)
+    local jobs = Sliced(b)
+    a:CreateProfile("Raid", MEMBERS, { JOINER, CONTROL })
+    History(w, a, 24)
+    for _, peer in ipairs({ a, b, c, d }) do
+        peer.profileId = a.profileId
+        peer.Sync:Enable()
+    end
+    StartJoin(w, a)
+    check(jobs.HasJob("profile:" .. a.profileId) and c:Profile() and d:Profile(), "admins: importing")
+    local before = Points(c, WINNER)
+    w.now = w.now + 1
+    assert(c:Profile():getMemberByID(WINNER):IncrementPoints({ profile = c:Profile() }))
+    w:Run(2)
+    w.now = w.now + 1
+    assert(a:Profile():AddAdminMemberId(FILLER, {}))
+    w:Run(2)
+    w.now = w.now + 1
+    assert(d:Profile():getMemberByID(WINNER):IncrementPoints({ profile = d:Profile() }))
+    w:Run(2)
+    Drain(w, b)
+    equal(Points(b, WINNER), before + 2, "admins: both changes applied after the import")
+    NoErrors(w, "admins")
+end
+
+-- Consumables config received while importing is applied afterwards.
+do
+    local w = H.NewWorld()
+    local a, b = w:Peer(COORD), w:Peer(JOINER)
+    for _, peer in ipairs({ a, b }) do
+        for _, name in ipairs({ "Consumables", "ConsumablesRouting", "ConsumablesWorkflow", "ConsumablesSync" }) do
+            LoadInto(peer, "SpectrumFederation/modules/LootHelper/" .. name .. ".lua")
+        end
+    end
+    local jobs = Sliced(b)
+    a:CreateProfile("Raid", MEMBERS, { JOINER })
+    History(w, a, 24)
+    a.Sync:Enable()
+    b.Sync:Enable()
+    b.profileId = a.profileId
+    StartJoin(w, a)
+    assert(a.SF.Consumables.AddRequestedItem(a:Profile(), COORD, 404, { skipPermission = true }))
+    a.Sync:BroadcastConsumablesConfig(a:Profile())
+    w:Run(2)
+    check(jobs.HasJob("profile:" .. a.profileId), "held config: importing")
+    Drain(w, b)
+    check(b.SF.Consumables.IsRequested(b:Profile(), 404), "held config: applied after the import")
+    NoErrors(w, "held config")
+end
+
+------------------------------------------------------------------------------
+-- The import keeps the authority it was accepted under
+------------------------------------------------------------------------------
+do
+    local w = H.NewWorld()
+    local a, b, c = w:Peer(COORD), w:Peer(JOINER), w:Peer(CONTROL)
+    for _, peer in ipairs({ a, b, c }) do
+        for _, name in ipairs({ "Consumables", "ConsumablesRouting", "ConsumablesWorkflow", "ConsumablesSync" }) do
+            LoadInto(peer, "SpectrumFederation/modules/LootHelper/" .. name .. ".lua")
+        end
+    end
+    Sliced(b)
+    a:CreateProfile("Raid", MEMBERS, { JOINER, CONTROL })
+    History(w, a, 24)
+    local Consumables = a.SF.Consumables
+    assert(Consumables.AddRequestedItem(a:Profile(), COORD, 201, { skipPermission = true }))
+    a.Sync:Enable()
+    c.Sync:Enable()
+    b.online = false
+    b.profileId, c.profileId = a.profileId, a.profileId
+    StartJoin(w, a)
+    assert(c:Profile(), "the successor has the profile")
+
+    -- The successor misses the coordinator's last change.
+    w.drop = function(message, peer) return message.msgType == "CONSUMABLES_CONFIG" and (peer == c or peer == b) end
+    assert(Consumables.AddRequestedItem(a:Profile(), COORD, 202, { skipPermission = true }))
+    a.Sync:BroadcastConsumablesConfig(a:Profile())
+    w:Run(2)
+    b.online = true
+    b.Sync:Enable()
+    w:Run(45)
+    check(b:Profile() == nil and b.SF.LootJobs.HasJob("profile:" .. a.profileId), "provenance: importing")
+    local oldEpoch = b.Sync.state.coordEpoch
+    local epoch = Takeover(w, c)
+    w:Run(5)
+    equal(b.Sync.state.coordEpoch, epoch, "provenance: with nothing waiting the takeover applies at once")
+    Drain(w, b)
+
+    local mark = b.SF.ConsumablesSync.CoordinatorWatermark(b:Profile())
+    equal(mark and mark.epoch, oldEpoch, "provenance: the import is stamped with the epoch it arrived under")
+    local seq = b:Profile()._consumables.configSeq
+
+    -- The successor changes its own copy, reaching the same sequence number.
+    assert(c.SF.Consumables.AddRequestedItem(c:Profile(), CONTROL, 303, { skipPermission = true }))
+    equal(c:Profile()._consumables.configSeq, seq, "provenance: equal sequence numbers")
+    w.drop = nil
+    c.Sync:BroadcastConsumablesConfig(c:Profile())
+    w:Deliver()
+    check(b.SF.Consumables.IsRequested(b:Profile(), 303) and not b.SF.Consumables.IsRequested(b:Profile(), 202),
+        "provenance: the successor's config replaces the old one")
+    NoErrors(w, "provenance")
+end
+
+------------------------------------------------------------------------------
+-- The window shows that the profile is on its way
+------------------------------------------------------------------------------
+local function Window(peer)
+    local env, SF = peer.env, peer.SF
+    env.IsInRaid = function() return true end
+    local shown = false
+    local frame = { Content = {} }
+    function frame:IsShown() return shown end
+    function frame:Show() shown = true end
+    function frame:Hide() shown = false end
+    local ui = { play = false }
+    SF.LootHelperWindow = SF.LootHelperWindow or {}
+    local LH = SF.LootHelperWindow
+    LH.Window = {
+        Create = function() return frame end,
+        GetFrame = function() return frame end,
+        SetProfileName = function() end,
+        SetPointName = function() end,
+        SetRewardPotHeader = function() end,
+        SetPlayButtonVisible = function(_, visible) ui.play = visible and true or false end,
+        SetSessionActive = function() end,
+        SetLocked = function() end,
+        IsMinimized = function() return false end,
+    }
+    LH.RosterView = { new = function()
+        return { Render = function(_, rows, meta) ui.rows, ui.text = #rows, meta and meta.emptyText end }
+    end }
+    SF.LocaleText = SF.LocaleText or function(_, fallback) return fallback end
+    LoadInto(peer, "SpectrumFederation/modules/UI/LootHelper/RosterModel.lua")
+    LoadInto(peer, "SpectrumFederation/modules/UI/LootHelper/Controller.lua")
+    local Controller = LH.Controller
+    Controller.ApplyStyle = function() end
+    Controller:Init()
+    ui.shown = function() return shown end
+    return Controller, ui
+end
+
+do
+    local w, a, b, jobs = Raid()
+    local Controller, ui = Window(b)
+    Frame(w, b)
+    check(not ui.shown(), "window: hidden with no profile")
+    StartJoin(w, a)
+    check(jobs.HasJob("profile:" .. a.profileId), "window: importing")
+    check(ui.shown(), "window: shown while the session profile is received")
+    Frame(w, b)
+    check(ui.text and ui.text:find("Receiving", 1, true) ~= nil, "window: says so")
+    equal(ui.rows, 0, "window: with no roster from the partial profile")
+    check(not ui.play, "window: and no session control")
+    check(b.SF:GetActiveProfile() == nil, "window: nothing is selected yet")
+
+    Controller:HideWindow("test")
+    Frame(w, b)
+    check(not ui.shown(), "window: a manual hide stands")
+    Controller:ShowWindow("test")
+    check(ui.shown(), "window: manual show works while receiving")
+
+    b.SF.lootHelperDB.enabled = false
+    Controller:EvaluateVisibility("test")
+    check(not ui.shown(), "window: disabled stays hidden")
+    b.SF.lootHelperDB.enabled = true
+    b.env.IsInRaid = function() return false end
+    Controller:EvaluateVisibility("test")
+    check(not ui.shown(), "window: outside a raid the usual rule applies")
+    b.env.IsInRaid = function() return true end
+    Controller:EvaluateVisibility("test")
+
+    Drain(w, b)
+    check(ui.shown() and b.SF:GetActiveProfile() ~= nil, "window: stays, now with the profile")
+    check(not tostring(ui.text):find("Receiving", 1, true), "window: redrawn from the published profile")
+    NoErrors(w, "window")
+end
+
+for _, ending in ipairs({ "failure", "end", "reset" }) do
+    local label = "window " .. ending
+    local w, a, b = Raid()
+    local _, ui = Window(b)
+    if ending == "failure" then
+        local original = b.SF.LootProfile._originals.ImportSnapshot
+        b.SF.LootProfile._originals.ImportSnapshot = function()
+            b.SF.LootJobs.Step()
+            b.SF.LootProfile._originals.ImportSnapshot = original
+            error("simulated import failure")
+        end
+    end
+    StartJoin(w, a)
+    check(ui.shown(), label .. ": shown while receiving")
+    if ending == "failure" then
+        Drain(w, b)
+        w.errors = {}
+    elseif ending == "end" then
+        assert(a.Sync:EndSession())
+        w:Run(2)
+    else
+        b.SF:ResetAllLootHelperSettings()
+        Drain(w, b)
+    end
+    check(not ui.shown(), label .. ": hidden again")
+    NoErrors(w, label)
 end
 
 finish()
