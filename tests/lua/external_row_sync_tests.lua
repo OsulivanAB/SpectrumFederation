@@ -433,7 +433,7 @@ do -- Manual sync reaches the repair without waiting for the backoff.
     NoErrors(w, "manual")
 end
 
-do -- Safe mode: manual sync says it did not start, and claims nothing.
+do -- Safe mode: manual sync reports a failure, and claims nothing.
     for _, scope in ipairs({ "local", "session" }) do
         local label = scope .. " safe mode"
         local w, a, _, c = Raid()
@@ -479,9 +479,8 @@ do -- Safe mode: manual sync says it did not start, and claims nothing.
         equal(ok, false, label .. ": manual sync does not report success")
         equal(status, "safe_mode", label .. ": it names the reason")
         local said = SlashSync()
-        check(said:find("did not start", 1, true) ~= nil and said:find("Safe mode", 1, true) ~= nil,
-            label .. ": the slash command says why (" .. said .. ")")
-        check(said:find("requested", 1, true) == nil, label .. ": it does not claim a request")
+        -- The existing generic reply, and only that: no success, no new wording.
+        equal(said, "Manual sync failed.", label .. ": the slash command reports the failure")
         equal(Outstanding(), 0, label .. ": no request is kept")
         w:Run(5)
         equal(w:Count("EXT_ROWS_REQ", RAIDER) - before, 0, label .. ": nothing is sent")

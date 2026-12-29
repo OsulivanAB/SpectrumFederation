@@ -130,6 +130,9 @@ function SF:RegisterLootHelperSlashCommands()
 
         local ok, status = SF.LootHelperSync:RequestManualSync(reason or "slash_manual_sync")
         if not ok then
+            -- Safe mode has no wording of its own: it takes the generic failure
+            -- reply below, and RequestManualSync logs the reason to SF.Debug.
+            if status == "safe_mode" then status = nil end
             if status == "is coordinator" then
                 SF:PrintInfo("You are the session coordinator, so your local profile already defines the session state.")
             elseif status == "no active session" then
@@ -140,9 +143,6 @@ function SF:RegisterLootHelperSlashCommands()
                 SF:PrintError("The active session does not have a valid profile selected.")
             elseif status == "sync_busy" then
                 return
-            elseif status == "safe_mode" then
-                local text = "Synchronization did not start. Safe mode is on; run /sf loot sync again after it ends."
-                SF:PrintWarning((SF.LocaleText and SF.LocaleText("LOOT_SYNC_SAFE_MODE", text)) or text)
             else
                 SF:PrintError(tostring(status or "Manual sync failed."))
             end
