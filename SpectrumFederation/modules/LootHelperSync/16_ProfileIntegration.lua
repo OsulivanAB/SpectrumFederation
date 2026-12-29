@@ -1867,6 +1867,10 @@ function Sync:_AutomaticBisBackfillBlocked()
             end
         end
     end
+    -- An external row pull can still deliver an earlier award, between pages too.
+    if self._ExternalRowPullPending and self:_ExternalRowPullPending() then
+        return true
+    end
     return false
 end
 

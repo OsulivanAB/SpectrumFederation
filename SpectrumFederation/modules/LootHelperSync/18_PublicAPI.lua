@@ -502,6 +502,17 @@ function Sync:RequestManualSync(reason)
         end
     end
 
+    if outcome == "already_synced" and profile and self.ExternalRowRepairStatus then
+        local external = self:ExternalRowRepairStatus()
+        if external == "needed" then
+            -- Safe mode registers no external-row request, so none is claimed.
+            -- A later heartbeat or manual sync asks once bulk is allowed.
+            outcome = self:IsBulkTransferAllowed() and "log_sync_requested" or "safe_mode"
+        elseif external == "in_progress" then
+            outcome = "log_sync_in_progress"
+        end
+    end
+
     self.state._sentJoinStatusForSessionId = nil
     self.state._sentJoinStatusType = nil
     self.state._userSyncGeneration = (tonumber(self.state._userSyncGeneration) or 0) + 1
@@ -510,6 +521,13 @@ function Sync:RequestManualSync(reason)
     self.state._userInitiatedSync = true
     self:SendJoinStatus()
     self.state._userInitiatedSync = nil
+
+    if outcome == "safe_mode" then
+        if SF.Debug then
+            SF.Debug:Info("SYNC", "Manual sync not started: safe mode (reason=%s)", tostring(reason or "manual_sync"))
+        end
+        return false, outcome
+    end
 
     if (outcome == "profile_sync_requested" or outcome == "log_sync_requested")
         and (tonumber(self.state._userSyncRegisteredCount) or 0) == 0
@@ -682,6 +700,10 @@ function Sync:OnGroupRosterUpdate()
     end
     if self._AttachConsumablesDescriptor then
         self:_AttachConsumablesDescriptor(payload, profileId)
+    end
+    -- An announcement without the digest would erase the one a client holds.
+    if self._AttachExternalRowDigest then
+        self:_AttachExternalRowDigest(payload, profileId)
     end
 
     -- Find targets who are in-group but haven't been announced to for this sessionId
@@ -970,6 +992,11 @@ function Sync:_ResetSessionState(reason)
     self.state._bisBackfillPendingReason = nil
     self.state._suppressedBisOutcomes = nil
     self.state._suppressedBisByLogId = nil
+    self.state.externalRowsRemote = nil
+    self.state.externalRowPulls = nil
+    self.state.externalRowPullScheduled = nil
+    self.state.externalRowServes = nil
+    self.state.externalRowSends = nil
 
     -- Clear session metadata
     self.state.helpers = {}
@@ -1400,6 +1427,9 @@ function Sync:ReannounceSession()
     end
     if self._AttachConsumablesDescriptor then
         self:_AttachConsumablesDescriptor(payload, profileId)
+    end
+    if self._AttachExternalRowDigest then
+        self:_AttachExternalRowDigest(payload, profileId)
     end
 
     if SF.Debug then

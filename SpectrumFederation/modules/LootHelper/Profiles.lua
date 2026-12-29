@@ -723,6 +723,9 @@ function LootProfile:_ReplaceLogById(logId, replacementLog)
 
     local previous = self._lootLogs[idx]
     self._lootLogs[idx] = replacementLog
+    if self._identityProjection then
+        self._identityProjection.orderedLogs = nil
+    end
     self._logIndex = self._logIndex or {}
     self._logById = self._logById or {}
     self._logFingerprintIndex = self._logFingerprintIndex or {}
@@ -1067,6 +1070,17 @@ function LootProfile:GetIdentityProjection()
     return self:ApplyIdentityProjection({ force = true })
 end
 
+-- Slot state, specs and award winners depend on replay order. A cached
+-- projection that no longer holds it is replayed before it is read.
+function LootProfile:GetSlotProjection()
+    local Identity = SF.LootHelperIdentity
+    local result = self:GetIdentityProjection()
+    if result and Identity and Identity.CachedOrderHolds and not Identity.CachedOrderHolds(self) then
+        return self:ApplyIdentityProjection({ force = true })
+    end
+    return result
+end
+
 function LootProfile:GetIdentityMembers(memberId)
     local Identity = SF.LootHelperIdentity
     memberId = ProjectionId(self, memberId)
@@ -1205,7 +1219,7 @@ end
 
 function LootProfile:GetIdentityArmor(memberId)
     memberId = ProjectionId(self, memberId)
-    local result = self:GetIdentityProjection()
+    local result = self:GetSlotProjection()
     if memberId and result and result.armor then
         return result.armor[memberId] or {}
     end
@@ -1214,7 +1228,7 @@ end
 
 function LootProfile:GetIdentityBisSlots(memberId)
     memberId = ProjectionId(self, memberId)
-    local result = self:GetIdentityProjection()
+    local result = self:GetSlotProjection()
     if memberId and result and result.bis and result.bis.slotsByMember then
         return result.bis.slotsByMember[memberId]
     end
@@ -1223,7 +1237,7 @@ end
 
 function LootProfile:GetIdentityAwardPool(memberId)
     memberId = ProjectionId(self, memberId)
-    local result = self:GetIdentityProjection()
+    local result = self:GetSlotProjection()
     if memberId and result and result.bis and result.bis.poolByMember then
         return result.bis.poolByMember[memberId] or {}
     end
@@ -1232,7 +1246,7 @@ end
 
 function LootProfile:GetIdentityLegacyOrigins(memberId)
     memberId = ProjectionId(self, memberId)
-    local result = self:GetIdentityProjection()
+    local result = self:GetSlotProjection()
     if memberId and result and result.bis and result.bis.legacyOriginsByMember then
         return result.bis.legacyOriginsByMember[memberId] or {}
     end
@@ -1264,7 +1278,7 @@ function LootProfile:GetGearOverrideCompatibleAwards(memberId, slot)
     if not (Bis and Bis.ClassifyItem and Bis.ItemFitsSlot) then
         return options
     end
-    local result = self:GetIdentityProjection()
+    local result = self:GetSlotProjection()
     local state = result and result.bis and result.bis.state
     local board = result and result.bis and result.bis.slotsByMember and result.bis.slotsByMember[memberId]
     local cell = board and board[slot]
@@ -1308,7 +1322,7 @@ function LootProfile:PlaceGearOverrideAward(memberId, slot, awardRef)
     if type(slot) ~= "string" or type(awardRef) ~= "table" then
         return false, "Select loot for an equipment slot."
     end
-    local result = self:GetIdentityProjection()
+    local result = self:GetSlotProjection()
     local state = result and result.bis and result.bis.state
     local board = self:GetIdentityBisSlots(memberId)
     local cell = board and board[slot]
@@ -2488,6 +2502,54 @@ function LootProfile:GetRCAwardLogId(awardKey)
 	return self._rcAwardIndex[awardKey]
 end
 
+-- Rows whose stored history id predates realm normalization, by today's form.
+-- Rebuilt only after the history changes. Not part of the saved profile.
+local legacyHistoryIds = setmetatable({}, { __mode = "k" })
+
+-- The form in which award ids are compared. Stored ids are not changed.
+local function AwardIdentity(awardKey)
+	local compact = SF.LootLog and SF.LootLog.CompactHistoryId
+	if compact then
+		return compact(awardKey)
+	end
+	return awardKey
+end
+
+-- The stored id of the history row with this identity, in either realm spelling.
+function LootProfile:FindHistoryLogId(awardKey)
+	if type(awardKey) ~= "string" or awardKey == "" or not self._logIndex then
+		return nil
+	end
+	if self._logIndex[awardKey] then
+		return awardKey
+	end
+	local compact = SF.LootLog and SF.LootLog.CompactHistoryId
+	if not compact then
+		return nil
+	end
+	local key = compact(awardKey)
+	if self._logIndex[key] then
+		return key
+	end
+	local logs = self._lootLogs or {}
+	local revision = tonumber(self._lootLogRevision) or 0
+	local cached = legacyHistoryIds[self]
+	if not (cached and cached.logs == logs and cached.size == #logs and cached.revision == revision) then
+		cached = { logs = logs, size = #logs, revision = revision, ids = {} }
+		for i = 1, #logs do
+			local id = logs[i]._externalId
+			if type(id) == "string" then
+				local today = compact(id)
+				if today ~= id and (not cached.ids[today] or id < cached.ids[today]) then
+					cached.ids[today] = id
+				end
+			end
+		end
+		legacyHistoryIds[self] = cached
+	end
+	return cached.ids[key]
+end
+
 function LootProfile:ShouldRecordBonusRoll()
 	local cfg = self:GetRCLootCouncilIntegrationConfig()
 	return cfg.recordAwards == true
@@ -2567,7 +2629,7 @@ function LootProfile:_IndexSourceConsistentBisOutcomes()
 		local eventType = log.GetEventType and log:GetEventType() or log._eventType
 		local data = log.GetEventData and log:GetEventData() or log._data
 		if eventType == types.RC_LOOT_COUNCIL and type(data) == "table" and type(data.awardKey) == "string" and data.awardKey ~= "" then
-			rcByKey[data.awardKey] = log
+			rcByKey[AwardIdentity(data.awardKey)] = log
 		end
 	end
 	for i = 1, #logs do
@@ -2575,7 +2637,7 @@ function LootProfile:_IndexSourceConsistentBisOutcomes()
 		local eventType = log.GetEventType and log:GetEventType() or log._eventType
 		if eventType == types.BIS_OUTCOME then
 			local data = log.GetEventData and log:GetEventData() or log._data
-			local awardKey = type(data) == "table" and data.awardKey or nil
+			local awardKey = type(data) == "table" and AwardIdentity(data.awardKey) or nil
 			if type(awardKey) == "string" and not covered[awardKey]
 				and Bis and Bis.IsOutcomeSourceConsistent
 				and Bis.IsOutcomeSourceConsistent(data, rcByKey[awardKey]) then
@@ -2594,14 +2656,16 @@ function LootProfile:HasSourceConsistentBisOutcome(awardKey)
 	if not (Bis and Bis.IsOutcomeSourceConsistent) then
 		return false
 	end
-	local rcId = self:GetRCAwardLogId(awardKey)
+	local rcId = self:GetRCAwardLogId(awardKey) or self:FindHistoryLogId(awardKey)
 	local rcLog = rcId and self._logById and self._logById[rcId] or nil
+	local identity = AwardIdentity(awardKey)
 	local outcomeType = SF.LootLogEventTypes and SF.LootLogEventTypes.BIS_OUTCOME
 	for _, log in ipairs(self._lootLogs or {}) do
 		local eventType = log.GetEventType and log:GetEventType() or log._eventType
 		if eventType == outcomeType then
 			local data = log.GetEventData and log:GetEventData() or log._data
-			if type(data) == "table" and data.awardKey == awardKey and Bis.IsOutcomeSourceConsistent(data, rcLog) then
+			if type(data) == "table" and AwardIdentity(data.awardKey) == identity
+				and Bis.IsOutcomeSourceConsistent(data, rcLog) then
 				return true
 			end
 		end
@@ -2611,11 +2675,10 @@ end
 
 -- Replay can reject an earlier source-consistent ASSIGNED when the slot is
 -- already occupied and accept a later OVERFLOW. The visible row is that
--- outcomeWinner. A fresh identity projection is reused; a stale one is
--- rebuilt once for this pass. NOT_BIS winners stay stored and hidden.
+-- outcomeWinner. A projection that holds replay order is reused; otherwise it
+-- is rebuilt once for this pass. NOT_BIS winners stay stored and hidden.
 -- Historical rows are left in place.
 function LootProfile:_AutomaticBisDisplayWinners()
-	local logs = self._lootLogs or {}
 	local function winnersOf(result)
 		local state = result and result.bis and result.bis.state
 		if state and type(state.outcomeWinner) == "table" then
@@ -2623,18 +2686,7 @@ function LootProfile:_AutomaticBisDisplayWinners()
 		end
 		return nil
 	end
-	local projection = self._identityProjection
-	local ordered = projection and projection.orderedLogs
-	if type(ordered) == "table" and #ordered == #logs then
-		local winners = winnersOf(projection)
-		if winners then
-			return winners
-		end
-	end
-	if self.ApplyIdentityProjection then
-		return winnersOf(self:ApplyIdentityProjection({ force = true }))
-	end
-	return nil
+	return winnersOf(self:GetSlotProjection())
 end
 
 function LootProfile:HiddenLootLogIds()
@@ -2656,12 +2708,19 @@ function LootProfile:HiddenLootLogIds()
 	local ordered = (Identity and Identity.OrderLogs and Identity.OrderLogs(logs)) or logs
 	-- Index every RC source first. Outcome timestamps can sort ahead of the
 	-- history timestamp, and source consistency still has to see that RC row.
+	local compact = LootLog and LootLog.CompactHistoryId or function(id) return id end
 	for i = 1, #logs do
 		local log = logs[i]
 		local eventType = log.GetEventType and log:GetEventType() or log._eventType
 		local id = log.GetID and log:GetID() or log._id
 		if eventType == types.BONUS_ROLL and type(id) == "string" then
-			bonusIds[id] = true
+			-- One roll saved under both realm spellings is listed once.
+			local identity = compact(id)
+			local listed = bonusIds[identity]
+			if listed then
+				hidden[listed < id and id or listed] = true
+			end
+			bonusIds[identity] = listed and listed < id and listed or id
 		end
 	end
 	for i = 1, #logs do
@@ -2670,19 +2729,19 @@ function LootProfile:HiddenLootLogIds()
 		local data = log.GetEventData and log:GetEventData() or log._data
 		if eventType == types.RC_LOOT_COUNCIL and type(data) == "table" and type(data.awardKey) == "string" then
 			local replaced = false
-			if data.responseId == "BONUS_ROLL" and LootLog and LootLog.MakeBonusRollExternalId then
+			if data.responseId == "BONUS_ROLL" and LootLog and LootLog.MakeLegacyBonusRollExternalId then
 				local author = (log.GetAuthor and log:GetAuthor()) or log._author
-				local replacement = LootLog.MakeBonusRollExternalId(author, data.rcAwardId, data.member, data.itemLink or data.itemString, data.owner)
-				replaced = type(replacement) == "string" and bonusIds[replacement] == true
+				local replacement = LootLog.MakeLegacyBonusRollExternalId(author, data)
+				replaced = type(replacement) == "string" and bonusIds[compact(replacement)] ~= nil
 			end
 			if replaced then
 				local id = log.GetID and log:GetID() or log._id
 				if type(id) == "string" then
 					hidden[id] = true
 				end
-				replacedBonusKeys[data.awardKey] = true
+				replacedBonusKeys[compact(data.awardKey)] = true
 			else
-				rcByKey[data.awardKey] = log
+				rcByKey[compact(data.awardKey)] = log
 			end
 		end
 	end
@@ -2693,8 +2752,8 @@ function LootProfile:HiddenLootLogIds()
 			local data = log.GetEventData and log:GetEventData() or log._data
 			local id = log.GetID and log:GetID() or log._id
 			if type(id) == "string" and type(data) == "table" then
-				local awardKey = data.awardKey
-				local rcLog = type(awardKey) == "string" and rcByKey[awardKey] or nil
+				local awardKey = type(data.awardKey) == "string" and compact(data.awardKey) or nil
+				local rcLog = awardKey and rcByKey[awardKey] or nil
 				local rcData = rcLog and ((rcLog.GetEventData and rcLog:GetEventData()) or rcLog._data)
 				local bonusSource = type(rcData) == "table" and rcData.responseId == "BONUS_ROLL"
 				if type(awardKey) == "string" and (replacedBonusKeys[awardKey] or bonusSource) then
@@ -2745,9 +2804,10 @@ function LootProfile:TryAddRCLootCouncilAward(canonical)
 	if type(awardKey) ~= "string" or awardKey == "" then
 		return false, "invalid_award"
 	end
-	local existingId = self:GetRCAwardLogId(awardKey)
+	local storedId = self:FindHistoryLogId(awardKey)
+	local existingId = self:GetRCAwardLogId(awardKey) or storedId
 	local existing = existingId and self._logById and self._logById[existingId] or nil
-	if existing or (self._logIndex and self._logIndex[awardKey]) then
+	if existing or storedId then
 		-- A follower may already have stored the RC row. Becoming coordinator
 		-- and seeing the award again still has to freeze the missing outcome.
 		-- Open log repairs defer that freeze until the missing history arrives.
@@ -2781,6 +2841,7 @@ function LootProfile:TryAddRCLootCouncilAward(canonical)
 	if not eventType or not eventData then
 		return false, "invalid_award"
 	end
+	eventData.member = self:_SavedRealmSpelling(memberId)
 
 	-- skipPermission is required here: LootLog.new() otherwise checks the
 	-- UI-selected lootHelperDB.activeProfile, which can differ from this
@@ -2822,7 +2883,7 @@ function LootProfile:TryAddBonusRoll(canonical)
 	if type(awardKey) ~= "string" or awardKey == "" then
 		return false, "invalid_award"
 	end
-	if self._logIndex and self._logIndex[awardKey] then
+	if self:FindHistoryLogId(awardKey) then
 		return false, "duplicate"
 	end
 	local memberId = canonical.winner
@@ -2837,6 +2898,7 @@ function LootProfile:TryAddBonusRoll(canonical)
 	if not eventType or not eventData then
 		return false, "invalid_award"
 	end
+	eventData.member = self:_SavedRealmSpelling(memberId)
 	local logEntry = SF.LootLog.new(eventType, eventData, {
 		profile = self,
 		author = canonical.awarder,
@@ -2881,7 +2943,7 @@ function LootProfile:EvaluateRCBisConflict(opts)
     end
     local awardMember = opts.memberId or opts.awardMember
     -- Occupancy and spec are keyed by the roster's spelling; logs keep the caller's.
-    awardMember = awardMember and ProjectionId(self, awardMember) or awardMember
+    awardMember = awardMember and ProjectionId(self, self:_SavedRealmSpelling(awardMember)) or awardMember
     local response = opts.response
     local meta = opts.meta
     if meta == nil and (opts.responseId ~= nil or opts.typeCode ~= nil or opts.isAwardReason ~= nil) then
@@ -2894,6 +2956,8 @@ function LootProfile:EvaluateRCBisConflict(opts)
     local entry = self:MatchBisQualifyingResponse(response, meta)
     local qualified = entry ~= nil
     local classif = Bis.ClassifyItem(opts.itemLink or opts.itemString)
+    -- Before the spec read: a replay here rewrites member specs.
+    local projection = self:GetSlotProjection()
     local member = awardMember and self.getMemberByID and self:getMemberByID(awardMember) or nil
     local storedSpec = member and member.GetSpecId and member:GetSpecId() or nil
     local specId = Bis.ResolveRecipientSpec(awardMember, storedSpec)
@@ -2904,7 +2968,7 @@ function LootProfile:EvaluateRCBisConflict(opts)
     local occupancy = {}
     if awardMember and Bis.LiveOccupancyFromProjection then
         occupancy = Bis.LiveOccupancyFromProjection(
-            self:GetIdentityProjection(),
+            projection,
             awardMember,
             opts.excludeAwardKey
         )
@@ -2955,11 +3019,11 @@ function LootProfile:_BuildLegacyBonusRollLog(rcLog)
     if type(itemString) ~= "string" or itemString == "" then
         itemString = LootLog.ExtractItemString and LootLog.ExtractItemString(itemLink) or nil
     end
-    local awardKey = LootLog.MakeBonusRollExternalId(author, data.rcAwardId, data.member, itemLink or itemString, data.owner)
+    local awardKey = LootLog.MakeLegacyBonusRollExternalId(author, data)
     if type(awardKey) ~= "string" or awardKey == "" then
         return nil, "invalid_award"
     end
-    if self._logIndex and self._logIndex[awardKey] then
+    if self:FindHistoryLogId(awardKey) then
         return nil, "duplicate"
     end
     local eventType = SF.LootLogEventTypes and SF.LootLogEventTypes.BONUS_ROLL
@@ -3043,8 +3107,9 @@ function LootProfile:_CollectLegacyBonusRollLogs(rcLogs)
     for i = 1, #rcLogs do
         local logEntry = self:_BuildLegacyBonusRollLog(rcLogs[i])
         local id = logEntry and logEntry.GetID and logEntry:GetID() or nil
-        if logEntry and type(id) == "string" and not seen[id] then
-            seen[id] = true
+        local identity = id and SF.LootLog.CompactHistoryId(id)
+        if logEntry and type(id) == "string" and not seen[identity] then
+            seen[identity] = true
             pending[#pending + 1] = logEntry
         end
     end
@@ -3101,13 +3166,14 @@ function LootProfile:_DropProjectionThatKeepsBonusRollOutcome()
         return false
     end
     for awardKey, logId in pairs(winners) do
-        local source = self._logById[awardKey]
+        local sourceKey = self:FindHistoryLogId(awardKey)
+        local source = sourceKey and self._logById[sourceKey] or nil
         if type(source) ~= "table" and type(logId) == "string" then
             local outcome = self._logById[logId]
             local outcomeData = outcome and ((outcome.GetEventData and outcome:GetEventData()) or outcome._data)
             local sourceId = type(outcomeData) == "table" and outcomeData.sourceLogId or nil
             if type(sourceId) == "string" then
-                source = self._logById[sourceId]
+                source = self._logById[self:FindHistoryLogId(sourceId) or sourceId]
             end
         end
         local sourceData = source and ((source.GetEventData and source:GetEventData()) or source._data)
@@ -3188,7 +3254,7 @@ function LootProfile:_MaybeWriteAutomaticBisOutcome(rcLog, opts)
     end
     local covered = opts and opts.covered
     if type(covered) == "table" then
-        if covered[canonical.awardKey] then
+        if covered[AwardIdentity(canonical.awardKey)] then
             return false, "outcome_exists"
         end
     elseif self:HasSourceConsistentBisOutcome(canonical.awardKey) then
@@ -3346,7 +3412,7 @@ function LootProfile:_PumpAutomaticBisBackfill()
                 if built then
                     bonusLogs[#bonusLogs + 1] = built
                 end
-            elseif rcLog and not covered[awardKey] then
+            elseif rcLog and not covered[AwardIdentity(awardKey)] then
                 local quiet = opts.silent == true or #keys > 1
                 local writeOpts = {
                     silent = quiet,
@@ -3355,7 +3421,7 @@ function LootProfile:_PumpAutomaticBisBackfill()
                 }
                 local ok = self:_MaybeWriteAutomaticBisOutcome(rcLog, writeOpts)
                 if ok then
-                    covered[awardKey] = true
+                    covered[AwardIdentity(awardKey)] = true
                     job.wrote = (job.wrote or 0) + 1
                     wroteNow = wroteNow + 1
                 end
@@ -3486,7 +3552,7 @@ function LootProfile:_AppendMissingAwardsToAutomaticBisBackfill()
         local awardKey = type(data) == "table" and data.awardKey or nil
         local isLegacyBonus = eventType == types.RC_LOOT_COUNCIL and type(data) == "table" and data.responseId == "BONUS_ROLL"
         if eventType == types.RC_LOOT_COUNCIL and type(awardKey) == "string" and not seen[awardKey]
-            and (isLegacyBonus or not covered[awardKey]) then
+            and (isLegacyBonus or not covered[AwardIdentity(awardKey)]) then
             seen[awardKey] = true
             job.keys[#job.keys + 1] = awardKey
             job._awardTailDirty = true
@@ -3529,7 +3595,7 @@ function LootProfile:ReconcileMissingAutomaticBisOutcomes()
         local awardKey = type(data) == "table" and data.awardKey or nil
         local isLegacyBonus = eventType == types.RC_LOOT_COUNCIL and type(data) == "table" and data.responseId == "BONUS_ROLL"
         if eventType == types.RC_LOOT_COUNCIL and type(awardKey) == "string" and not queued[awardKey]
-            and (isLegacyBonus or not covered[awardKey]) then
+            and (isLegacyBonus or not covered[AwardIdentity(awardKey)]) then
             queued[awardKey] = true
             keys[#keys + 1] = awardKey
         end
@@ -3554,7 +3620,7 @@ function LootProfile:ApplyRCAutoBisOutcome(rcLog, canonical, opts)
     local awardKey = canonical.awardKey
     local covered = opts and opts.covered
     if type(covered) == "table" then
-        if covered[awardKey] then
+        if covered[AwardIdentity(awardKey)] then
             return false, "outcome_exists"
         end
     elseif self:HasSourceConsistentBisOutcome(awardKey) then
@@ -3794,7 +3860,7 @@ function LootProfile:ApplyBisOverride(action, opts)
         end
         eventData.awardRef = { kind = ref.kind, id = ref.id }
         eventData.sourceLogId = ref.id
-        local result = self:GetIdentityProjection()
+        local result = self:GetSlotProjection()
         local state = result and result.bis and result.bis.state
         local key = SF.LootHelperBis and SF.LootHelperBis.AwardRefKey and SF.LootHelperBis.AwardRefKey(ref.kind, ref.id)
         local award = state and key and state.awards and state.awards[key]
@@ -3829,7 +3895,7 @@ function LootProfile:ApplyBisOverride(action, opts)
         eventData.slotBinding = opts.slotBinding
         local ownerMember
         local award
-        local result = self:GetIdentityProjection()
+        local result = self:GetSlotProjection()
         local state = result and result.bis and result.bis.state
         if state and state.awards then
             local key = SF.LootHelperBis.AwardRefKey(opts.awardRef.kind, opts.awardRef.id)
@@ -3912,7 +3978,7 @@ function LootProfile:ApplyBisOverride(action, opts)
         if type(opts.legacyOriginLogId) ~= "string" or opts.legacyOriginLogId == "" then
             return false, "Select a legacy opportunity."
         end
-        local result = self:GetIdentityProjection()
+        local result = self:GetSlotProjection()
         local state = result and result.bis and result.bis.state
         local ownerMember
         local award
@@ -4050,13 +4116,33 @@ function LootProfile:getMemberByID(id)
     if type(id) ~= "string" or id == "" then return nil end
     id = NormalizeMemberId(id)
 
+    -- A row under the same spelling wins over one that only matches after the
+    -- realm is normalized.
+    local exact, other = id:lower(), nil
     for _, m in ipairs(self._members or {}) do
         local mid = m.GetFullIdentifier and m:GetFullIdentifier() or m.identifier
         if type(mid) == "string" and mid ~= "" and SameMember(id, mid) then
-            return m
+            if NormalizeMemberId(mid):lower() == exact then
+                return m
+            end
+            other = other or m
         end
     end
-    return nil
+    return other
+end
+
+-- The saved id for a member named under the other realm spelling ("AzjolNerub"
+-- for a saved "Azjol-Nerub"), so new rows keep joining that member's history.
+-- Anything else is returned as given.
+function LootProfile:_SavedRealmSpelling(memberId)
+    local member = self:getMemberByID(memberId)
+    local saved = member and (member.GetFullIdentifier and member:GetFullIdentifier() or member.identifier)
+    if type(saved) == "string" and saved ~= ""
+        and NormalizeMemberId(saved):lower() ~= NormalizeMemberId(memberId):lower()
+    then
+        return saved
+    end
+    return memberId
 end
 
 -- Every member id with the member getMemberByID would return for it, in
@@ -4072,7 +4158,8 @@ function LootProfile:getMemberEntries()
         return normalized and normalized:lower() or nil
     end
 
-    local firstByKey = {}
+    local identityKey = normalize and nameUtil.IdentityKey
+    local firstByKey, firstByIdentity = {}, {}
     for _, m in ipairs(self._members or {}) do
         local mid = m.GetFullIdentifier and m:GetFullIdentifier() or m.identifier
         if type(mid) == "string" and mid ~= "" then
@@ -4080,13 +4167,22 @@ function LootProfile:getMemberEntries()
             if key and not firstByKey[key] then
                 firstByKey[key] = m
             end
+            local identity = identityKey and identityKey(mid)
+            if identity and not firstByIdentity[identity] then
+                firstByIdentity[identity] = m
+            end
         end
     end
 
     local entries = {}
     for _, id in ipairs(self:getMemberIds()) do
-        local key = Key(NormalizeMemberId(id))
-        entries[#entries + 1] = { id = id, member = key and firstByKey[key] or nil }
+        local normalized = NormalizeMemberId(id)
+        local key = Key(normalized)
+        local member = key and firstByKey[key] or nil
+        if not member and identityKey then
+            member = firstByIdentity[identityKey(normalized)]
+        end
+        entries[#entries + 1] = { id = id, member = member }
     end
     return entries
 end
@@ -4305,7 +4401,8 @@ function LootProfile:_InsertLog(lootLog, opts)
 
     -- Fan-out is only valid for an in-order append. An out-of-order insert is
     -- sorted back into history, and Attendance floors at zero, so a live delta
-    -- on the cached total can diverge from a full chronological replay.
+    -- on the cached total can diverge from a full chronological replay. RC
+    -- rows and outcomes have their own narrower proof (CanAppendOutOfOrder).
     local appendedInOrder = not previousLast or self:_CompareLogs(previousLast, lootLog)
     if appendedInOrder then
         self._logPositionIndex = self._logPositionIndex or {}
@@ -4324,14 +4421,18 @@ function LootProfile:_InsertLog(lootLog, opts)
             and Identity.FanOutBalance and Identity.FanOutBalance(self, lootLog)
         then
             -- Cached identity totals were updated in O(identity size).
-        elseif appendedInOrder
-            and Identity.CanFanOutItemAware and Identity.CanFanOutItemAware(eventType)
+        elseif Identity.CanFanOutItemAware and Identity.CanFanOutItemAware(eventType)
+            and (appendedInOrder
+                or (Identity.CanAppendOutOfOrder and Identity.CanAppendOutOfOrder(self, lootLog)))
             and Identity.FanOutItemAware and Identity.FanOutItemAware(self, lootLog)
         then
             -- Cached item-aware projection was updated from the appended log.
         else
             self:ApplyIdentityProjection({ force = true })
         end
+    elseif appendedInOrder and Identity and Identity.AppendToCachedOrder then
+        -- A row that sorts earlier stays out, so the order reads as incomplete.
+        Identity.AppendToCachedOrder(self, lootLog)
     end
 
     return true

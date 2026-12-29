@@ -145,6 +145,9 @@ local function makeProfile(rewardPot)
         GetIdentityProjection = function()
             return { armor = {}, bis = { slotsByMember = {} } }
         end,
+        GetSlotProjection = function()
+            return { armor = {}, bis = { slotsByMember = {} } }
+        end,
         GetRaidCheckAttendanceDisplay = function(_, id)
             if id == "Alice-Garona" then
                 return "96%"

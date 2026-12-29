@@ -330,6 +330,8 @@ function Sync:_SendRequestAttempt(req)
         ok = self:_SendNeedProfileReq(req, target)
     elseif req.kind == "NEED_LOGS" then
         ok = self:_SendNeedLogsReq(req, target)
+    elseif req.kind == "EXT_ROWS_REQ" then
+        ok = self:_SendExternalRowsReq(req, target)
     else
         self:_FailRequest(req, "unknown request kind: " .. tostring(req.kind))
         return
@@ -373,6 +375,10 @@ function Sync:_FailRequest(req, reason)
         SF.Debug:Info("SYNC", "Request failed (id=%s, kind=%s, attempt=%d/%d, lastTarget=%s, reason=%s)",
             tostring(req.id), tostring(req.kind), tonumber(req.attempt) or 0,
             tonumber(req.maxRetries) or 0 + 1, tostring(req.lastTarget), tostring(reason))
+    end
+
+    if req.kind == "EXT_ROWS_REQ" and self._OnExternalRowRequestFailed then
+        self:_OnExternalRowRequestFailed(req)
     end
 
     self:_MInc("sync.req.failed.total", 1)

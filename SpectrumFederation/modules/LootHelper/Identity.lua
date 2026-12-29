@@ -213,6 +213,48 @@ function Identity.CompareLogs(a, b)
     return aId < bId
 end
 
+-- One external award keeps one identity whichever realm spelling a log names.
+local function HistoryIdentity(id)
+    local compact = SF.LootLog and SF.LootLog.CompactHistoryId
+    if compact then
+        return compact(id)
+    end
+    return id
+end
+
+-- The row a reference names: the exact id, or the same award stored under the
+-- other spelling. The second lookup is built only if a reference misses.
+local function ReferenceResolver(logs, byId)
+    local aliases
+    return function(id)
+        if type(id) ~= "string" or id == "" then
+            return nil
+        end
+        local log = byId[id]
+        if log then
+            return log
+        end
+        local identity = HistoryIdentity(id)
+        log = byId[identity]
+        if log then
+            return log
+        end
+        if not aliases then
+            aliases = {}
+            for i = 1, #logs do
+                local stored = logs[i]._externalId
+                if type(stored) == "string" then
+                    local today = HistoryIdentity(stored)
+                    if today ~= stored and (not aliases[today] or stored < aliases[today]._externalId) then
+                        aliases[today] = logs[i]
+                    end
+                end
+            end
+        end
+        return aliases[identity]
+    end
+end
+
 -- Causal-then-deterministic order: per-author counters, writer-observed
 -- preOpAuthorMax, sourceLogId / sourceLogIds / targetAssignmentId edges,
 -- then CompareLogs among ready events.
@@ -354,12 +396,13 @@ function Identity.OrderLogs(logs)
         end
     end
 
+    local resolveReference = ReferenceResolver(logs, byId)
     local function addSourceEdges(data, succLog)
         local function addOne(sourceId)
             if type(sourceId) ~= "string" or sourceId == "" then
                 return
             end
-            local sourceLog = byId[sourceId]
+            local sourceLog = resolveReference(sourceId)
             if sourceLog then
                 addEdge(sourceLog, succLog)
             end
@@ -1840,6 +1883,10 @@ local function RefreshBisDerived(result)
     result.bis.hasItemAwareEvents = bisState and bisState.hasItemAwareEvents == true
 end
 
+-- Version of the replay result, which is saved with the profile. Raise it when
+-- a saved result can no longer be read or appended to: login then replays it.
+Identity.PROJECTION_VERSION = 2
+
 function Identity.Replay(logs, opts)
     Identity.replayCount = (Identity.replayCount or 0) + 1
     opts = opts or {}
@@ -1909,6 +1956,7 @@ function Identity.Replay(logs, opts)
     end
 
     local ordered = Identity.OrderLogs(logs)
+    local orderFellBack = ((Identity.lastOrderStats or {}).leftover or 0) > 0
     local logRank = {}
     for i = 1, #ordered do
         logRank[ordered[i]] = i
@@ -1918,6 +1966,7 @@ function Identity.Replay(logs, opts)
         end
     end
     causalRank = logRank
+    local resolveReference = ReferenceResolver(ordered, logById)
 
     local function ensureLocal(memberId)
         memberId = EnsureMember(partition, memberId)
@@ -2171,9 +2220,7 @@ function Identity.Replay(logs, opts)
                 end
                 SF.LootHelperBis.ApplyLog(bisState, log, {
                     rank = i,
-                    FindLog = function(id)
-                        return logById[id]
-                    end,
+                    FindLog = resolveReference,
                     GetIdentityMembers = function(memberId)
                         return ComponentList(partition, NormalizeId(memberId))
                     end,
@@ -2277,6 +2324,7 @@ function Identity.Replay(logs, opts)
         end
     end
     local result = {
+        version = Identity.PROJECTION_VERSION,
         members = members,
         identityOf = identityOf,
         points = points,
@@ -2293,6 +2341,8 @@ function Identity.Replay(logs, opts)
         appliedRelationshipIds = appliedRelationshipIds,
         impliedAdminSource = impliedAdminSource,
         orderedLogs = ordered,
+        orderFellBack = orderFellBack,
+        orderValidated = true,
         overflowByIdentity = overflowByIdentity,
         overflowKeysByIdentity = overflowKeysByIdentity,
         overflowCountsByIdentity = overflowCountsByIdentity,
@@ -2461,11 +2511,31 @@ local function ApplyBalance(profile, lootLog)
     return true
 end
 
+-- Keeps a row that was not replayed in the cached order, which then has to pass
+-- CachedOrderHolds before it is trusted again. Only for a row that sorts after
+-- every stored row. Rows the projection ignores are kept too: a stored row may
+-- be waiting on one.
+function Identity.AppendToCachedOrder(profile, lootLog)
+    local result = type(profile) == "table" and profile._identityProjection or nil
+    if type(result) ~= "table" then
+        return
+    end
+    result.orderValidated = false
+    local ordered = result.orderedLogs
+    if type(ordered) == "table" then
+        ordered[#ordered + 1] = lootLog
+    end
+end
+
 function Identity.FanOutBalance(profile, lootLog)
     if type(profile) ~= "table" then
         return false
     end
-    return WithRosterSpelling(ApplyBalance, profile, lootLog)
+    if not WithRosterSpelling(ApplyBalance, profile, lootLog) then
+        return false
+    end
+    Identity.AppendToCachedOrder(profile, lootLog)
+    return true
 end
 
 -- Replay calls ensureLocal for item-aware members so they appear in
@@ -2534,7 +2604,7 @@ local function IndexCausalLog(index, lootLog)
     end
     local preds = CollectCausalSourceIds(GetLogData(lootLog))
     for i = 1, #preds do
-        local pred = preds[i]
+        local pred = HistoryIdentity(preds[i])
         local bucket = index[pred]
         if not bucket then
             bucket = {}
@@ -2551,7 +2621,7 @@ local function UnindexCausalLog(index, lootLog)
     end
     local preds = CollectCausalSourceIds(GetLogData(lootLog))
     for i = 1, #preds do
-        local bucket = index[preds[i]]
+        local bucket = index[HistoryIdentity(preds[i])]
         if bucket then
             bucket[id] = nil
         end
@@ -2592,7 +2662,9 @@ local function ItemAwareFanOutSafe(profile, lootLog)
     end
     local preds = CollectCausalSourceIds(GetLogData(lootLog))
     for i = 1, #preds do
-        if not byId[preds[i]] then
+        if not byId[preds[i]]
+            and not (profile.FindHistoryLogId and profile:FindHistoryLogId(preds[i]))
+        then
             return false
         end
     end
@@ -2603,7 +2675,7 @@ local function ItemAwareFanOutSafe(profile, lootLog)
     if type(profile._causalDependents) ~= "table" then
         Identity.RebuildCausalDependents(profile)
     end
-    local dependents = profile._causalDependents and profile._causalDependents[selfId]
+    local dependents = profile._causalDependents and profile._causalDependents[HistoryIdentity(selfId)]
     if dependents then
         for dependentId in pairs(dependents) do
             Identity._reverseDependencyLogVisits = (Identity._reverseDependencyLogVisits or 0) + 1
@@ -2616,6 +2688,259 @@ local function ItemAwareFanOutSafe(profile, lootLog)
 end
 
 Identity.ItemAwareFanOutSafe = ItemAwareFanOutSafe
+
+-- Tests stored keys against one award identity. Compaction leaves the history
+-- id field alone, so a key without it is another award and is not compacted:
+-- the gate asks this of every stored award.
+local function AwardMatcher(identity)
+    if type(identity) ~= "string" or identity == "" then
+        return function() return false end
+    end
+    local historyField = identity:match("^[^|]*|[^|]*(|[^|]*|)")
+    return function(key)
+        if historyField and type(key) == "string" and not key:find(historyField, 1, true) then
+            return false
+        end
+        return HistoryIdentity(key) == identity
+    end
+end
+
+-- The cached order stands for replay order only while it holds every stored row
+-- and none of them waits on a later one. An appended row sorts after the rest or
+-- passed CanAppendOutOfOrder, so that is enough. A replayed order is valid; an
+-- append clears the mark and one pass over the order restores it.
+-- unplaced: stored rows the caller has not added to the order yet.
+function Identity.CachedOrderHolds(profile, unplaced)
+    local result = type(profile) == "table" and profile._identityProjection or nil
+    local ordered = type(result) == "table" and result.orderedLogs or nil
+    if type(ordered) ~= "table" or #ordered ~= #(profile._lootLogs or {}) - (unplaced or 0) then
+        return false
+    end
+    if result.orderValidated then
+        return true
+    end
+    if result.orderFellBack then
+        return false
+    end
+
+    local byId = {}
+    for i = 1, #ordered do
+        local id = GetLogId(ordered[i])
+        if id then
+            byId[id] = ordered[i]
+        end
+    end
+    local resolve = ReferenceResolver(ordered, byId)
+    local keys = {}
+    local function keyOf(author)
+        if not author then
+            return nil
+        end
+        local key = keys[author]
+        if key == nil then
+            key = CanonicalAuthorKey(author) or false
+            keys[author] = key
+        end
+        return key or nil
+    end
+
+    -- The edges OrderLogs builds, each of which must point forward.
+    local placed, highest, lowest, observed, external = {}, {}, {}, {}, {}
+    for i = 1, #ordered do
+        local row = ordered[i]
+        local key = keyOf(GetLogAuthor(row) or row._author)
+        local counter = tonumber(GetLogCounter(row))
+        if key and counter then
+            if counter > 0 then
+                if (highest[key] or 0) > counter or (observed[key] or 0) >= counter then
+                    return false
+                end
+                highest[key] = counter
+                lowest[key] = lowest[key] or counter
+            elseif highest[key] or (observed[key] or 0) >= 1 then
+                external[key] = true
+            end
+        end
+        local data = GetLogData(row)
+        if type(data) == "table" then
+            local pre = data.preOpAuthorMax
+            if type(pre) == "table" then
+                for j = 1, #pre do
+                    local entry = pre[j]
+                    if type(entry) == "table" then
+                        local seenKey = keyOf(entry.author)
+                        local seen = tonumber(entry.counter)
+                        if seenKey and seen then
+                            if seenKey == key and seen == counter then
+                                seen = seen - 1
+                            end
+                            if seen > (observed[seenKey] or 0) then
+                                observed[seenKey] = seen
+                            end
+                        end
+                    end
+                end
+            end
+            local preds = CollectCausalSourceIds(data)
+            for j = 1, #preds do
+                local target = resolve(preds[j])
+                if target and target ~= row and not placed[target] then
+                    return false
+                end
+            end
+        end
+        placed[row] = true
+    end
+    -- A counter-0 row may follow its author's counted rows only when none of
+    -- their first counters is missing.
+    for key in pairs(external) do
+        if lowest[key] ~= 1 then
+            return false
+        end
+    end
+    result.orderValidated = true
+    return true
+end
+
+-- True when appending an RC row or BIS_OUTCOME that sorts before stored rows
+-- gives the same state as a full replay. An RC source carries the master
+-- looter's history time and its outcome the writer's server time, so this
+-- order is normal. The two shapes accepted:
+--
+--   RC_LOOT_COUNCIL  only records an award under its own key, so it commutes
+--                    with every row that does not name that key, wherever
+--                    replay would place it.
+--   BIS_OUTCOME      occupies slots, so replay has to place it after every row
+--                    it could conflict with: walking back from the end of the
+--                    replayed order, only RC rows may come before its source
+--                    or an earlier row from the same author.
+--
+-- In both, no stored row may be waiting on the new one, whether it names the row
+-- (ItemAwareFanOutSafe) or an author frontier the row would satisfy. An award
+-- stored under both realm spellings always replays: replay alone decides which
+-- row records it and where an outcome belongs.
+-- lootLog is stored and not yet placed.
+function Identity.CanAppendOutOfOrder(profile, lootLog)
+    if not Identity.CachedOrderHolds(profile, 1) then
+        return false
+    end
+    local result = profile._identityProjection
+    if result.orderFellBack then
+        return false
+    end
+    local ordered = result.orderedLogs
+    local types = EventTypes()
+    local eventType = GetLogType(lootLog)
+    local isSource = eventType == types.RC_LOOT_COUNCIL
+    if not isSource and eventType ~= types.BIS_OUTCOME then
+        return false
+    end
+    local data = GetLogData(lootLog)
+    local awardKey = type(data) == "table" and data.awardKey or nil
+    local authorKey = CanonicalAuthorKey(GetLogAuthor(lootLog))
+    awardKey = HistoryIdentity(awardKey)
+    if type(awardKey) ~= "string" or awardKey == "" or not authorKey then
+        return false
+    end
+    local counter = tonumber(GetLogCounter(lootLog)) or 0
+    if not isSource and counter <= 0 then
+        return false
+    end
+
+    local matches = {}
+    local function sameAuthor(author)
+        if type(author) ~= "string" then
+            return false
+        end
+        local match = matches[author]
+        if match == nil then
+            match = CanonicalAuthorKey(author) == authorKey
+            matches[author] = match
+        end
+        return match
+    end
+
+    local sourceIdentity = not isSource and HistoryIdentity(data.sourceLogId) or nil
+    local isThisAward = AwardMatcher(isSource and awardKey or sourceIdentity)
+    local sourceRows = 0
+    local observedAuthor = false
+    local lowest
+    local logs = profile._lootLogs or {}
+    for i = 1, #logs do
+        local other = logs[i]
+        if other ~= lootLog then
+            local otherCounter = tonumber(GetLogCounter(other)) or 0
+            if otherCounter > 0 and sameAuthor(GetLogAuthor(other)) then
+                -- Replay links an author's counters in order, so a later
+                -- stored counter would have to move behind this row.
+                if counter > 0 and otherCounter >= counter then
+                    return false
+                end
+                if not lowest or otherCounter < lowest then
+                    lowest = otherCounter
+                end
+            end
+            local otherData = GetLogData(other)
+            if type(otherData) == "table" then
+                local observed = otherData.preOpAuthorMax
+                if type(observed) == "table" then
+                    for j = 1, #observed do
+                        local entry = observed[j]
+                        if type(entry) == "table" and sameAuthor(entry.author) then
+                            local seen = tonumber(entry.counter) or 0
+                            if counter > 0 and seen >= counter then
+                                return false
+                            end
+                            if seen >= 1 then
+                                observedAuthor = true
+                            end
+                        end
+                    end
+                end
+                if GetLogType(other) == types.RC_LOOT_COUNCIL and isThisAward(otherData.awardKey) then
+                    sourceRows = sourceRows + 1
+                    if isSource or sourceRows > 1 then
+                        return false
+                    end
+                end
+                if isSource then
+                    local ref = otherData.awardRef
+                    if GetLogType(other) == types.BIS_OUTCOME and isThisAward(otherData.awardKey) then
+                        return false
+                    end
+                    if type(ref) == "table" and isThisAward(ref.id) then
+                        return false
+                    end
+                end
+            end
+        end
+    end
+
+    if isSource then
+        -- A counter-0 row is linked only into an author history that is
+        -- missing its first counters: by that author's counted rows, or by a
+        -- row that observed them.
+        if lowest == nil then
+            return not observedAuthor
+        end
+        return lowest == 1
+    end
+
+    for i = #ordered, 1, -1 do
+        local prior = ordered[i]
+        if HistoryIdentity(GetLogId(prior)) == sourceIdentity then
+            return true
+        end
+        local priorCounter = tonumber(GetLogCounter(prior)) or 0
+        if priorCounter > 0 and priorCounter < counter and sameAuthor(GetLogAuthor(prior)) then
+            return true
+        end
+        if GetLogType(prior) ~= types.RC_LOOT_COUNCIL then
+            return false
+        end
+    end
+    return false
+end
 
 local function ApplyItemAware(profile, lootLog)
     if type(profile) ~= "table" or type(lootLog) ~= "table" then
@@ -2663,10 +2988,15 @@ local function ApplyItemAware(profile, lootLog)
             if type(id) ~= "string" or id == "" then
                 return nil
             end
-            if profile._logById then
-                return profile._logById[id]
+            local byId = profile._logById
+            if not byId then
+                return nil
             end
-            return nil
+            if byId[id] then
+                return byId[id]
+            end
+            local stored = profile.FindHistoryLogId and profile:FindHistoryLogId(id)
+            return stored and byId[stored] or nil
         end,
         GetIdentityMembers = function(memberId)
             memberId = NormalizeId(memberId)
@@ -2693,8 +3023,23 @@ local function ApplyItemAware(profile, lootLog)
         end,
     })
     result.bisAppendRank = rank
-    if type(result.orderedLogs) == "table" then
-        result.orderedLogs[#result.orderedLogs + 1] = lootLog
+    result.orderValidated = false
+    local ordered = result.orderedLogs
+    if type(ordered) == "table" then
+        local at = #ordered + 1
+        -- orderedLogs stays in replay order for the source: CanAppendOutOfOrder
+        -- judges its outcome by what follows it. A counter-0 source has no
+        -- predecessor or dependent, so replay emits it before the first row it
+        -- sorts ahead of.
+        if eventType == types.RC_LOOT_COUNCIL and (tonumber(GetLogCounter(lootLog)) or 0) <= 0 then
+            for i = 1, #ordered do
+                if Identity.CompareLogs(lootLog, ordered[i]) then
+                    at = i
+                    break
+                end
+            end
+        end
+        table.insert(ordered, at, lootLog)
     end
     RefreshBisDerived(result)
     if Identity.WriteProjection then

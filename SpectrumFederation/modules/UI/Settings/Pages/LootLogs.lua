@@ -292,6 +292,11 @@ local function SourceAwardAuthor(log)
 		return nil
 	end
 	local rcLog = profile:GetLogById(sourceId)
+	if not rcLog and type(profile.FindHistoryLogId) == "function" then
+		-- The source can be stored here under the other realm spelling.
+		local stored = profile:FindHistoryLogId(sourceId)
+		rcLog = stored and profile:GetLogById(stored) or nil
+	end
 	if type(rcLog) ~= "table" or not Bis.IsOutcomeSourceConsistent(data, rcLog) then
 		return nil
 	end

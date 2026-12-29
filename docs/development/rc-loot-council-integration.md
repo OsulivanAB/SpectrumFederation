@@ -86,6 +86,14 @@ Bonus rolls use the same history fields with a distinct prefix:
 
 `BonusRoll|<normalizedAwarder>|<history.id>|<normalizedWinner>|<itemString>|<normalizedOwner or "">`
 
+The realm in each name uses Blizzard's normalized form (no spaces or hyphens), which is what RCLootCouncil builds from `GetNormalizedRealmName()`. The awarder therefore matches whether it came from a short AceComm sender, a display realm name, or the master looter's own client. A winner saved on the roster under the display spelling (`Azjol-Nerub`) keeps that saved id on new rows.
+
+Rows already saved are not rewritten. A history row saved with the hyphenated spelling is still recognized as the same award or bonus roll: replayed RC history does not record it again, the legacy bonus-roll migration does not add a second replacement (it builds the id an older client would), and catch-up treats both spellings as one row. BiS replay compares award references (`BIS_OUTCOME`, gear overrides) the same way, so an outcome written against one client's spelling applies on a client that stores the other. If both spellings of one award are stored, BiS counts it once. If both spellings of one bonus roll are already stored, Loot Logs lists it once. Sync requests also treat both spellings as the same group member.
+
+The BiS projection saved with a profile carries a version (`Identity.PROJECTION_VERSION`). A projection saved by an earlier build is replayed from the logs once, at the first login, before anything reads it; later logins reuse it. Logs and author counters are not changed.
+
+On a hyphenated realm, an admin who has not updated can still derive the awarder from a short sender with the display spelling and send a second row for an award an updated admin already recorded. Every admin on such a realm should update together.
+
 The human-readable response label is audit data only and is not part of the key. Spectrum ignores RC `delete_history`; a new `history.id` is a new Spectrum event.
 
 ## Sync isolation
@@ -99,12 +107,36 @@ Valid RC and Bonus Roll external rows require all of:
 - `_counter` is the sentinel `0`
 - `_data.awardKey` is present and equals `_externalId`
 - they do not allocate or advance ordinary author counters
-- they do not enqueue gap, integrity, `AUTH_LOGS`, or convergence repair
-- a same-id / different-fingerprint collision keeps the first stored row and does not request sequential repair
+- they do not enqueue gap, integrity, `AUTH_LOGS`, or sequential convergence repair (they have their own catch-up, below)
+- a same-id / different-fingerprint collision keeps the first stored row and does not request repair
 
 Ordinary sequential Loot Logs keep their existing repair and sync behavior.
 
 Mixed-version clients that do not understand `_externalId` drop only the RC row. A snapshot is not invalidated by the presence of one RC log.
+
+## Catch-up of missed awards
+
+A live `NEW_LOG` can be missed: a reload, a disconnect, safe mode, or a message that never arrives. `modules/LootHelperSync/20_ExternalRows.lua` repairs this during a session without giving external rows a counter.
+
+- The coordinator advertises a small digest of its external row **ids** on session start, reannounce, and heartbeat (`externalRows`, 16 buckets).
+- A peer whose digest differs waits 0–500 ms, then whispers `EXT_ROWS_REQ` for one range of the differing buckets, listing the hashes of at most 100 ids it holds there. The coordinator answers with `EXT_ROWS`: the rows the peer lacks in that range, at most 25 and about 4 KB encoded, and where the next request starts. The pages continue until the ranges are covered, so no held id is left out and no message grows with the history.
+- A response is waited for from the moment the request leaves the client, not from when it was queued. A responder sends one response at a time to each requester, and to at most three non-admins at once.
+- An admin's requests also carry its own complete digest, taken when its pull began. From the first one, the coordinator pulls every non-empty bucket that differs from its own, with the same pair of messages. This covers an award the coordinator never saw. It does not wait for the admin's catch-up to list the ids. An admin that is only behind also causes this check, because a digest cannot show which side holds more. A bucket digest that has been pulled to completion is not pulled again.
+- Rows are accepted only from the canonical admin that was asked, only for an outstanding request, only for external event types, and are never used to replace a stored row.
+- While the coordinator has a pull pending, including the delay between pages, it writes no automatic BiS outcome. A completed pull has been offered every row that admin held in those buckets when it took the digest. A failed pull (no answer after a retry, an unusable response, or the session ending) releases the hold too. The deferred outcomes are then written in history order. The hold lasts as long as the pull, which grows with the coordinator's history in the differing buckets (100 ids a page, a few seconds a page).
+- Failed or unhelpful pulls back off (30 s doubling to 10 minutes) while the digests still differ. Safe mode sends nothing (a message still queued when it starts is dropped before it leaves; one already handed to the chat library cannot be recalled), keeps a paused pull, and drops incoming requests. A converged raid sends no repair traffic. `/sf loot sync` skips the backoff. In safe mode, when only external rows differ, it reports that the manual sync failed.
+- The digest is an optional field and requests only go to a peer that advertised it. Older clients ignore it and receive no new message types. The protocol version is unchanged.
+
+### Existing divergence
+
+A raid that already diverged repairs itself the next time the affected clients are updated and share a session: the missing rows are pulled from the coordinator, and the coordinator pulls what it lacks from any online updated admin. The recovered award counts toward BiS again, and an orphaned `BIS_OUTCOME` becomes visible.
+
+These cannot be repaired automatically:
+
+- A second `ASSIGNED` outcome already written while the first award was missing stays in history. Replay keeps one occupied slot, but the recorded decision is not rewritten. An admin can correct it with Gear Override.
+- A row held only by a non-admin, or by an admin who never joins an updated session, is not recovered.
+- While the coordinator runs an older version, nothing is repaired.
+- The hold covers only rows an admin has advertised. An award that admin records after taking its digest is not in it, and arrives by the live `NEW_LOG` or a later pull. A coordinator that has not yet received the admin's digest (including while it is in safe mode), or that reloads during a pull, can decide a later award first. So can one whose pull fails.
 
 ## Limits
 

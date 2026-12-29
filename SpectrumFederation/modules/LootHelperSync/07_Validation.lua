@@ -321,6 +321,9 @@ end
 -- @return string|nil
 function Sync:_PlayerIdentityKey(name)
     if type(name) ~= "string" or name == "" then return nil end
+    if SF.NameUtil and SF.NameUtil.IdentityKey then
+        return SF.NameUtil.IdentityKey(name)
+    end
     local normalized = (self._NormalizeNameRealmForCompare and self:_NormalizeNameRealmForCompare(name)) or name
     if type(normalized) ~= "string" or normalized == "" then return nil end
     return normalized:lower()
@@ -2716,8 +2719,16 @@ function Sync:IsRequesterInGroup(sender)
     -- Get peer record
     local peer = self:GetPeer(normalizedSender)
     if not peer then return false end
+    if peer.inGroup == true then return true end
 
-    return peer.inGroup == true
+    -- The roster and an addon sender can spell one realm differently
+    -- ("Azjol-Nerub" and "AzjolNerub"), so each has its own peer record.
+    for name, other in pairs(self.state.peers) do
+        if other.inGroup == true and self:_SamePlayer(name, normalizedSender) then
+            return true
+        end
+    end
+    return false
 end
 
 -- Function Validate session-related payloads for consistency with current session state.

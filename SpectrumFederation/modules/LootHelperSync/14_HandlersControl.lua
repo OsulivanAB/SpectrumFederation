@@ -324,6 +324,9 @@ function Sync:HandleSessionReannounce(sender, payload)
     else
         self.state.helpers = (type(payload.helpers) == "table") and payload.helpers or {}
     end
+    if self._RememberExternalRowDigest then
+        self:_RememberExternalRowDigest(sender, payload)
+    end
     if self._RememberAdvertisedRCConfigGeneration then
         self:_RememberAdvertisedRCConfigGeneration(payload)
     end
@@ -544,6 +547,9 @@ function Sync:HandleSessionHeartbeat(sender, payload)
     if type(payload.authorWindowSummary) == "table" then
         self.state.authorWindowSummary = payload.authorWindowSummary
     end
+    if self._RememberExternalRowDigest then
+        self:_RememberExternalRowDigest(sender, payload)
+    end
     if self._RememberAdvertisedRCConfigGeneration then
         self:_RememberAdvertisedRCConfigGeneration(payload)
     end
@@ -615,6 +621,12 @@ function Sync:HandleSessionHeartbeat(sender, payload)
                 expedite = true,
             })
         end
+    end
+
+    -- External rows have their own backoff, so they are not tied to the
+    -- catch-up cooldown below.
+    if not self.state.isCoordinator and self.ConsiderExternalRowRepair then
+        self:ConsiderExternalRowRepair("heartbeat")
     end
 
     -- Catch-up logic:
@@ -911,9 +923,7 @@ function Sync:HandleNeedProfile(sender, payload)
     end
 
     -- Safety: only send to group members (prevents random whisper abuse)
-    self:UpdatePeersFromRoster()
-    local peer = self:GetPeer(sender)
-    if not peer or not peer.inGroup then
+    if not self:IsRequesterInGroup(sender) then
         if SF.Debug then
             SF.Debug:Verbose("SYNC", "HandleNeedProfile: sender not in group (sender=%s)", tostring(sender))
         end
@@ -1057,9 +1067,7 @@ function Sync:HandleNeedLogs(sender, payload)
     end
 
     -- Safety: only send to group members
-    self:UpdatePeersFromRoster()
-    local peer = self:GetPeer(sender)
-    if not peer or not peer.inGroup then
+    if not self:IsRequesterInGroup(sender) then
         if SF.Debug then
             SF.Debug:Verbose("SYNC", "HandleNeedLogs: sender not in group (sender=%s)", tostring(sender))
         end

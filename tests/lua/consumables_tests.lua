@@ -2517,6 +2517,7 @@ local function checkPeerHistoryRecoveryServePath()
     Sync.GetPeer = function(_, name)
         return { inGroup = true, name = name }
     end
+    Sync.IsRequesterInGroup = function() return true end
     Sync.IsBulkTransferAllowed = function() return true end
     Sync._ProfileSnapshotServeAllowed = function() return true end
     Sync._NoteProfileSnapshotServe = function() end

@@ -714,6 +714,9 @@ function Sync:BroadcastSessionStart()
     if self._AttachConsumablesDescriptor then
         self:_AttachConsumablesDescriptor(payload, profileId)
     end
+    if self._AttachExternalRowDigest then
+        self:_AttachExternalRowDigest(payload, profileId)
+    end
 
     if SF.Debug then
         local helpersCount = type(chosenHelpers) == "table" and #chosenHelpers or 0

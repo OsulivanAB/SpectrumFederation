@@ -223,9 +223,21 @@ local function ScopeFullyPresent(scopeMembers, componentSet)
     return true
 end
 
+-- One RC award keeps one identity whichever realm spelling a log names.
+local function AwardIdentity(id)
+    local compact = SF.LootLog and SF.LootLog.CompactHistoryId
+    if compact then
+        return compact(id)
+    end
+    return id
+end
+
 function Bis.AwardRefKey(kind, id)
     if type(kind) ~= "string" or type(id) ~= "string" or id == "" then
         return nil
+    end
+    if kind == "RC" then
+        id = AwardIdentity(id)
     end
     return kind .. ":" .. id
 end
@@ -861,7 +873,7 @@ local function CellBelongsToAward(cell, awardKey)
         return false
     end
     local ref = cell.awardRef
-    return type(ref) == "table" and ref.kind == "RC" and ref.id == awardKey
+    return type(ref) == "table" and ref.kind == "RC" and AwardIdentity(ref.id) == AwardIdentity(awardKey)
 end
 
 -- Read-only slot occupancy for one member. excludeAwardKey drops slots that
@@ -1553,7 +1565,8 @@ function Bis.IsOutcomeSourceConsistent(data, rcLog)
     if not Bis.IsOutcomeSchemaValid(data) then
         return false
     end
-    if data.sourceLogId ~= data.awardKey then
+    local identity = AwardIdentity(data.awardKey)
+    if AwardIdentity(data.sourceLogId) ~= identity then
         return false
     end
     if not rcLog then
@@ -1561,7 +1574,7 @@ function Bis.IsOutcomeSourceConsistent(data, rcLog)
     end
     local rcId = GetLogId(rcLog)
     local rcData = GetLogData(rcLog)
-    if rcId ~= data.sourceLogId then
+    if AwardIdentity(rcId) ~= identity then
         return false
     end
     if GetLogType(rcLog) ~= (EventTypes().RC_LOOT_COUNCIL) then
@@ -1696,6 +1709,10 @@ function Bis.ApplyLog(state, log, ctx)
         local awardKey = data.awardKey
         if type(awardKey) == "string" and awardKey ~= "" then
             local key = Bis.AwardRefKey("RC", awardKey)
+            if state.awards[key] then
+                -- The same award stored again under its other spelling.
+                return
+            end
             state.awards[key] = {
                 kind = "RC",
                 id = awardKey,
@@ -1749,11 +1766,13 @@ function Bis.ApplyLog(state, log, ctx)
         if not Bis.IsOutcomeSourceConsistent(data, rcLog) then
             return
         end
-        if state.outcomeWinner[data.awardKey] then
+        -- outcomeWinner and frozenOverflow are keyed by award identity.
+        local identity = AwardIdentity(data.awardKey)
+        if state.outcomeWinner[identity] then
             return
         end
         if data.outcome == Bis.OUTCOME.OVERFLOW or data.outcome == Bis.OUTCOME.UNRESOLVED or data.outcome == Bis.OUTCOME.NOT_BIS then
-            state.outcomeWinner[data.awardKey] = logId
+            state.outcomeWinner[identity] = logId
             local award = state.awards[Bis.AwardRefKey("RC", data.awardKey)]
             if award then
                 award.autoOutcome = data.outcome
@@ -1761,7 +1780,7 @@ function Bis.ApplyLog(state, log, ctx)
                 award.specIdUsed = data.specIdUsed
             end
             if data.outcome == Bis.OUTCOME.OVERFLOW then
-                state.frozenOverflow[data.awardKey] = true
+                state.frozenOverflow[identity] = true
             end
             return
         end
@@ -1796,7 +1815,7 @@ function Bis.ApplyLog(state, log, ctx)
         if not asg then
             return
         end
-        state.outcomeWinner[data.awardKey] = logId
+        state.outcomeWinner[identity] = logId
         local award = state.awards[Bis.AwardRefKey("RC", data.awardKey)]
         if award then
             award.autoOutcome = data.outcome
