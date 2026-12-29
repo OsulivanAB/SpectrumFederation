@@ -335,17 +335,36 @@ end
 
 do -- A client holding both spellings still counts one award and one slot.
     local _, a, b = TwoClients()
-    local history = a:History("1800000201-2", WINNER_RC, 19001)
+    local history = a:History("1800000201-2", WINNER_RC, 30001)
     OldRC(b, history)
     CompactRC(b, history)
-    local _, outcomeOld = Decided(history, OldRC)
-    local source = Decided(history, OldRC)
+    local source, outcomeOld = Decided(history, OldRC)
     Merge(b, outcomeOld)
     equal(BisState(b):sub(1, #ONE), ONE, "both spellings: one award and one slot")
-    local _, outcomeNew = Decided(history, CompactRC)
-    outcomeNew._id = outcomeNew._id .. "-2"
-    outcomeNew._author = ADMIN
-    Merge(b, outcomeNew)
+
+    -- The other admin's own decision. Another ring filled Ring1 there, so it
+    -- chose Ring2: only deduplication keeps this award from a second slot.
+    local _, _, other = TwoClients()
+    local function Decide(spell, past)
+        local id = spell(other, past)
+        for _, row in ipairs(other:Rows("RC_LOOT_COUNCIL")) do
+            if row:GetID() == id then
+                local data = row:GetEventData()
+                assert(other:Profile():ApplyRCAutoBisOutcome(row, { awardKey = id, winner = data.member,
+                    response = data.response, responseId = data.responseId, itemLink = data.itemLink,
+                    itemString = data.itemString }, { silent = true }))
+            end
+        end
+        for _, row in ipairs(other:Rows("BIS_OUTCOME")) do
+            if row:GetEventData().awardKey == id then return row:ToTable() end
+        end
+    end
+    Decide(CompactRC, other:History("1800000199-9", WINNER_RC, 30002))
+    local second = Decide(CompactRC, history)
+    equal(second._data.assignedSlots[1], "Ring2", "both spellings: the second decision names the other slot")
+    equal(second._author, ADMIN, "both spellings: and is another writer's")
+    Merge(b, second)
+    equal(#b:Rows("BIS_OUTCOME"), 2, "both spellings: it is stored beside the first")
     equal(BisState(b):sub(1, #ONE), ONE, "both spellings: a second outcome adds no credit")
     equal(BisState(b), BisState(source), "both spellings: same result as a single-spelling client")
 end
@@ -494,6 +513,128 @@ do -- Upgrading a saved profile rebuilds its derived cache once.
     check(not again:Profile():HiddenLootLogIds()[outcome:GetID()], "reload: the outcome stays listed")
     equal(again:Profile():GetIdentityBisSlots(WINNER_STORED).Ring1.state, "ASSIGNED_OVERRIDE", "reload: the slot stays filled")
     equal(BisState(again), incremental, "reload: same state")
+end
+
+-- The append shortcut has to leave the same records a full replay would, not
+-- only the same slot counts.
+local function Records(projection)
+    local out = {}
+    for key, award in pairs(projection.bis.state.awards) do
+        out[#out + 1] = table.concat({ "award", key, award.id, award.log:GetID(), tostring(award.member),
+            tostring(award.autoOutcome) }, " ")
+    end
+    for id, assignment in pairs(projection.bis.state.assignments) do
+        out[#out + 1] = table.concat({ "assignment", id, tostring(assignment.active),
+            tostring(assignment.awardRef and assignment.awardRef.id) }, " ")
+    end
+    for member, slots in pairs(projection.armor) do
+        for slot, used in pairs(slots) do
+            if used then out[#out + 1] = "armor " .. member .. " " .. slot end
+        end
+    end
+    table.sort(out)
+    return table.concat(out, "\n")
+end
+
+local function AppendMatchesReplay(peer, message)
+    local profile = peer:Profile()
+    local live = Records(profile:GetIdentityProjection())
+    equal(live, Records(profile:ApplyIdentityProjection({ force = true })), message)
+end
+
+local function Stored(peer, eventType, data, author, counter, timestamp)
+    local log = assert(peer.SF.LootLog.new(eventType, data, {
+        profile = peer:Profile(), author = author, counter = counter, timestamp = timestamp, skipPermission = true,
+    }))
+    assert(peer:Profile():AddLootLog(log, { skipPermission = true, skipBroadcast = true }))
+    return log
+end
+
+-- One award spelled two ways; `at` overrides the shared history timestamp.
+local function AliasRow(peer, history, spelling, at)
+    local SF = peer.SF
+    local canonical = assert(SF.LootLog.BuildRCLootCouncilCanonical(COORD, WINNER_RC, history))
+    local data = SF.LootLog.BuildRCLootCouncilEventData(canonical)
+    data.member = WINNER_STORED
+    local key, author = canonical.awardKey, COORD
+    if spelling == "old" then
+        key = key:gsub("AzjolNerub", "Azjol-Nerub")
+        author = "Alpha-Azjol-Nerub"
+        data.awardKey = key
+    end
+    local log = assert(SF.LootLog.new("RC_LOOT_COUNCIL", data, {
+        profile = peer:Profile(), author = author, timestamp = at or canonical.timestamp,
+        externalId = key, counter = 0, skipPermission = true,
+    }))
+    assert(peer:Profile():AddLootLog(log, { skipPermission = true, skipBroadcast = true }))
+    return log:GetID(), canonical.timestamp
+end
+
+for _, case in ipairs({
+    { label = "same time, old then new", first = "old", second = "new" },
+    { label = "same time, new then old", first = "new", second = "old" },
+    { label = "earlier alias arrives second", first = "old", second = "new", offsets = { 20, 0 } },
+    { label = "later alias arrives second", first = "old", second = "new", offsets = { 0, 20 } },
+    { label = "earlier old alias arrives second", first = "new", second = "old", offsets = { 20, 0 } },
+}) do
+    local _, _, b = TwoClients()
+    local history = b:History("1800000210-1", WINNER_RC, 19001)
+    b:Profile():ApplyIdentityProjection({ force = true })
+    local probe = assert(b.SF.LootLog.BuildRCLootCouncilCanonical(COORD, WINNER_RC, history))
+    local offsets = case.offsets or { 0, 0 }
+    AliasRow(b, history, case.first, probe.timestamp + offsets[1])
+    Stored(b, "ARMOR_CHANGE", { member = ADMIN, slot = "Ring1", action = "USED" }, ADMIN, 1, probe.timestamp + 40)
+    AliasRow(b, history, case.second, probe.timestamp + offsets[2])
+    AppendMatchesReplay(b, "two aliases, " .. case.label .. ": same records as a replay")
+end
+
+do -- A later alias must not stand in for the outcome's own source.
+    local _, _, b = TwoClients()
+    local history = b:History("1800000211-2", WINNER_RC, 19001)
+    local source, outcome = Decided(history, OldRC)
+    local at = source:Rows("RC_LOOT_COUNCIL")[1]:GetTimestamp()
+    outcome._timestamp = at + 10
+    outcome._fingerprint = b.SF.LootLog.ComputeFingerprintFromTable(outcome)
+    b:Profile():ApplyIdentityProjection({ force = true })
+    AliasRow(b, history, "old", at)
+    Stored(b, "ARMOR_CHANGE", { member = WINNER_STORED, slot = "Head", action = "USED" }, ADMIN, 1, at + 20)
+    AliasRow(b, history, "new", at + 30)
+    local live = assert(b.SF.LootLog.FromTable(outcome, { allowUnknownEventType = true }))
+    assert(b:Profile():AddLootLog(live, { skipPermission = true, skipBroadcast = true }))
+    AppendMatchesReplay(b, "outcome between aliases: same records as a replay")
+end
+
+-- Roster names come without the realm (read back as "Azjol-Nerub") while addon
+-- senders arrive as "Name-AzjolNerub".
+do
+    local w = H.NewWorld()
+    w.shortRoster = true
+    local a = w:Peer(COORD, REALM)
+    local b = w:Peer(ADMIN, REALM)
+    local c = w:Peer("Cara-AzjolNerub", REALM)
+    a:CreateProfile("Raid", { COORD, ADMIN, "Cara-AzjolNerub", WINNER_STORED }, { ADMIN })
+    b:ImportFrom(a)
+    a.Sync:Enable(); b.Sync:Enable(); c.Sync:Enable()
+    assert(a.Sync:StartSession(a.profileId))
+    w:Run(60)
+    check(a.Sync:IsRequesterInGroup(b.id), "roster: a full sender matches a short roster name")
+    check(a.Sync:IsRequesterInGroup("Cara-AzjolNerub"), "roster: and so does a raider's")
+    check(not a.Sync:IsRequesterInGroup("Stranger-AzjolNerub"), "roster: someone outside the group does not")
+    check(not a.Sync:IsRequesterInGroup("Bravo-Garona"), "roster: nor the same name on another realm")
+    check(not a.Sync:IsSenderAuthorized(a.profileId, "Cara-AzjolNerub"), "roster: membership grants no admin rights")
+    local profile = c.SF.lootHelperDB.profiles[a.profileId]
+    check(profile ~= nil, "roster: a raider without the profile receives the snapshot")
+
+    b.online = false
+    local history = a:History("1800000300-1", WINNER_RC, 19001)
+    local ok, _, key = a:Award(COORD, WINNER_STORED, history)
+    check(ok, "roster: the award is recorded")
+    w:Run(5)
+    b.online = true
+    check(not b:Has(key), "roster: the offline admin missed it")
+    w:Run(200)
+    check(b:Has(key), "roster: the admin who missed it catches up")
+    equal(#w.errors, 0, "roster: no Lua errors" .. (w.errors[1] and (" " .. w.errors[1]) or ""))
 end
 
 finish()

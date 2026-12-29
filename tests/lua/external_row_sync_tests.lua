@@ -154,16 +154,55 @@ do -- Equal counts, different rows: both sides converge.
     NoErrors(w, "equal counts")
 end
 
-do -- Reload keeps the profile and nothing else; the next heartbeat repairs.
+do -- A reload restores the saved session, then the next heartbeat repairs.
     local w, a, _, c = Raid()
     c.online = false
     local _, _, key = a:Award(ML, WINNER, History(a, 19001))
     w:Run(5)
+    local sessionId = a.Sync.state.sessionId
     c:Reload()
+    check(not c.Sync.state.active, "reload: the sync runtime starts empty")
+    check(c.Sync:TryRestorePersistedSession("test"), "reload: the saved session is restored")
+    equal(c.Sync.state.sessionId, sessionId, "reload: before any heartbeat")
+    equal(c.Sync.state.coordinator, a.id, "reload: with its coordinator")
     c.online = true
     w:Run(90)
     check(c:Has(key), "reload: the reloaded raider receives the row")
     NoErrors(w, "reload")
+end
+
+do -- With no saved session, the heartbeat alone brings a client back.
+    local w, a, _, c = Raid()
+    c.online = false
+    local _, _, key = a:Award(ML, WINNER, History(a, 19001))
+    w:Run(5)
+    c.Sync:_ResetSessionState("test_rejoin")
+    check(not c.Sync:TryRestorePersistedSession("test"), "rejoin: nothing to restore")
+    c.online = true
+    w:Run(90)
+    check(c:Has(key), "rejoin: the row arrives")
+    NoErrors(w, "rejoin")
+end
+
+do -- A late-join announcement carries the digest and does not erase it.
+    local w, a, _, c = Raid()
+    a:Award(ML, WINNER, History(a, 19001))
+    w:Run(90)
+    check(c.Sync.state.externalRowsRemote ~= nil, "late join: the heartbeat digest is known")
+    local from = #w.sent
+    a.Sync:UpdatePeersFromRoster()
+    a.Sync:GetPeer(c.id)._lastSessionAnnounced = nil
+    a.Sync:OnGroupRosterUpdate()
+    w:Run(5)
+    local announced
+    for i = from + 1, #w.sent do
+        local message = w.sent[i]
+        if message.msgType == "SES_REANNOUNCE" and message.target == c.id then announced = message end
+    end
+    check(announced ~= nil, "late join: announced")
+    check(announced and announced.payload.externalRows ~= nil, "late join: with the digest")
+    check(c.Sync.state.externalRowsRemote ~= nil, "late join: the known digest is kept")
+    NoErrors(w, "late join")
 end
 
 do -- A raider joining a later session with an old profile copy.
@@ -350,6 +389,9 @@ do -- Only a canonical admin's solicited rows, and only external rows, are store
         local forged = {}
         for k, v in pairs(sequential) do forged[k] = v end
         forged._id, forged._counter, forged._author = "Alpha-Garona:900", 900, COORD
+        forged._fingerprint = c.SF.LootLog.ComputeFingerprintFromTable(forged)
+        local valid, why = c.SF.LootLog.ValidateTable(forged, { allowUnknownEventType = true, profile = c:Profile() })
+        check(valid, "authority: the sequential row is itself valid (" .. tostring(why) .. ")")
         Deliver(COORD, request.payload.requestId, { forged })
         equal(#c:Rows("BIS_OUTCOME"), outcomes, "authority: sequential rows cannot ride in EXT_ROWS")
     end

@@ -196,7 +196,7 @@ function H.NewWorld(opts)
             local id = roster()[i]
             if not id then return nil end
             local other = world.peers[id]
-            if world.shortSameRealm and other.realm == realm then id = other.short end
+            if (world.shortSameRealm or world.shortRoster) and other.realm == realm then id = other.short end
             return id, 0, 1, 80, "Warrior", "WARRIOR", "Raid", true, false, nil
         end
         peer.frames = {}
@@ -503,10 +503,11 @@ function P:ImportFrom(source)
 end
 
 -- What a /reload keeps: the saved profile and session descriptor survive; the
--- sync runtime starts empty.
+-- sync runtime starts empty. The caller runs the production restore.
 function P:Reload()
+    local saved = WireCopy(self.SF.lootHelperDB.syncSession)
     self.Sync:_ResetSessionState("test_reload")
-    self.world.queue = self.world.queue
+    self.SF.lootHelperDB.syncSession = saved
 end
 
 function P:History(historyId, winner, itemId, extra)
