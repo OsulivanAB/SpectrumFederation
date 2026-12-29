@@ -357,4 +357,125 @@ do
     check(b.replays >= 1, "missing frontier: and is replayed, not appended")
 end
 
+-- Two writers who have not seen each other's award decide the same free slot,
+-- all in one second. Bravo writes a counted row first; Aaron has seen it and
+-- Anna has not. The master looter is Amy. Replay makes Aaron's outcome wait for
+-- Bravo's row, so Anna's takes the slot.
+local function Race(eventType, data)
+    local winner = "Cara-Garona"
+    local function Peer(name, source)
+        local world = H.NewWorld()
+        local peer = world:Peer(name)
+        if source then peer:ImportFrom(source) end
+        return world, peer
+    end
+    local wp, owner = Peer("Bravo-Garona")
+    owner:CreateProfile("Raid", { "Bravo-Garona", "Aaron-Garona", "Anna-Garona", winner, "Dane-Garona" },
+        { "Aaron-Garona", "Anna-Garona" })
+    local _, base = Peer("Dane-Garona", owner)
+    local wa, aaron = Peer("Aaron-Garona", owner)
+    local wn, anna = Peer("Anna-Garona", owner)
+    local second = math.floor(wp.now) + 600
+
+    wp.now = second
+    local counted = assert(owner.SF.LootLog.new(eventType, data, { profile = owner:Profile(), skipPermission = true }))
+    Insert(aaron, counted:ToTable())
+
+    local function Record(world, peer, seq)
+        peer.Sync:Enable()
+        assert(peer.Sync:StartSession(peer.profileId))
+        world:Run(20)
+        world.now = second
+        local ok, err, key = peer:Award("Amy-Garona", winner,
+            peer:History(second .. "-" .. seq, winner, HEAD + seq))
+        assert(ok, tostring(err))
+        local source, outcome = Rows(peer, key)
+        assert(source._timestamp == second and outcome._timestamp == second, "one second")
+        assert(outcome._data.outcome == "ASSIGNED", "each writer assigns the free slot")
+        return source, outcome
+    end
+    local rows = { P = counted:ToTable() }
+    rows.S1, rows.OA = Record(wa, aaron, 1)
+    rows.S2, rows.OB = Record(wn, anna, 2)
+
+    local _, receiver = Peer("Echo-Garona", base)
+    local replay = receiver.SF.LootHelperIdentity.Replay
+    receiver.replays = 0
+    receiver.SF.LootHelperIdentity.Replay = function(...)
+        receiver.replays = receiver.replays + 1
+        return replay(...)
+    end
+    return receiver, rows
+end
+
+local function HeadHolder(peer)
+    for id, assignment in pairs(peer:Profile()._identityProjection.bis.state.assignments) do
+        if assignment.active then return id end
+    end
+end
+
+for _, case in ipairs({
+    { "attendance", "ATTENDANCE_CHANGE", { member = "Dane-Garona", change = "INCREMENT" } },
+    { "points", "POINT_CHANGE", { member = "Dane-Garona", change = "INCREMENT" } },
+    { "setting change", "SAFEMODE_CHANGE", { enabled = true } },
+}) do
+    local label, eventType, data = case[1], case[2], case[3]
+
+    local receiver, rows = Race(eventType, data)
+    local exact = true
+    for _, name in ipairs({ "P", "S1", "OA", "S2", "OB" }) do
+        Insert(receiver, rows[name])
+        exact = exact and MatchesReplay(receiver)
+    end
+    check(exact, label .. " race: awards, assignments and armor equal a full replay at every step")
+    equal(HeadHolder(receiver), rows.OB._id, label .. " race: the replay winner holds the slot")
+
+    -- The counted row arrives after the outcome that saw it. It sorts last but
+    -- does not replay last, so the order must not be taken as complete.
+    receiver, rows = Race(eventType, data)
+    for _, name in ipairs({ "S1", "OA", "S2", "OB", "P" }) do
+        Insert(receiver, rows[name])
+    end
+    receiver:Profile():HiddenLootLogIds()
+    check(MatchesReplay(receiver), label .. " late: reading the winners replays")
+    equal(HeadHolder(receiver), rows.OB._id, label .. " late: the replay winner holds the slot")
+end
+
+do -- A burst of counted rows in one second stays on the fast path.
+    local _, _, b, r = Produce(2, HEAD, 0, { "Cara-Garona", "Dane-Garona" })
+    Insert(b, r[1].source)
+    Insert(b, r[1].outcome)
+    b.replays = 0
+    local at = r[2].source._timestamp
+    for i, member in ipairs(MEMBERS) do
+        local log = assert(b.SF.LootLog.new("ATTENDANCE_CHANGE", { member = member, change = "INCREMENT" },
+            { profile = b:Profile(), author = COORD, counter = r[1].outcome._counter + i,
+              timestamp = at, skipPermission = true }))
+        assert(b:Profile():AddLootLog(log, { skipPermission = true, skipBroadcast = true }))
+    end
+    local profile = b:Profile()
+    equal(#profile._identityProjection.orderedLogs, #profile._lootLogs, "burst rows: the order keeps every row")
+    equal(b.replays, 0, "burst rows: no full replay")
+    check(MatchesReplay(b), "burst rows: state equals a full replay")
+end
+
+do -- Ten live awards with an attendance change after each.
+    local w, a, b = Setup()
+    b.replays = 0
+    local exact = true
+    for i = 1, 10 do
+        Award(a, COORD, TEN[i], ({ HEAD, RING, TRINKET })[i % 3 + 1], 3)
+        w:Run(5)
+        local log = assert(a.SF.LootLog.new("ATTENDANCE_CHANGE", { member = "Dane-Garona", change = "INCREMENT" },
+            { profile = a:Profile(), skipPermission = true }))
+        assert(a:Profile():AddLootLog(log, { skipPermission = true, skipBroadcast = true }))
+        Insert(b, log:ToTable())
+        w:Run(5)
+        exact = exact and MatchesReplay(b)
+    end
+    equal(#b:Rows("BIS_OUTCOME"), 10, "attendance between awards: every outcome arrived")
+    equal(b.replays, 0, "attendance between awards: no full replay")
+    check(exact, "attendance between awards: state equals a full replay")
+end
+
 finish()

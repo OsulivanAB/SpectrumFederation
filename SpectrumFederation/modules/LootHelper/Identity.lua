@@ -2510,11 +2510,60 @@ local function ApplyBalance(profile, lootLog)
     return true
 end
 
+-- Writers' server clocks can differ a little.
+local WRITER_CLOCK_SKEW_SEC = 5
+
+-- lootLog sorts after every stored row, so replay also emits it last unless a
+-- stored row waits on it: a later counter from its author, or a row that had
+-- seen it. Such a row was written no earlier, so only the tail is read.
+local function IsLastInReplayOrder(profile, lootLog)
+    local author = GetLogAuthor(lootLog)
+    local counter = tonumber(GetLogCounter(lootLog)) or 0
+    if counter > 0 and profile._LogicalAuthorCounterMax
+        and profile:_LogicalAuthorCounterMax(author) > counter
+    then
+        return false
+    end
+    local function timeOf(log)
+        return tonumber((log.GetTimestamp and log:GetTimestamp()) or log._timestamp) or 0
+    end
+    local since = timeOf(lootLog) - WRITER_CLOCK_SKEW_SEC
+    local logs = profile._lootLogs or {}
+    for i = #logs, 1, -1 do
+        local other = logs[i]
+        if timeOf(other) < since then
+            break
+        end
+        local data = other ~= lootLog and GetLogData(other)
+        local observed = type(data) == "table" and data.preOpAuthorMax
+        if type(observed) == "table" then
+            for j = 1, #observed do
+                local entry = observed[j]
+                if type(entry) == "table" and (tonumber(entry.counter) or 0) >= counter
+                    and Identity.SameAuthor(entry.author, author)
+                then
+                    return false
+                end
+            end
+        end
+    end
+    return true
+end
+
 function Identity.FanOutBalance(profile, lootLog)
     if type(profile) ~= "table" then
         return false
     end
-    return WithRosterSpelling(ApplyBalance, profile, lootLog)
+    if not WithRosterSpelling(ApplyBalance, profile, lootLog) then
+        return false
+    end
+    -- orderedLogs is replay order. A row whose place is not the end stays out,
+    -- which marks the order incomplete until the next replay.
+    local ordered = profile._identityProjection.orderedLogs
+    if ordered and IsLastInReplayOrder(profile, lootLog) then
+        ordered[#ordered + 1] = lootLog
+    end
+    return true
 end
 
 -- Replay calls ensureLocal for item-aware members so they appear in
@@ -2705,6 +2754,11 @@ function Identity.CanAppendOutOfOrder(profile, lootLog)
     local result = type(profile) == "table" and profile._identityProjection or nil
     local ordered = type(result) == "table" and result.orderedLogs or nil
     if type(ordered) ~= "table" or result.orderFellBack then
+        return false
+    end
+    -- The order must hold every stored row but lootLog, which is stored and not
+    -- yet placed. A row missing from it can delay others past the new one.
+    if #ordered ~= #(profile._lootLogs or {}) - 1 then
         return false
     end
     local types = EventTypes()
