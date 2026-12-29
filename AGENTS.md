@@ -198,6 +198,7 @@ their focused suite without re-listing the whole repository map.
 - TradeSkillMaster adapter: also run `python -m pytest tests/test_tsm_integration.py`
 - Loot Helper window minimize/positioning: also run `python -m pytest tests/test_loot_helper_window.py`
 - Sync protocol NACK/warning throttling: also run `python -m pytest tests/test_sync_protocol.py`
+- Loot job lane or background profile import: also run `python -m pytest tests/test_loot_job_lane.py`
 - RC Loot Council Integration child addon: also run `python -m pytest tests/test_rc_loot_council_integration.py`
 - Loot Logs RC category grouping or BiS outcome display author: also run `python -m pytest tests/test_loot_logs_view.py`
 - Settings window impersonation-banner layout: also run `python -m pytest tests/test_settings_window_layout.py`

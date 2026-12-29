@@ -256,7 +256,7 @@ function Identity.OrderLogs(logs)
     local edgeCalls = 0
     local idOf = {}
     local byId = {}
-    for i = 1, n do
+    for i = 1, n do if lane.running then lane.Step() end
         local log = logs[i]
         local id = GetLogId(log)
         if type(id) ~= "string" or id == "" or byId[id] then
@@ -289,7 +289,8 @@ function Identity.OrderLogs(logs)
         local sorted = bucket.sorted
         for counter, rows in pairs(bucket.byCounter) do if lane.running then lane.Step() end
             sorted[#sorted + 1] = counter
-            table.sort(rows, function(a, b)
+            -- External rows all have counter 0, so this list can be large.
+            SortRows(rows, function(a, b)
                 if Identity.CompareLogs(a, b) then
                     return true
                 end

@@ -1117,6 +1117,9 @@ local function ProjectOrdinarySlot(assignments)
 end
 
 function Bis.ProjectComponent(state, memberIds, opts)
+    -- One check per call: this runs once per character, and a check on every
+    -- award and assignment costs more than the loops' own work.
+    if lane.running then lane.Step() end
     memberIds = SortedCopy(memberIds)
     local componentSet = ListSet(memberIds)
     local slotsOnly = type(opts) == "table" and opts.slotsOnly == true
@@ -1133,7 +1136,7 @@ function Bis.ProjectComponent(state, memberIds, opts)
     end
 
     if not slotsOnly then
-        for _, award in pairs(state.awards) do if lane.running then lane.Step() end
+        for _, award in pairs(state.awards) do
             if ownerInComponent(award.member) and not award.reversed then
                 pool[#pool + 1] = award
             end
@@ -1145,7 +1148,7 @@ function Bis.ProjectComponent(state, memberIds, opts)
 
     local grouped = {}
     local groupOrder = {}
-    for _, asg in pairs(state.assignments) do if lane.running then lane.Step() end
+    for _, asg in pairs(state.assignments) do
         if asg.active and ownerInComponent(asg.awardOwner) then
             local include = true
             if asg.legacyOriginLogId then

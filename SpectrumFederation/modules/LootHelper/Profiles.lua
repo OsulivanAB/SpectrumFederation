@@ -611,7 +611,7 @@ end
 
 function LootProfile:_RefreshLogPositionIndex()
     self._logPositionIndex = {}
-    for i, log in ipairs(self._lootLogs or {}) do
+    for i, log in ipairs(self._lootLogs or {}) do if lane.running then lane.Step() end
         local id = log.GetID and log:GetID() or log._id
         if type(id) == "string" and id ~= "" then
             self._logPositionIndex[id] = i
