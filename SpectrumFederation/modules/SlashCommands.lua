@@ -140,6 +140,9 @@ function SF:RegisterLootHelperSlashCommands()
                 SF:PrintError("The active session does not have a valid profile selected.")
             elseif status == "sync_busy" then
                 return
+            elseif status == "safe_mode" then
+                local text = "Synchronization did not start. Safe mode is on; run /sf loot sync again after it ends."
+                SF:PrintWarning((SF.LocaleText and SF.LocaleText("LOOT_SYNC_SAFE_MODE", text)) or text)
             else
                 SF:PrintError(tostring(status or "Manual sync failed."))
             end

@@ -919,6 +919,7 @@ L["TRADE_ASSISTANT_ERR_NO_MEMBERS"] = "SF Trade: No other raid members are in th
 L["TRADE_ASSISTANT_ERR_INSUFFICIENT"] = "SF Trade failed."
 L["TRADE_ASSISTANT_QUEUED"] = "SF Trade: Added %dx %s to the trade list."
 L["TRADE_ASSISTANT_SLASH_DESC"] = "Queue items to trade to raid members"
+L["LOOT_SYNC_SAFE_MODE"] = "Synchronization did not start. Safe mode is on; run /sf loot sync again after it ends."
 
 -- Resolve a locale key with an English fallback when the table is incomplete.
 function ns.LocaleText(key, default)

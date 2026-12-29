@@ -1022,6 +1022,15 @@
     },
     {
       "path": "SpectrumFederation/modules/SlashCommands.lua",
+      "line": 145,
+      "kind": "PrintWarning",
+      "signature": "PrintWarning|SF:PrintWarning((SF.LocaleText and SF.LocaleText(\"LOOT_SYNC_SAFE_MODE\", text)) or text)",
+      "enclosing": "RunManualLootSync",
+      "hotpath_ok": false,
+      "note": "Reply to the user-typed /sf loot sync command when safe mode blocks it."
+    },
+    {
+      "path": "SpectrumFederation/modules/SlashCommands.lua",
       "line": 156,
       "kind": "PrintError",
       "signature": "PrintError|SF:PrintError(\"No profiles found!\")",

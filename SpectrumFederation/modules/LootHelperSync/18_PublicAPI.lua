@@ -505,7 +505,9 @@ function Sync:RequestManualSync(reason)
     if outcome == "already_synced" and profile and self.ExternalRowRepairStatus then
         local external = self:ExternalRowRepairStatus()
         if external == "needed" then
-            outcome = "log_sync_requested"
+            -- Safe mode registers no external-row request, so none is claimed.
+            -- A later heartbeat or manual sync asks once bulk is allowed.
+            outcome = self:IsBulkTransferAllowed() and "log_sync_requested" or "safe_mode"
         elseif external == "in_progress" then
             outcome = "log_sync_in_progress"
         end
@@ -519,6 +521,13 @@ function Sync:RequestManualSync(reason)
     self.state._userInitiatedSync = true
     self:SendJoinStatus()
     self.state._userInitiatedSync = nil
+
+    if outcome == "safe_mode" then
+        if SF.Debug then
+            SF.Debug:Info("SYNC", "Manual sync not started: safe mode (reason=%s)", tostring(reason or "manual_sync"))
+        end
+        return false, outcome
+    end
 
     if (outcome == "profile_sync_requested" or outcome == "log_sync_requested")
         and (tonumber(self.state._userSyncRegisteredCount) or 0) == 0

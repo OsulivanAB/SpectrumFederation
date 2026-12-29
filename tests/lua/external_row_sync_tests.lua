@@ -433,4 +433,84 @@ do -- Manual sync reaches the repair without waiting for the backoff.
     NoErrors(w, "manual")
 end
 
+do -- Safe mode: manual sync says it did not start, and claims nothing.
+    for _, scope in ipairs({ "local", "session" }) do
+        local label = scope .. " safe mode"
+        local w, a, _, c = Raid()
+        local lose = true
+        w.drop = function(message)
+            return lose and (message.msgType == "EXT_ROWS"
+                or (message.msgType == "NEW_LOG" and message.payload.log._externalId ~= nil))
+        end
+        local _, _, key = a:Award(ML, WINNER, History(a, 19001))
+        w:Run(1200)
+        lose = false
+        -- The shipped slash handler, so the reported line is the real one.
+        local chunk = assert(loadfile("SpectrumFederation/modules/SlashCommands.lua"))
+        setfenv(chunk, c.env)
+        chunk("SpectrumFederation", c.SF)
+        c.SF:RegisterLootHelperSlashCommands()
+        local function SlashSync()
+            local from = #c.printed
+            c.SF.SlashCommands.loot.handler("sync")
+            return table.concat(c.printed, "\n", from + 1)
+        end
+        local function Outstanding()
+            local n = 0
+            for _, req in pairs(c.Sync.state.requests or {}) do
+                if req.kind == "EXT_ROWS_REQ" then n = n + 1 end
+            end
+            return n
+        end
+        local function Toggle(enabled)
+            if scope == "local" then
+                c.Sync:SetLocalSafeModeEnabled(enabled, "test")
+            else
+                assert(a.Sync:SetSessionSafeModeEnabled(enabled, "test"))
+                w:Run(2)
+            end
+        end
+
+        Toggle(true)
+        check(not c.Sync:IsBulkTransferAllowed(), label .. ": the raider cannot receive")
+        equal(Outstanding(), 0, label .. ": nothing is outstanding beforehand")
+        local before = w:Count("EXT_ROWS_REQ", RAIDER)
+        local ok, status = c.Sync:RequestManualSync("test")
+        equal(ok, false, label .. ": manual sync does not report success")
+        equal(status, "safe_mode", label .. ": it names the reason")
+        local said = SlashSync()
+        check(said:find("did not start", 1, true) ~= nil and said:find("Safe mode", 1, true) ~= nil,
+            label .. ": the slash command says why (" .. said .. ")")
+        check(said:find("requested", 1, true) == nil, label .. ": it does not claim a request")
+        equal(Outstanding(), 0, label .. ": no request is kept")
+        w:Run(5)
+        equal(w:Count("EXT_ROWS_REQ", RAIDER) - before, 0, label .. ": nothing is sent")
+        check(not c:Has(key), label .. ": the row is still missing")
+
+        Toggle(false)
+        ok, status = c.Sync:RequestManualSync("test")
+        check(ok, label .. " over: manual sync starts")
+        equal(status, "log_sync_requested", label .. " over: it reports the request")
+        equal(Outstanding(), 1, label .. " over: the request is registered")
+        if scope == "local" then
+            -- A request that exists is kept paused, so it is still in progress.
+            Toggle(true)
+            ok, status = c.Sync:RequestManualSync("test")
+            check(ok, label .. " again: a registered pull is not reported as blocked")
+            equal(status, "log_sync_in_progress", label .. " again: it is still in progress")
+            equal(Outstanding(), 1, label .. " again: the paused request is kept")
+            Toggle(false)
+        end
+        said = SlashSync()
+        check(said:find("already in progress", 1, true) ~= nil,
+            label .. " over: a second command reports the pull in progress (" .. said .. ")")
+        w:Run(5)
+        check(c:Has(key), label .. " over: the row arrives")
+        said = SlashSync()
+        check(said:find("already matches", 1, true) ~= nil,
+            label .. " over: then nothing is left to ask for (" .. said .. ")")
+        NoErrors(w, label)
+    end
+end
+
 finish()
