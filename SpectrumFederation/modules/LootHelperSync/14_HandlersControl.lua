@@ -923,9 +923,7 @@ function Sync:HandleNeedProfile(sender, payload)
     end
 
     -- Safety: only send to group members (prevents random whisper abuse)
-    self:UpdatePeersFromRoster()
-    local peer = self:GetPeer(sender)
-    if not peer or not peer.inGroup then
+    if not self:IsRequesterInGroup(sender) then
         if SF.Debug then
             SF.Debug:Verbose("SYNC", "HandleNeedProfile: sender not in group (sender=%s)", tostring(sender))
         end
@@ -1069,9 +1067,7 @@ function Sync:HandleNeedLogs(sender, payload)
     end
 
     -- Safety: only send to group members
-    self:UpdatePeersFromRoster()
-    local peer = self:GetPeer(sender)
-    if not peer or not peer.inGroup then
+    if not self:IsRequesterInGroup(sender) then
         if SF.Debug then
             SF.Debug:Verbose("SYNC", "HandleNeedLogs: sender not in group (sender=%s)", tostring(sender))
         end

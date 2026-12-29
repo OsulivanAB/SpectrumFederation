@@ -474,6 +474,14 @@ function Sync:ExternalRowRepairStatus()
     return "needed"
 end
 
+-- Comm queues BULK messages, and safe mode can start before one leaves. Comm
+-- asks this at dequeue (gossipValid is its per-message check) and reports a
+-- refused message to the callback as not sent. A paused request is sent again
+-- when safe mode ends.
+function Sync:_ExternalRowSendCheck()
+    return function() return self:IsBulkTransferAllowed() end
+end
+
 function Sync:_SendExternalRowsReq(req, target)
     if not (self.state.active and SF.LootHelperComm) then return false end
     local meta = req and req.meta
@@ -510,6 +518,7 @@ function Sync:_SendExternalRowsReq(req, target)
         supportsEnc = SF.SyncProtocol and SF.SyncProtocol.GetSupportedEncodings
             and SF.SyncProtocol.GetSupportedEncodings() or nil,
     }, "WHISPER", target, "BULK", {
+        gossipValid = self:_ExternalRowSendCheck(),
         callback = function(_, sent, total, didSend)
             if (didSend == false or (sent and total and sent >= total))
                 and self.state.requests and self.state.requests[req.id] == req
@@ -658,6 +667,7 @@ function Sync:HandleExternalRowsRequest(sender, payload)
     FitPage(response, keys, enc)
     local queued = SF.LootHelperComm:Send("BULK", self.MSG.EXT_ROWS, response, "WHISPER", sender, "BULK", {
         enc = enc,
+        gossipValid = self:_ExternalRowSendCheck(),
         callback = function(_, sent, total, didSend)
             if didSend == false or (sent and total and sent >= total) then
                 local sends = self.state.externalRowSends

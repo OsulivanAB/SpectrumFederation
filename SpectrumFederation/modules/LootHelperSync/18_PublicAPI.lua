@@ -692,6 +692,10 @@ function Sync:OnGroupRosterUpdate()
     if self._AttachConsumablesDescriptor then
         self:_AttachConsumablesDescriptor(payload, profileId)
     end
+    -- An announcement without the digest would erase the one a client holds.
+    if self._AttachExternalRowDigest then
+        self:_AttachExternalRowDigest(payload, profileId)
+    end
 
     -- Find targets who are in-group but haven't been announced to for this sessionId
     local targets = {}

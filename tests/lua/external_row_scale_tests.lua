@@ -240,6 +240,50 @@ do -- Real comm stack, reverse direction: the coordinator recovers from an admin
     NoErrors(w, "large")
 end
 
+-- Safe mode starts while a catch-up message is still in the send queue.
+for _, case in ipairs({
+    { label = "queued request", msgType = "EXT_ROWS_REQ", sender = 1 },
+    { label = "queued response", msgType = "EXT_ROWS", sender = 2 },
+}) do
+    local w, a, b = Raid({ realTransport = true })
+    local peers = { a, b }
+    local shared = BonusRows(a, 200, 1)
+    Load(a, shared)
+    Load(b, shared)
+    Load(b, BonusRows(b, 3, 5001))
+    local comm = peers[case.sender].SF.LootHelperComm
+    local send, handoff = comm.Send, comm.SendCommMessage
+    local stopped, envelope, leaked = false, nil, 0
+    comm.Send = function(self, kind, msgType, ...)
+        local result = send(self, kind, msgType, ...)
+        if msgType == case.msgType and not stopped then
+            stopped = true
+            local q = self.state.byKey
+            for _, items in pairs(q) do
+                for _, item in ipairs(items) do envelope = item.msg end
+            end
+            for _, peer in ipairs(peers) do peer.Sync:SetLocalSafeModeEnabled(true, "test") end
+        end
+        return result
+    end
+    comm.SendCommMessage = function(self, prefix, text, ...)
+        if stopped and envelope and text == envelope and peers[case.sender].Sync:IsSafeModeEnabled() then
+            leaked = leaked + 1
+        end
+        return handoff(self, prefix, text, ...)
+    end
+    StartSession(w, a, b)
+    w:Run(120)
+    check(stopped and envelope ~= nil, case.label .. ": it was queued when safe mode started")
+    equal(leaked, 0, case.label .. ": it does not leave in safe mode")
+    equal(Count(a), 200, case.label .. ": nothing was transferred")
+    for _, peer in ipairs(peers) do peer.Sync:SetLocalSafeModeEnabled(false, "test") end
+    w:Run(600)
+    equal(Count(a), 203, case.label .. ": the exchange resumes and completes")
+    check(not a.Sync:_AutomaticBisBackfillBlocked(), case.label .. ": no hold is left")
+    NoErrors(w, case.label)
+end
+
 -- Each request id the peer sent, and how often.
 local function Retries(w, from)
     local seen, retries = {}, 0
