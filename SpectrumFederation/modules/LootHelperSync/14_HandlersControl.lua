@@ -1172,12 +1172,17 @@ function Sync:HandleNeedLogs(sender, payload)
                 if not SF.LootHelperComm then return end
 
                 -- Build inside callback to spread CPU cost too
-                local out = {}
+                local out, matches = {}, {}
                 for _, log in ipairs(self:_GetProfileLootLogs(profile)) do
                     local a = (log and log.GetAuthor and log:GetAuthor()) or (log and log._author)
                     local c = (log and log.GetCounter and log:GetCounter()) or (log and log._counter)
                     c = tonumber(c)
-                    local authorMatches = self:_AuthorMatchesRepairRequest(a, author, exactAuthor)
+                    -- A history repeats a few authors; compare each name once.
+                    local authorMatches = a ~= nil and matches[a]
+                    if a ~= nil and authorMatches == nil then
+                        authorMatches = self:_AuthorMatchesRepairRequest(a, author, exactAuthor) and true or false
+                        matches[a] = authorMatches
+                    end
                     if authorMatches and c and c >= fromC and c <= toC then
                         if log and log.ToTable then
                             table.insert(out, log:ToTable())
@@ -1273,12 +1278,17 @@ function Sync:HandleLogRequest(sender, payload)
             tostring(payload.author), fromC, toC, tostring(sender))
     end
 
-    local out = {}
+    local out, matches = {}, {}
     for _, log in ipairs(self:_GetProfileLootLogs(profile)) do
         local author = (log and log.GetAuthor and log:GetAuthor()) or (log and log._author)
         local counter = (log and log.GetCounter and log:GetCounter()) or (log and log._counter)
         counter = tonumber(counter)
-        local authorMatches = self:_AuthorMatchesRepairRequest(author, payload.author, exactAuthor)
+        -- A history repeats a few authors; compare each name once.
+        local authorMatches = author ~= nil and matches[author]
+        if author ~= nil and authorMatches == nil then
+            authorMatches = self:_AuthorMatchesRepairRequest(author, payload.author, exactAuthor) and true or false
+            matches[author] = authorMatches
+        end
         if authorMatches and counter and counter >= fromC and counter <= toC then
             if log and log.ToTable then
                 table.insert(out, log:ToTable())

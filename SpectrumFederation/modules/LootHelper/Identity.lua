@@ -6,6 +6,19 @@ local addonName, SF = ...
 local Identity = {}
 SF.LootHelperIdentity = Identity
 
+-- Long loops check lane.running so a background import can pause between items.
+-- Outside a job that costs one table read per item. JobLane.lua loads first.
+local lane = SF.LootJobs or {}
+
+local function SortRows(list, less)
+    -- Not tail calls: the caller stays on the stack for error traces.
+    if lane.running then
+        lane.Sort(list, less)
+    else
+        table.sort(list, less)
+    end
+end
+
 local RING_INDEX = {
     Ring1 = 1,
     Ring2 = 2,
@@ -55,6 +68,14 @@ end
 local function WithRosterSpelling(fn, profile, ...)
     local previous = rosterSpelling
     rosterSpelling = RosterSpellings(profile._members)
+    local jobs = SF.LootJobs
+    if jobs and jobs.InJob() then
+        -- A pcall would stop the job from pausing. An error ends the job, and
+        -- the job's spelling map is discarded with it.
+        local value = fn(profile, ...)
+        rosterSpelling = previous
+        return value
+    end
     local ok, result = pcall(fn, profile, ...)
     rosterSpelling = previous
     if not ok then
@@ -237,7 +258,7 @@ function Identity.OrderLogs(logs)
     local edgeCalls = 0
     local idOf = {}
     local byId = {}
-    for i = 1, n do
+    for i = 1, n do if lane.running then lane.Step() end
         local log = logs[i]
         local id = GetLogId(log)
         if type(id) ~= "string" or id == "" or byId[id] then
@@ -248,7 +269,7 @@ function Identity.OrderLogs(logs)
     end
 
     local byAuthor = {}
-    for i = 1, n do
+    for i = 1, n do if lane.running then lane.Step() end
         local log = logs[i]
         local key = CanonicalAuthorKey(GetLogAuthor(log) or (log and log._author))
         local counter = tonumber(GetLogCounter(log))
@@ -266,11 +287,12 @@ function Identity.OrderLogs(logs)
             end
         end
     end
-    for _, bucket in pairs(byAuthor) do
+    for _, bucket in pairs(byAuthor) do if lane.running then lane.Step() end
         local sorted = bucket.sorted
-        for counter, rows in pairs(bucket.byCounter) do
+        for counter, rows in pairs(bucket.byCounter) do if lane.running then lane.Step() end
             sorted[#sorted + 1] = counter
-            table.sort(rows, function(a, b)
+            -- External rows all have counter 0, so this list can be large.
+            SortRows(rows, function(a, b)
                 if Identity.CompareLogs(a, b) then
                     return true
                 end
@@ -318,7 +340,7 @@ function Identity.OrderLogs(logs)
     local indegree = {}
     local successors = {}
     local successorSet = {}
-    for i = 1, n do
+    for i = 1, n do if lane.running then lane.Step() end
         local id = idOf[logs[i]]
         indegree[id] = 0
         successors[id] = {}
@@ -374,7 +396,7 @@ function Identity.OrderLogs(logs)
         end
     end
 
-    for i = 1, n do
+    for i = 1, n do if lane.running then lane.Step() end
         local log = logs[i]
         local author = GetLogAuthor(log) or (log and log._author)
         local counter = tonumber(GetLogCounter(log))
@@ -464,7 +486,7 @@ function Identity.OrderLogs(logs)
     end
 
     local remaining = {}
-    for i = 1, n do
+    for i = 1, n do if lane.running then lane.Step() end
         local id = idOf[logs[i]]
         remaining[id] = logs[i]
         if (indegree[id] or 0) <= 0 then
@@ -473,7 +495,7 @@ function Identity.OrderLogs(logs)
     end
 
     local readyPops = 0
-    while true do
+    while true do if lane.running then lane.Step() end
         local id, log = heapPop()
         if not log then
             break
@@ -494,17 +516,17 @@ function Identity.OrderLogs(logs)
     end
 
     local leftover = {}
-    for _, log in pairs(remaining) do
+    for _, log in pairs(remaining) do if lane.running then lane.Step() end
         leftover[#leftover + 1] = log
     end
     if #leftover > 0 then
-        table.sort(leftover, function(a, b)
+        SortRows(leftover, function(a, b)
             return Identity.CompareLogs(a, b)
         end)
         if SF.Debug then
             SF.Debug:Warn("IDENTITY", "Causal order fell back for %d events", #leftover)
         end
-        for i = 1, #leftover do
+        for i = 1, #leftover do if lane.running then lane.Step() end
             ordered[#ordered + 1] = leftover[i]
         end
     end
@@ -826,6 +848,15 @@ end
 
 local causalRank = nil
 
+-- Exchange the values replay keeps while it works, so a paused background job
+-- and the code running between its slices do not see each other's.
+function Identity.SwapJobState(values)
+    local previous = { rosterSpelling, causalRank }
+    rosterSpelling = values and values[1]
+    causalRank = values and values[2]
+    return previous
+end
+
 local function CausalBefore(a, b)
     if causalRank and a and b then
         local ra = causalRank[a]
@@ -884,7 +915,7 @@ local function PackLocals(memberIds, localArmor, localOrigin, familyFilter)
     local packRing = (not familyFilter) or familyFilter == "ring"
     local packTrinket = (not familyFilter) or familyFilter == "trinket"
 
-    for i = 1, #memberIds do
+    for i = 1, #memberIds do if lane.running then lane.Step() end
         local memberId = memberIds[i]
         local armor = localArmor[memberId] or {}
         local origin = localOrigin[memberId] or {}
@@ -1174,7 +1205,7 @@ local function ProjectFamilyOccupancy(ids, idSet, localArmor, localOrigin, famil
         return PackLocals(ids, localArmor, localOrigin, family)
     end
     local remaining = {}
-    for i = 1, #familyEvents do
+    for i = 1, #familyEvents do if lane.running then lane.Step() end
         local ev = familyEvents[i]
         if not IdentityEventSupersededByLaterSuperset(ev, familyEvents) then
             remaining[#remaining + 1] = ev
@@ -1182,7 +1213,7 @@ local function ProjectFamilyOccupancy(ids, idSet, localArmor, localOrigin, famil
     end
     local base = {}
     local covering = {}
-    for i = 1, #remaining do
+    for i = 1, #remaining do if lane.running then lane.Step() end
         local ev = remaining[i]
         if CoversCurrentIdentity(ev, ids) then
             covering[#covering + 1] = ev
@@ -1193,13 +1224,13 @@ local function ProjectFamilyOccupancy(ids, idSet, localArmor, localOrigin, famil
     local function byCausal(a, b)
         return CausalBefore(a.log, b.log)
     end
-    table.sort(base, byCausal)
-    table.sort(covering, byCausal)
+    SortRows(base, byCausal)
+    SortRows(covering, byCausal)
 
     local occ = NewIdentityOcc()
     local packedSet = {}
     local packedAny = false
-    for i = 1, #base do
+    for i = 1, #base do if lane.running then lane.Step() end
         local ev = base[i]
         local scopeIds = {}
         local members = ev.identityMembers
@@ -1233,7 +1264,7 @@ local function ProjectFamilyOccupancy(ids, idSet, localArmor, localOrigin, famil
     if not packedAny then
         occ = PackLocals(ids, localArmor, localOrigin, family)
     end
-    for i = 1, #covering do
+    for i = 1, #covering do if lane.running then lane.Step() end
         ApplyIdentityArmor(occ, covering[i].slot, covering[i].action, OriginFromLog(covering[i].log, "identity", covering[i].member, covering[i].slot, covering[i].identityMembers, covering[i].slot))
     end
     return occ
@@ -1242,7 +1273,7 @@ end
 local function ProjectIdentityOccupancy(ids, localArmor, localOrigin, identityArmorEvents)
     local idSet = ListToSet(ids)
     local byFamily = { ordinary = {}, ring = {}, trinket = {} }
-    for i = 1, #identityArmorEvents do
+    for i = 1, #identityArmorEvents do if lane.running then lane.Step() end
         local ev = identityArmorEvents[i]
         if not ev.expired
             and IsSubset(ev.identityMembers, idSet)
@@ -1254,7 +1285,7 @@ local function ProjectIdentityOccupancy(ids, localArmor, localOrigin, identityAr
     end
     local occ = NewIdentityOcc()
     local families = { "ordinary", "ring", "trinket" }
-    for f = 1, #families do
+    for f = 1, #families do if lane.running then lane.Step() end
         local family = families[f]
         MergeOcc(occ, ProjectFamilyOccupancy(ids, idSet, localArmor, localOrigin, byFamily[family], family))
     end
@@ -1306,7 +1337,7 @@ end
 local function OccupancyOriginMap(partition, localArmor, localOrigin, identityArmorEvents)
     local map = {}
     local processed = {}
-    for memberId in pairs(partition.parent or {}) do
+    for memberId in pairs(partition.parent or {}) do if lane.running then lane.Step() end
         local root = FindRoot(partition, memberId)
         if root and not processed[root] then
             processed[root] = true
@@ -1489,7 +1520,7 @@ function Identity.EnsureLegacyCanonicalAdmins(profile)
     local roles = MemberRoles()
     local granted = {}
     local logs = profile.GetLootLogs and profile:GetLootLogs() or profile._lootLogs or {}
-    for i = 1, #logs do
+    for i = 1, #logs do if lane.running then lane.Step() end
         local log = logs[i]
         local eventType = GetLogType(log)
         local data = GetLogData(log)
@@ -1527,7 +1558,7 @@ function Identity.UnrosteredAttributedMembers(logs, rosterSet)
     local types = EventTypes()
     local found = {}
     rosterSet = rosterSet or {}
-    for i = 1, #(logs or {}) do
+    for i = 1, #(logs or {}) do if lane.running then lane.Step() end
         local data = GetLogData(logs[i])
         local eventType = GetLogType(logs[i])
         if type(data) == "table" then
@@ -1562,7 +1593,7 @@ function Identity.AttributedMemberIds(logs)
     local found = {}
     -- A history repeats the same few names thousands of times.
     local normalized = {}
-    for i = 1, #(logs or {}) do
+    for i = 1, #(logs or {}) do if lane.running then lane.Step() end
         local data = GetLogData(logs[i])
         if type(data) == "table" then
             local candidates = { data.member, data.memberA, data.memberB, data.sourceMember, data.awardMember, data.viewMember }
@@ -1768,7 +1799,7 @@ function Identity.LogsBefore(logs, incoming)
     local ordered = Identity.OrderLogs(combined)
     local before = {}
     local incomingId = GetLogId(incoming)
-    for i = 1, #ordered do
+    for i = 1, #ordered do if lane.running then lane.Step() end
         local log = ordered[i]
         if log == incoming or (incomingId and GetLogId(log) == incomingId) then
             break
@@ -1805,6 +1836,23 @@ function Identity.RequiresProfileRebuild(eventType)
         or eventType == (EventTypes().PROFILE_NAME_CHANGE)
 end
 
+-- Slots of a character with a used-armor mark but no tracked item.
+local function OverlayUnknownArmor(slotsByMember, memberId, armorMap)
+    local slots = slotsByMember[memberId]
+    if type(slots) ~= "table" then
+        slots = {}
+        slotsByMember[memberId] = slots
+    end
+    for slot, used in pairs(armorMap) do
+        if used then
+            local cell = slots[slot]
+            if not cell or not cell.state or cell.state == "AVAILABLE" then
+                slots[slot] = { state = "LEGACY_UNKNOWN" }
+            end
+        end
+    end
+end
+
 local function RefreshBisDerived(result)
     if type(result) ~= "table" then
         return
@@ -1816,24 +1864,12 @@ local function RefreshBisDerived(result)
     local slotsByMember, poolByMember = {}, {}
     if bisState and SF.LootHelperBis and SF.LootHelperBis.BuildMemberSlotMap then
         slotsByMember, poolByMember = SF.LootHelperBis.BuildMemberSlotMap(bisState, identityOf)
-        for memberId, armorMap in pairs(armor) do
-            local slots = slotsByMember[memberId]
-            if type(slots) ~= "table" then
-                slots = {}
-                slotsByMember[memberId] = slots
-            end
-            for slot, used in pairs(armorMap) do
-                if used then
-                    local cell = slots[slot]
-                    if not cell or not cell.state or cell.state == "AVAILABLE" then
-                        slots[slot] = { state = "LEGACY_UNKNOWN" }
-                    end
-                end
-            end
+        for memberId, armorMap in pairs(armor) do if lane.running then lane.Step() end
+            OverlayUnknownArmor(slotsByMember, memberId, armorMap)
         end
         if SF.LootHelperBis.LegacyOriginsForDisplay then
             local originsByMember = {}
-            for memberId in pairs(identityOf) do
+            for memberId in pairs(identityOf) do if lane.running then lane.Step() end
                 originsByMember[memberId] = SF.LootHelperBis.LegacyOriginsForDisplay(bisState, memberId, identityOf)
             end
             bisState.legacyOriginsByMember = originsByMember
@@ -1848,13 +1884,127 @@ local function RefreshBisDerived(result)
     result.bis.hasItemAwareEvents = bisState and bisState.hasItemAwareEvents == true
 end
 
+-- Recompute slots, pools and legacy origins for the identities of these
+-- members only. Other identities' rows do not feed them.
+local function RefreshBisMembers(result, memberIds)
+    local bisState = result.bis and result.bis.state
+    local Bis = SF.LootHelperBis
+    local slotsByMember = result.bis and result.bis.slotsByMember
+    local poolByMember = result.bis and result.bis.poolByMember
+    if not (bisState and Bis and Bis.ProjectComponent and slotsByMember and poolByMember
+        and type(bisState.legacyOriginsByMember) == "table")
+    then
+        RefreshBisDerived(result)
+        return
+    end
+    local identityOf = result.identityOf or {}
+    local armor = result.armor or {}
+    local done = {}
+    for memberId in pairs(memberIds) do
+        if not done[memberId] then
+            local group = identityOf[memberId] or { memberId }
+            local view = Bis.ProjectComponent(bisState, group)
+            for i = 1, #group do
+                local id = group[i]
+                done[id] = true
+                slotsByMember[id] = view.slots
+                poolByMember[id] = view.pool
+            end
+            for i = 1, #group do
+                local id = group[i]
+                if type(armor[id]) == "table" then
+                    OverlayUnknownArmor(slotsByMember, id, armor[id])
+                end
+                if Bis.LegacyOriginsForDisplay then
+                    bisState.legacyOriginsByMember[id] = Bis.LegacyOriginsForDisplay(bisState, id, identityOf)
+                end
+            end
+        end
+    end
+    result.specs = bisState.specs
+    result.bis.hasItemAwareEvents = bisState.hasItemAwareEvents == true
+end
+
+-- Armor inputs that replay reads but the saved view does not keep. Held only
+-- for views computed this session.
+local armorInputs = setmetatable({}, { __mode = "k" })
+
+local function ApplyArmorRow(log, data, memberId, partition, localArmor, localOrigin, identityArmorEvents)
+    local actions = ArmorActions()
+    if IsIdentityArmor(data) then
+        local identityMembers = CanonicalIdentityMembers(data)
+        identityArmorEvents[#identityArmorEvents + 1] = {
+            log = log,
+            member = memberId,
+            slot = data.slot,
+            action = data.action,
+            identityMembers = identityMembers,
+            -- A correction written from an incomplete or invalid
+            -- relationship view must not become active merely
+            -- because those characters later link for real.
+            expired = not IdentityMembersUnifiedAt(partition, identityMembers),
+        }
+    elseif data.action == actions.USED then
+        localArmor[memberId][data.slot] = true
+        localOrigin[memberId][data.slot] = log
+    elseif data.action == actions.AVAILABLE then
+        localArmor[memberId][data.slot] = false
+        -- Keep AVAILABLE origins so later local actions supersede
+        -- older identity-scoped corrections after unlink/relink.
+        localOrigin[memberId][data.slot] = log
+    end
+end
+
+local function ApplyPresenceRow(presence, data)
+    local opportunityId = data.opportunityId
+    local presentMembers = data.presentMembers
+    local eligibleMembers = data.eligibleMembers
+    -- SortedUnique treats a non-table as empty. Skip malformed
+    -- lists so a string presentMembers cannot invent absences
+    -- against a real eligibleMembers list.
+    if type(opportunityId) == "string" and opportunityId ~= ""
+        and type(presentMembers) == "table"
+        and type(eligibleMembers) == "table"
+        and not presence.seen[opportunityId]
+    then
+        presence.seen[opportunityId] = true
+        local presentSet = ListToSet(SortedUnique(presentMembers))
+        local eligibleSet = ListToSet(SortedUnique(eligibleMembers))
+        local applicable = {}
+        for id in pairs(eligibleSet) do
+            applicable[id] = true
+        end
+        for id in pairs(presentSet) do
+            applicable[id] = true
+        end
+        for id in pairs(applicable) do
+            presence.eligible[id] = (presence.eligible[id] or 0) + 1
+            if presentSet[id] then
+                presence.present[id] = (presence.present[id] or 0) + 1
+            end
+        end
+        -- Old logs omit preparedMembers. Do not invent a 0%
+        -- preparedness denominator from those opportunities.
+        local preparedMembers = data.preparedMembers
+        if type(preparedMembers) == "table" then
+            local preparedSet = ListToSet(SortedUnique(preparedMembers))
+            for id in pairs(applicable) do
+                presence.preparedEligible[id] = (presence.preparedEligible[id] or 0) + 1
+                if presentSet[id] and preparedSet[id] then
+                    presence.prepared[id] = (presence.prepared[id] or 0) + 1
+                end
+            end
+        end
+    end
+end
+
 function Identity.Replay(logs, opts)
     Identity.replayCount = (Identity.replayCount or 0) + 1
     opts = opts or {}
     local types = EventTypes()
     local owner = NormalizeId(opts.owner)
     if not owner then
-        for i = 1, #(logs or {}) do
+        for i = 1, #(logs or {}) do if lane.running then lane.Step() end
             local log = logs[i]
             if GetLogType(log) == types.PROFILE_CREATION then
                 owner = GetLogAuthor(log)
@@ -1869,18 +2019,17 @@ function Identity.Replay(logs, opts)
     local localOrigin = {}
     local rawPoints = {}
     local rawAttendance = {}
-    local presenceSeen = {}
-    local presencePresent = {}
-    local presenceEligible = {}
-    local presencePrepared = {}
-    local presencePreparedEligible = {}
+    local raidPresence = { seen = {}, present = {}, eligible = {}, prepared = {}, preparedEligible = {} }
     local auth = {}
     local simulated = {}
     local restoredSources = {}
     local identityArmorEvents = {}
     local appliedRelationshipIds = {}
     local impliedAdminSource = {}
-    local bisState = (SF.LootHelperBis and SF.LootHelperBis.NewState) and SF.LootHelperBis.NewState() or nil
+    local bisState
+    if not opts.authorityOnly and SF.LootHelperBis and SF.LootHelperBis.NewState then
+        bisState = SF.LootHelperBis.NewState()
+    end
     local occupancyOriginMap
     local occupancyByMember = {}
     local occupancyInputsDirty = true
@@ -1918,7 +2067,7 @@ function Identity.Replay(logs, opts)
 
     local ordered = Identity.OrderLogs(logs)
     local logRank = {}
-    for i = 1, #ordered do
+    for i = 1, #ordered do if lane.running then lane.Step() end
         logRank[ordered[i]] = i
         local orderedId = GetLogId(ordered[i])
         if type(orderedId) == "string" then
@@ -1951,7 +2100,7 @@ function Identity.Replay(logs, opts)
         occupancyByMember = {}
     end
 
-    for i = 1, #ordered do
+    for i = 1, #ordered do if lane.running then lane.Step() end
         local log = ordered[i]
         local eventType = GetLogType(log)
         local data = GetLogData(log)
@@ -2093,73 +2242,11 @@ function Identity.Replay(logs, opts)
                     end
                 end
             elseif eventType == types.RAID_CHECK_PRESENCE then
-                local opportunityId = data.opportunityId
-                local presentMembers = data.presentMembers
-                local eligibleMembers = data.eligibleMembers
-                -- SortedUnique treats a non-table as empty. Skip malformed
-                -- lists so a string presentMembers cannot invent absences
-                -- against a real eligibleMembers list.
-                if type(opportunityId) == "string" and opportunityId ~= ""
-                    and type(presentMembers) == "table"
-                    and type(eligibleMembers) == "table"
-                    and not presenceSeen[opportunityId]
-                then
-                    presenceSeen[opportunityId] = true
-                    local presentSet = ListToSet(SortedUnique(presentMembers))
-                    local eligibleSet = ListToSet(SortedUnique(eligibleMembers))
-                    local applicable = {}
-                    for id in pairs(eligibleSet) do
-                        applicable[id] = true
-                    end
-                    for id in pairs(presentSet) do
-                        applicable[id] = true
-                    end
-                    for id in pairs(applicable) do
-                        presenceEligible[id] = (presenceEligible[id] or 0) + 1
-                        if presentSet[id] then
-                            presencePresent[id] = (presencePresent[id] or 0) + 1
-                        end
-                    end
-                    -- Old logs omit preparedMembers. Do not invent a 0%
-                    -- preparedness denominator from those opportunities.
-                    local preparedMembers = data.preparedMembers
-                    if type(preparedMembers) == "table" then
-                        local preparedSet = ListToSet(SortedUnique(preparedMembers))
-                        for id in pairs(applicable) do
-                            presencePreparedEligible[id] = (presencePreparedEligible[id] or 0) + 1
-                            if presentSet[id] and preparedSet[id] then
-                                presencePrepared[id] = (presencePrepared[id] or 0) + 1
-                            end
-                        end
-                    end
-                end
+                ApplyPresenceRow(raidPresence, data)
             elseif eventType == types.ARMOR_CHANGE then
                 local memberId = ensureLocal(data.member)
                 if memberId and type(data.slot) == "string" then
-                    if IsIdentityArmor(data) then
-                        local identityMembers = CanonicalIdentityMembers(data)
-                        identityArmorEvents[#identityArmorEvents + 1] = {
-                            log = log,
-                            member = memberId,
-                            slot = data.slot,
-                            action = data.action,
-                            identityMembers = identityMembers,
-                            -- A correction written from an incomplete or invalid
-                            -- relationship view must not become active merely
-                            -- because those characters later link for real.
-                            expired = not IdentityMembersUnifiedAt(partition, identityMembers),
-                        }
-                    else
-                        if data.action == actions.USED then
-                            localArmor[memberId][data.slot] = true
-                            localOrigin[memberId][data.slot] = log
-                        elseif data.action == actions.AVAILABLE then
-                            localArmor[memberId][data.slot] = false
-                            -- Keep AVAILABLE origins so later local actions supersede
-                            -- older identity-scoped corrections after unlink/relink.
-                            localOrigin[memberId][data.slot] = log
-                        end
-                    end
+                    ApplyArmorRow(log, data, memberId, partition, localArmor, localOrigin, identityArmorEvents)
                     invalidateOccupancyInputs()
                 end
             end
@@ -2219,14 +2306,14 @@ function Identity.Replay(logs, opts)
     local occByRoot = {}
     local members = {}
 
-    for memberId in pairs(partition.parent) do
+    for memberId in pairs(partition.parent) do if lane.running then lane.Step() end
         members[#members + 1] = memberId
         ensureLocal(memberId)
     end
     table.sort(members)
 
     local processedRoot = {}
-    for i = 1, #members do
+    for i = 1, #members do if lane.running then lane.Step() end
         local memberId = members[i]
         local root = FindRoot(partition, memberId)
         local ids = ComponentList(partition, memberId)
@@ -2269,7 +2356,7 @@ function Identity.Replay(logs, opts)
     local bisStateOut = bisState
     if bisState and SF.LootHelperBis then
         local originMap = {}
-        for _, occ in pairs(occByRoot) do
+        for _, occ in pairs(occByRoot) do if lane.running then lane.Step() end
             local list = ExtractOccupancyOrigins(occ)
             for oi = 1, #list do
                 local rec = list[oi]
@@ -2306,14 +2393,9 @@ function Identity.Replay(logs, opts)
         overflowCountsByIdentity = overflowCountsByIdentity,
         partition = partition,
         bisAppendRank = #ordered,
-        raidPresence = {
-            seen = presenceSeen,
-            present = presencePresent,
-            eligible = presenceEligible,
-            prepared = presencePrepared,
-            preparedEligible = presencePreparedEligible,
-        },
+        raidPresence = raidPresence,
     }
+    armorInputs[result] = { localOrigin = localOrigin, events = identityArmorEvents }
     RefreshBisDerived(result)
     return result
 end
@@ -2408,6 +2490,15 @@ function Identity.SameIdentity(logs, a, b, result)
     return false
 end
 
+-- Count a row applied to the view. Sums do not depend on order, so only the
+-- caller knows whether an out-of-order row disturbs causal order.
+local function NoteApplied(result, lootLog)
+    if type(result.orderedLogs) == "table" then
+        result.orderedLogs[#result.orderedLogs + 1] = lootLog
+        result.bisAppendRank = #result.orderedLogs
+    end
+end
+
 local function ApplyBalance(profile, lootLog)
     if type(profile) ~= "table" or type(lootLog) ~= "table" then
         return false
@@ -2433,6 +2524,7 @@ local function ApplyBalance(profile, lootLog)
     elseif data.change ~= (SF.LootLogPointChangeTypes and SF.LootLogPointChangeTypes.INCREMENT) then
         return false
     end
+    NoteApplied(result, lootLog)
     if eventType == EventTypes().POINT_CHANGE then
         local nextValue = (result.points[memberId] or 0) + delta
         for i = 1, #group do
@@ -2585,6 +2677,7 @@ function Identity.RebuildCausalDependents(profile)
     if type(profile) == "table" then
         local logs = profile._lootLogs or {}
         for i = 1, #logs do
+            if lane.running then lane.Step() end
             IndexCausalLog(index, logs[i])
         end
         profile._causalDependents = index
@@ -2665,6 +2758,8 @@ local function ApplyItemAware(profile, lootLog)
         return false
     end
     local rank = (tonumber(result.bisAppendRank) or #(result.orderedLogs or {})) + 1
+    local touched = {}
+    bisState.touched = touched
     Bis.ApplyLog(bisState, lootLog, {
         rank = rank,
         FindLog = function(id)
@@ -2700,11 +2795,15 @@ local function ApplyItemAware(profile, lootLog)
             return armor and armor[slot] == true
         end,
     })
+    bisState.touched = nil
     result.bisAppendRank = rank
     if type(result.orderedLogs) == "table" then
         result.orderedLogs[#result.orderedLogs + 1] = lootLog
     end
-    RefreshBisDerived(result)
+    if touchId then
+        touched[NormalizeId(touchId)] = true
+    end
+    RefreshBisMembers(result, touched)
     if Identity.WriteProjection then
         Identity.WriteProjection(profile, result)
     else
@@ -2718,6 +2817,105 @@ function Identity.FanOutItemAware(profile, lootLog)
         return false
     end
     return WithRosterSpelling(ApplyItemAware, profile, lootLog)
+end
+
+local function ApplyPresence(profile, lootLog, inOrder)
+    local result = profile._identityProjection
+    if type(result) ~= "table" or type(result.raidPresence) ~= "table" then
+        return false
+    end
+    local data = GetLogData(lootLog)
+    if type(data) ~= "table" then
+        return true
+    end
+    -- The first record of an opportunity wins, so an earlier duplicate
+    -- arriving late needs a replay.
+    if not inOrder and result.raidPresence.seen[data.opportunityId] then
+        return false
+    end
+    NoteApplied(result, lootLog)
+    ApplyPresenceRow(result.raidPresence, data)
+    return true
+end
+
+function Identity.FanOutPresence(profile, lootLog, inOrder)
+    if type(profile) ~= "table" then
+        return false
+    end
+    return WithRosterSpelling(ApplyPresence, profile, lootLog, inOrder)
+end
+
+-- Apply the latest armor row to its identity. Needs a view computed this
+-- session; a view loaded from disk is replayed instead.
+local function ApplyArmor(profile, lootLog)
+    local result = profile._identityProjection
+    local inputs = result and armorInputs[result]
+    if not (inputs and result.identityOf and result.localArmor and result.partition) then
+        return false
+    end
+    local data = GetLogData(lootLog)
+    local memberId = NormalizeId(data and data.member)
+    if not memberId or type(data.slot) ~= "string" then
+        return false
+    end
+    EnsureProjectionMember(result, memberId)
+    result.localArmor[memberId] = result.localArmor[memberId] or EmptyArmor()
+    inputs.localOrigin[memberId] = inputs.localOrigin[memberId] or {}
+    local ids = result.identityOf[memberId]
+    local function occupancy()
+        return ProjectIdentityOccupancy(ids, result.localArmor, inputs.localOrigin, inputs.events)
+    end
+    local before = ExtractOccupancyOrigins(occupancy())
+    ApplyArmorRow(lootLog, data, memberId, result.partition, result.localArmor, inputs.localOrigin, inputs.events)
+    local occ = occupancy()
+    NoteApplied(result, lootLog)
+
+    local root = FindRoot(result.partition, memberId)
+    if result.overflowByIdentity then
+        result.overflowByIdentity[root] = IdentityHasOverflow(occ)
+        result.overflowKeysByIdentity[root] = OverflowKeys(occ)
+        result.overflowCountsByIdentity[root] = OverflowCounts(occ)
+    end
+    local projected = ArmorFromOcc(occ)
+    for i = 1, #ids do
+        result.armor[ids[i]] = CopyArmor(projected)
+    end
+
+    local bisState = result.bis and result.bis.state
+    local touched = {}
+    for i = 1, #ids do
+        touched[ids[i]] = true
+    end
+    if bisState and SF.LootHelperBis and SF.LootHelperBis.SetOccupancyOrigins then
+        local origins = {}
+        for originId, rec in pairs(bisState.occupancyOrigins or {}) do
+            origins[originId] = rec
+        end
+        for i = 1, #before do
+            if before[i].originLogId then
+                origins[before[i].originLogId] = nil
+            end
+        end
+        local after = ExtractOccupancyOrigins(occ)
+        for i = 1, #after do
+            if after[i].originLogId then
+                origins[after[i].originLogId] = after[i]
+            end
+        end
+        bisState.touched = touched
+        SF.LootHelperBis.SetOccupancyOrigins(bisState, origins)
+        bisState.touched = nil
+    end
+    RefreshBisMembers(result, touched)
+    Identity.WriteProjection(profile, result)
+    return true
+end
+
+function Identity.FanOutArmor(profile, lootLog)
+    if type(profile) ~= "table" then
+        return false
+    end
+    return WithRosterSpelling(ApplyArmor, profile, lootLog)
 end
 
 function Identity.ComponentAdmins(profile, memberA, memberB)
@@ -2786,7 +2984,7 @@ function Identity.ApplyCanonicalAdmins(profile, result)
         end
     end
     local orderedLogs = (result and result.orderedLogs) or Identity.OrderLogs(logs)
-    for i = 1, #orderedLogs do
+    for i = 1, #orderedLogs do if lane.running then lane.Step() end
         local log = orderedLogs[i]
         local eventType = GetLogType(log)
         local data = GetLogData(log)
@@ -2828,7 +3026,7 @@ function Identity.ApplyCanonicalAdmins(profile, result)
     table.sort(admins)
     profile._adminUsers = admins
     if SF.MemberRoles then
-        for _, member in ipairs(profile._members or {}) do
+        for _, member in ipairs(profile._members or {}) do if lane.running then lane.Step() end
             local mid = NormalizeId((member.GetFullIdentifier and member:GetFullIdentifier()) or member.identifier)
             if mid and adminSet[mid] then
                 member.role = SF.MemberRoles.ADMIN
@@ -2855,7 +3053,7 @@ local function ProjectOntoRoster(profile, legacyAdmins)
         end
     end
 
-    for sourceId in pairs(result.restoredSources) do
+    for sourceId in pairs(result.restoredSources) do if lane.running then lane.Step() end
         if not existing[sourceId] and SF.Member and SF.Member.new then
             local created = SF.Member.new(sourceId)
             if created then
@@ -2869,7 +3067,7 @@ local function ProjectOntoRoster(profile, legacyAdmins)
         rosterSet[memberId] = true
     end
     local unrostered = Identity.UnrosteredAttributedMembers(logs, rosterSet)
-    for i = 1, #unrostered do
+    for i = 1, #unrostered do if lane.running then lane.Step() end
         local sourceId = unrostered[i]
         if not existing[sourceId] and SF.Member and SF.Member.new then
             local created = SF.Member.new(sourceId)
@@ -2885,7 +3083,7 @@ local function ProjectOntoRoster(profile, legacyAdmins)
         end
     end
 
-    for i = 1, #result.members do
+    for i = 1, #result.members do if lane.running then lane.Step() end
         local memberId = result.members[i]
         if not existing[memberId] and SF.Member and SF.Member.new then
             existing[memberId] = SF.Member.new(memberId)
@@ -2985,7 +3183,7 @@ end
 function Identity.BuildMainSwapLineage(logs)
     local edges = {}
     local types = EventTypes()
-    for i = 1, #(logs or {}) do
+    for i = 1, #(logs or {}) do if lane.running then lane.Step() end
         local log = logs[i]
         if GetLogType(log) == types.MAIN_SWAP then
             local data = GetLogData(log)

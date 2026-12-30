@@ -441,12 +441,29 @@ function Controller:ApplyStyle()
 end
 
 -- Refresh the title bar information
+-- Shown while a large profile arrives, or while totals are being recalculated
+-- and the roster still holds the last complete ones.
+local function ViewStatusText(profile)
+    local Sync = SF.LootHelperSync
+    local sessionProfileId = Sync and Sync.state and Sync.state.profileId
+    local key, fallback
+    if sessionProfileId and Sync.IsProfileImporting and Sync:IsProfileImporting(sessionProfileId) then
+        key, fallback = "LOOT_PROFILE_RECEIVING", "Receiving profile"
+    elseif profile and SF.LootDerivation and SF.LootDerivation.IsStale(profile) then
+        key, fallback = "LOOT_VIEW_UPDATING", "Updating"
+    else
+        return nil
+    end
+    return SF.LocaleText and SF.LocaleText(key, fallback) or fallback
+end
+
 function Controller:RefreshTitle()
     local primaryTitle = "Points"
     local pointName = ""
     local canAdmin = false
     local rewardPot = false
     local potText = nil
+    local status = ViewStatusText(SF.GetActiveProfile and SF:GetActiveProfile() or nil)
 
     if SF.GetActiveProfile then
         local p = SF:GetActiveProfile()
@@ -480,6 +497,10 @@ function Controller:RefreshTitle()
             end
            end
         end
+    end
+
+    if status then
+        primaryTitle = primaryTitle .. " (" .. status .. ")"
     end
 
     if LH.Window then

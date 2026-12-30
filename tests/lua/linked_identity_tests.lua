@@ -100,10 +100,12 @@ loadModule("SpectrumFederation/modules/core.lua")
 loadModule("SpectrumFederation/modules/LootHelper/Members.lua")
 loadModule("SpectrumFederation/modules/LootHelper/LootLogValidators.lua")
 loadModule("SpectrumFederation/modules/LootHelper/LootLogs.lua")
+loadModule("SpectrumFederation/modules/LootHelper/JobLane.lua")
 loadModule("SpectrumFederation/modules/LootHelper/Identity.lua")
 loadModule("SpectrumFederation/modules/LootHelper/SpecWeapons.lua")
 loadModule("SpectrumFederation/modules/LootHelper/Bis.lua")
 loadModule("SpectrumFederation/modules/LootHelper/Profiles.lua")
+loadModule("SpectrumFederation/modules/LootHelper/Derivation.lua")
 loadModule("SpectrumFederation/modules/LootHelper/LootHelper.lua")
 loadModule("SpectrumFederation/modules/LootHelper/SyncProtocol.lua")
 loadModule("SpectrumFederation/modules/LootHelperSync/00_Namespace.lua")
@@ -1661,8 +1663,8 @@ addLog(profile, SF.LootLogEventTypes.POINT_CHANGE, {
 assertEq(SF.LootHelperIdentity.replayCount, beforePoints, "live point change fans out without a full replay")
 assertEq(profile:GetIdentityPoints(PLAYER), profile:GetIdentityPoints(ALT_A), "fan-out keeps identity totals aligned")
 
--- Out-of-order Attendance must replay. A live decrement that already hit the
--- zero floor plus a later-inserted earlier increment would otherwise stay at 1.
+-- Out-of-order Attendance must match replay. A live decrement that already hit the
+-- zero floor plus a later-inserted earlier increment must not stay at 1.
 resetEnv()
 profile = makeProfile("OutOfOrderAttendance")
 addMember(profile, ALT_A)
@@ -1680,7 +1682,10 @@ addLog(profile, SF.LootLogEventTypes.ATTENDANCE_CHANGE, {
     change = SF.LootLogPointChangeTypes.INCREMENT,
     amount = 1,
 }, { timestamp = laterTs - 50 })
-assertTrue(SF.LootHelperIdentity.replayCount > 0, "out-of-order attendance forces a full replay")
+assertEq(SF.LootHelperIdentity.replayCount, 0, "out-of-order attendance sums apply without a replay")
+assertEq(profile:GetIdentityAttendance(ALT_A), SF.LootHelperIdentity.Replay(profile._lootLogs, {
+    owner = profile._owner, members = profile._members,
+}).attendance[ALT_A], "out-of-order attendance matches a full replay")
 assertEq(profile:GetIdentityAttendance(ALT_A), 0, "replay applies earlier increment before later decrement")
 assertEq(profile:GetIdentityAttendance(PLAYER), 0, "linked identity attendance stays aligned after replay")
 local beforeInOrderAttendance = SF.LootHelperIdentity.replayCount
@@ -1962,7 +1967,10 @@ local lateAttendance = liveTable(profile, SF.LootLogEventTypes.ATTENDANCE_CHANGE
     amount = 1,
 }, OWNER, 1700000001)
 Sync:HandleNewLog(OWNER, livePayload(profile, lateAttendance))
-assertTrue(SF.LootHelperIdentity.replayCount > 0, "out-of-order remote Attendance still replays")
+assertEq(SF.LootHelperIdentity.replayCount, 0, "out-of-order remote Attendance sums apply without a replay")
+assertEq(profile:GetIdentityAttendance(ALT_A), SF.LootHelperIdentity.Replay(profile._lootLogs, {
+    owner = profile._owner, members = profile._members,
+}).attendance[ALT_A], "out-of-order remote Attendance matches a full replay")
 Sync.RebuildProfile = originalRebuild
 
 local function seedRacePeer(name)

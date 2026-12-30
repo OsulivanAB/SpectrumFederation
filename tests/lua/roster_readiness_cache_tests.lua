@@ -97,7 +97,8 @@ SpectrumFederationDebugDB = { enabled = false, logs = {} }
 local SF = { LootHelperWindow = {} }
 for _, m in ipairs({
     "NameUtil", "core", "LootHelper/Members", "LootHelper/LootLogValidators", "LootHelper/LootLogs",
-    "LootHelper/Identity", "LootHelper/SpecWeapons", "LootHelper/Bis", "LootHelper/Profiles",
+    "LootHelper/JobLane", "LootHelper/Identity", "LootHelper/SpecWeapons", "LootHelper/Bis", "LootHelper/Profiles",
+    "LootHelper/Derivation",
     "RaidEquipment/Policy", "RaidEquipment/CheckRun", "RaidCheck", "UI/LootHelper/RosterModel",
 }) do
     assert(loadfile("SpectrumFederation/modules/" .. m .. ".lua"))("SpectrumFederation", SF)

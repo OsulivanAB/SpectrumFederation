@@ -321,8 +321,17 @@ function SF:RehydrateLootHelperDB()
 			if profile.NormalizePersistedLegacyBonusRolls then
 				profile:NormalizePersistedLegacyBonusRolls()
 			end
+			-- A missing or unfinished view is replayed in the background.
 			if profile.ApplyIdentityProjection then
 				profile:ApplyIdentityProjection()
+			end
+			if profile._derivedStale and self.LootDerivation then
+				self.LootDerivation.Request(profile)
+			end
+			profile:WarmSyncSummaries()
+			-- Captures held during an import that a reload interrupted.
+			if self.LootHelperSync and self.LootHelperSync.ReplayHeldCaptures then
+				self.LootHelperSync:ReplayHeldCaptures(id)
 			end
 
 			-- Ensure owner is admin if you added that helper

@@ -56,6 +56,7 @@ local SF = {
     },
 }
 
+assert(loadfile("SpectrumFederation/modules/LootHelper/JobLane.lua"))("SpectrumFederation", SF)
 local chunk = assert(loadfile("SpectrumFederation/modules/LootHelper/Identity.lua"))
 chunk("SpectrumFederation", SF)
 local Identity = SF.LootHelperIdentity
@@ -400,6 +401,7 @@ SF.WOW_CLASSES = SF.WOW_CLASSES or {
 assert(loadfile("SpectrumFederation/modules/core.lua"))("SpectrumFederation", SF)
 assert(loadfile("SpectrumFederation/modules/LootHelper/Members.lua"))("SpectrumFederation", SF)
 assert(loadfile("SpectrumFederation/modules/LootHelper/Profiles.lua"))("SpectrumFederation", SF)
+assert(loadfile("SpectrumFederation/modules/LootHelper/Derivation.lua"))("SpectrumFederation", SF)
 function SF:GetPlayerFullIdentifier()
     return ALICE
 end

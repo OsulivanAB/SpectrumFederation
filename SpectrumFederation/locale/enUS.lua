@@ -901,6 +901,10 @@ L["RAID_SIGNUP_COV_ATK_SLOW"] = "Attack Speed Reduction"
 L["RAID_SIGNUP_COV_ATK_SLOW_TIP"] = "Attack-speed reduction from Numbing Poison."
 L["RAID_SIGNUP_COV_CAST_SLOW"] = "Cast Speed Reduction"
 L["RAID_SIGNUP_COV_CAST_SLOW_TIP"] = "Cast-speed reduction such as Curse of Tongues or Numbing Poison."
+-- Loot Helper background updates (#516)
+L["LOOT_GEAR_UPDATING"] = "Gear data is still updating. Try again in a moment."
+L["LOOT_VIEW_UPDATING"] = "Updating"
+L["LOOT_PROFILE_RECEIVING"] = "Receiving profile"
 -- Trade Assistant raid trade queue (#269)
 L["TRADE_ASSISTANT_TITLE"] = "Trade Assistant"
 L["TRADE_ASSISTANT_HINT"] = "Click a player to trade. Use the X to remove them."

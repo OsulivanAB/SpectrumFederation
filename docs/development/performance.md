@@ -64,6 +64,36 @@ the two scenarios mix. Record the report and what you felt.
 | Coordinator handover or reload | Take over, or `/reload` mid-raid | `sync:BackfillAutomaticBisOnPromotion`, `loot:_PumpAutomaticBisBackfill`, `sync:TakeoverSession` |
 | Reconnect behind | Join after missing part of a raid | `recv:AUTH_LOGS`, `loot:MergeLogTables` |
 
+### Work that runs in the background
+
+A large history is replayed, merged, imported, scanned for undecided awards and
+listed in Loot Logs over several frames, about 2 ms of each (1 ms in combat or an
+encounter). Until a recalculation publishes, the loot window title shows
+**Updating** and keeps the last complete totals. While a profile arrives for the
+first time it shows **Receiving profile**.
+
+`PERF background job worst slice` is the longest single frame's share of a job.
+Calls made inside a job are not listed as units.
+
+Retail checks for this, with a large profile. None has been run yet.
+
+1. Join without the profile. Play while **Receiving profile** shows. Expect no
+   hitch, then the roster. Awards made meanwhile must appear once, each with one
+   BiS outcome.
+2. Reconnect after missing part of a raid. Compare points, attendance, gear
+   slots and Loot Logs with the coordinator once **Updating** clears.
+3. Record a point change and an RC award while **Updating** shows. Both must be
+   stored at once. A gear override is refused with a message until it clears.
+4. Remove an admin while another client is updating. That client must reject the
+   removed admin at once.
+5. Take over as coordinator with undecided awards. Each gets one outcome, after
+   admin convergence.
+6. `/reload` while **Updating** shows. It must finish after login.
+7. Open Loot Logs on the large profile, change filters while it says
+   **Updating**, and scroll. Expect no hitch and the final list to match the
+   filters.
+8. Repeat 1 and 2 during a boss pull. Note how long **Updating** stayed.
+
 Also note, for each run:
 
 - any hitch you noticed, and what you did just before it;

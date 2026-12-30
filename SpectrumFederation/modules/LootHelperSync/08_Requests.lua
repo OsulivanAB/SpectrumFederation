@@ -640,6 +640,12 @@ function Sync:OnRequestTimeout(requestId)
     local req = self.state.requests and self.state.requests[requestId]
     if not req then return end
 
+    -- The response arrived and is still being merged.
+    if req.processing then
+        self:_ArmRequestTimer(req)
+        return
+    end
+
     self:_MInc("sync.req.timeout.total", 1)
     self:_MInc("sync.req.timeout.kind." .. tostring(req.kind or "UNKNOWN"), 1)
 

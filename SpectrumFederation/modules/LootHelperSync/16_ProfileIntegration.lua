@@ -10,26 +10,6 @@ local function _NormalizeMemberId(id)
     return id
 end
 
-local function _BuildEmptyArmor()
-    local armor = {}
-    if SF.ArmorSlots then
-        for _, slotName in pairs(SF.ArmorSlots) do
-            armor[slotName] = false
-        end
-    end
-    return armor
-end
-
-local function _ResetMemberState(member)
-    if not member then return end
-    member.pointBalance = 0
-    member.attendanceBalance = 0
-    member.armor = _BuildEmptyArmor()
-    if not member.role and SF.MemberRoles then
-        member.role = SF.MemberRoles.MEMBER
-    end
-end
-
 local function _MemberId(member)
     if type(member) ~= "table" then return nil end
     local id =
@@ -212,6 +192,11 @@ function Sync:ComputeAuthorWindowSummary(profileId)
     local profile = self:FindLocalProfileById(profileId)
     if not profile then return {} end
     if profile.ComputeAuthorWindowSummary then
+        -- A large history is summarised over several frames. Until then this
+        -- message carries no window information, which peers treat as none.
+        if profile.WarmSyncSummaries and SF.LootJobs and not SF.LootJobs.InJob() and profile:WarmSyncSummaries() then
+            return {}
+        end
         return profile:ComputeAuthorWindowSummary(self:GetIntegrityWindowSize())
     end
     return {}
@@ -1821,6 +1806,24 @@ end
 -- @param profileId string Stable profile id
 -- @param logs table Array of log tables
 -- @return boolean changed True if any new logs were added, false otherwise
+-- Legacy bonus rows and automatic BiS for rows a merge added.
+function Sync:_AfterMergedRows(profile, insertedRcAwardKeys)
+    if profile.NormalizeInsertedLegacyBonusRolls then
+        profile:NormalizeInsertedLegacyBonusRolls(insertedRcAwardKeys)
+    end
+    local hasInsertedRc = type(insertedRcAwardKeys) == "table" and #insertedRcAwardKeys > 0
+    -- A repair response can contain the RC award before a later response
+    -- contains its historical BIS_OUTCOME. Writing now would freeze a
+    -- second outcome. The deferred scan runs after those requests finish.
+    if hasInsertedRc and self._AutomaticBisBackfillBlocked and self:_AutomaticBisBackfillBlocked() then
+        if self._ScheduleAutomaticBisBackfill then
+            self:_ScheduleAutomaticBisBackfill("MergeLogs")
+        end
+    elseif hasInsertedRc and profile.ReconcileInsertedRCAwards then
+        profile:ReconcileInsertedRCAwards(insertedRcAwardKeys)
+    end
+end
+
 function Sync:MergeLogs(profileId, logs, opts)
     local profile = self:FindLocalProfileById(profileId)
     if not profile then return false end
@@ -1831,23 +1834,325 @@ function Sync:MergeLogs(profileId, logs, opts)
 
     local inserted, details = profile:MergeLogTables(logs, opts)
     if type(details) == "table" then
-        if profile.NormalizeInsertedLegacyBonusRolls then
-            profile:NormalizeInsertedLegacyBonusRolls(details.insertedRcAwardKeys)
-        end
-        local insertedRcAwardKeys = details.insertedRcAwardKeys
-        local hasInsertedRc = type(insertedRcAwardKeys) == "table" and #insertedRcAwardKeys > 0
-        -- A repair response can contain the RC award before a later response
-        -- contains its historical BIS_OUTCOME. Writing now would freeze a
-        -- second outcome. The deferred scan runs after those requests finish.
-        if hasInsertedRc and self._AutomaticBisBackfillBlocked and self:_AutomaticBisBackfillBlocked() then
-            if self._ScheduleAutomaticBisBackfill then
-                self:_ScheduleAutomaticBisBackfill("MergeLogs")
-            end
-        elseif hasInsertedRc and profile.ReconcileInsertedRCAwards then
-            profile:ReconcileInsertedRCAwards(insertedRcAwardKeys)
-        end
+        self:_AfterMergedRows(profile, details.insertedRcAwardKeys)
     end
     return inserted and inserted > 0, details or { inserted = inserted or 0, replaced = 0, mismatchCount = 0, mismatches = {} }
+end
+
+-- Large batches ------------------------------------------------------------
+
+-- Rows above which a received batch is merged over several frames.
+Sync.SLICE_ROWS = 250
+-- Even a few rows merge over frames into a history this long: preparing a
+-- merge reads the whole history.
+Sync.SLICE_HISTORY = 2000
+-- Rows merged in one step. Each step leaves the history ordered and indexed.
+Sync.MERGE_CHUNK = 100
+
+function Sync:ShouldSliceRows(logs, profile)
+    local Jobs = SF.LootJobs
+    if not (Jobs and Jobs.CanSlice() and type(logs) == "table" and #logs > 0) then
+        return false
+    end
+    return #logs > self.SLICE_ROWS
+        or #((profile and profile._lootLogs) or {}) > self.SLICE_HISTORY
+end
+
+local function CopyOptions(opts)
+    local out = {}
+    for key, value in pairs(opts or {}) do
+        out[key] = value
+    end
+    out.allowUnknownEventType = true
+    return out
+end
+
+-- Build rows from wire tables, in history order. Runs inside a job.
+local function ParseRows(profile, logTables, opts)
+    local Jobs = SF.LootJobs
+    local parseOpts = profile:PrepareMergeOptions(logTables, opts)
+    local rows = {}
+    for i = 1, #logTables do
+        local row, err = SF.LootLog.FromTable(logTables[i], parseOpts)
+        if row then
+            rows[#rows + 1] = row
+        elseif SF.Debug then
+            SF.Debug:Warn("LootProfile", "Skipping invalid log table: %s", tostring(err))
+        end
+        Jobs.Step()
+    end
+    Jobs.Sort(rows, function(a, b) return profile:_CompareLogs(a, b) end)
+    return rows
+end
+
+-- Function Merge a large batch over several frames.
+-- Each step is a complete merge, so current writes can land between steps.
+-- @param profileId string
+-- @param logTables table wire rows
+-- @param opts table|nil MergeLogTables options
+-- @param stillValid function|nil checked before each step; false stops the merge
+-- @param done function done(changed, details, complete)
+function Sync:MergeLogsInSlices(profileId, logTables, opts, stillValid, done)
+    local Jobs = SF.LootJobs
+    local profile = self:FindLocalProfileById(profileId)
+    local totals = { inserted = 0, replaced = 0, mismatchCount = 0, mismatches = {}, insertedRcAwardKeys = {} }
+    if not profile then
+        done(false, totals, false)
+        return
+    end
+    opts = CopyOptions(opts)
+
+    local function merge()
+        local rows = ParseRows(profile, logTables, opts)
+        for first = 1, #rows, self.MERGE_CHUNK do
+            Jobs.Step()
+            if self:FindLocalProfileById(profileId) ~= profile or (stillValid and not stillValid()) then
+                return false
+            end
+            local part = {}
+            for i = first, math.min(first + self.MERGE_CHUNK - 1, #rows) do
+                part[#part + 1] = rows[i]
+            end
+            local _, details = Jobs.Atomic(profile.MergeLogTables, profile, part,
+                { parsed = part, allowReplaceExisting = opts.allowReplaceExisting })
+            totals.inserted = totals.inserted + details.inserted
+            totals.replaced = totals.replaced + details.replaced
+            totals.mismatchCount = totals.mismatchCount + details.mismatchCount
+            for i = 1, #details.mismatches do
+                totals.mismatches[#totals.mismatches + 1] = details.mismatches[i]
+            end
+            for i = 1, #details.insertedRcAwardKeys do
+                totals.insertedRcAwardKeys[#totals.insertedRcAwardKeys + 1] = details.insertedRcAwardKeys[i]
+            end
+        end
+        profile:ComputeAuthorWindowSummary()
+        profile:ComputeAuthorMax()
+        return true
+    end
+
+    local function finish(complete)
+        if totals.inserted > 0 or totals.replaced > 0 then
+            self:_AfterMergedRows(profile, totals.insertedRcAwardKeys)
+            if SF.LootHelperEvents and SF.LootHelperEvents.NotifyDataChanged then
+                SF.LootHelperEvents:NotifyDataChanged("SYNC:MERGE", { profileId = profileId })
+            end
+        end
+        done(totals.inserted > 0, totals, complete)
+    end
+
+    Jobs.Post("merge:" .. profileId, merge, finish, function() finish(false) end)
+end
+
+-- Function A large snapshot of a stored profile: rows merge over several
+-- frames, then the header is applied as one step.
+-- @param done function done(ok, inserted, err, playerKeptSelection)
+function Sync:ImportSnapshotInSlices(profile, snapshot, opts, done)
+    opts = CopyOptions(opts)
+    opts.allowMainSwapFingerprintNormalize = true
+    local profileId = profile:GetProfileId()
+    local activeAtStart = SF.lootHelperDB and SF.lootHelperDB.activeProfileId
+    self:MergeLogsInSlices(profileId, snapshot.lootLogs, opts, nil, function(_, totals, complete)
+        if not complete then
+            done(false, totals.inserted, "merge stopped")
+            return
+        end
+        local header = {}
+        for key, value in pairs(snapshot) do
+            header[key] = value
+        end
+        header.lootLogs = {}
+        local headerOpts = CopyOptions(opts)
+        headerOpts.parsed = {}
+        local ok, _, err = profile:ImportSnapshot(header, headerOpts)
+        done(ok, totals.inserted, err, SF.lootHelperDB.activeProfileId == activeAtStart)
+    end)
+end
+
+-- A profile received for the first time is built away from the profile map and
+-- stored whole. Until then live rows and captures for it are held.
+function Sync:IsProfileImporting(profileId)
+    return self.importing ~= nil and self.importing[profileId] ~= nil
+end
+
+Sync.MAX_HELD_ROWS = 2000
+Sync.MAX_HELD_CAPTURES = 200
+
+function Sync:HoldLiveRow(sender, payload)
+    local record = self.importing and self.importing[payload.profileId]
+    -- While a held row is being applied it must reach the stored profile.
+    if not record or record.releasing then
+        return false
+    end
+    -- Past the bound, the ordinary catch-up requests whatever is missing.
+    if #record.rows < self.MAX_HELD_ROWS then
+        record.rows[#record.rows + 1] = { sender = sender, payload = payload }
+    end
+    return true
+end
+
+-- Function Keep an RC award or bonus roll seen while its profile is importing.
+-- Saved, so a reload before the import finishes does not lose it.
+-- @param kind string "award" or "bonus"
+function Sync:HoldCapture(profileId, kind, canonical)
+    if not self:IsProfileImporting(profileId) or not SF.lootHelperDB then
+        return false
+    end
+    SF.lootHelperDB.heldCaptures = SF.lootHelperDB.heldCaptures or {}
+    local held = SF.lootHelperDB.heldCaptures[profileId] or {}
+    SF.lootHelperDB.heldCaptures[profileId] = held
+    for i = 1, #held do
+        if held[i].kind == kind and held[i].canonical.awardKey == canonical.awardKey then
+            return true
+        end
+    end
+    if #held >= self.MAX_HELD_CAPTURES then
+        return false
+    end
+    held[#held + 1] = { kind = kind, canonical = canonical }
+    return true
+end
+
+-- Record the oldest held capture on the profile it was seen for, through the
+-- normal writers and their permission checks. It stays saved until written.
+-- @return boolean true when one was taken
+function Sync:ReplayNextHeldCapture(profileId)
+    local db = SF.lootHelperDB
+    local held = db and db.heldCaptures and db.heldCaptures[profileId]
+    local profile = held and self:FindLocalProfileById(profileId)
+    if not profile then
+        return false
+    end
+    local entry = held[1]
+    if entry then
+        local write = entry.kind == "bonus" and profile.TryAddBonusRoll or profile.TryAddRCLootCouncilAward
+        local ok, err = write(profile, entry.canonical)
+        if not ok and SF.Debug then
+            SF.Debug:Info("SYNC", "Held %s %s not recorded (%s)", tostring(entry.kind),
+                tostring(entry.canonical.awardKey), tostring(err))
+        end
+        table.remove(held, 1)
+    end
+    if #held == 0 then
+        db.heldCaptures[profileId] = nil
+    end
+    return entry ~= nil
+end
+
+-- Captures left by an import that a reload interrupted.
+function Sync:ReplayHeldCaptures(profileId)
+    while self:ReplayNextHeldCapture(profileId) do end
+end
+
+-- Function Build and replay a new profile over several frames.
+-- @param profile table from CreateProfileFromMeta, not yet stored
+-- @param snapshot table received snapshot
+-- @param opts table ImportSnapshot options
+-- @param done function done(ok, inserted, err, playerKeptSelection)
+function Sync:ImportProfileInSlices(profile, snapshot, opts, done)
+    local Jobs = SF.LootJobs
+    local profileId = profile._profileId
+    self.importing = self.importing or {}
+    local record = { rows = {}, activeAtStart = SF.lootHelperDB and SF.lootHelperDB.activeProfileId }
+    self.importing[profileId] = record
+    profile._detached = true
+    opts = CopyOptions(opts)
+    opts.allowMainSwapFingerprintNormalize = true
+
+    local function build()
+        local header = {}
+        for key, value in pairs(snapshot) do
+            header[key] = value
+        end
+        header.lootLogs = {}
+        local headerOpts = CopyOptions(opts)
+        headerOpts.parsed = {}
+        local ok, importErr = Jobs.Atomic(function()
+            local imported, _, detail = profile:ImportSnapshot(header, headerOpts)
+            return imported, detail
+        end)
+        if not ok then
+            return { err = importErr }
+        end
+
+        local rows = ParseRows(profile, snapshot.lootLogs, opts)
+        local seen, unique = {}, {}
+        for i = 1, #rows do
+            local id = rows[i]:GetID()
+            if not seen[id] then
+                seen[id] = true
+                unique[#unique + 1] = rows[i]
+            end
+            Jobs.Step()
+        end
+        profile._lootLogs = unique
+        profile:RebuildLogIndex()
+        profile:_NoteLootLogMutation()
+        Jobs.Atomic(profile.NormalizePersistedLegacyBonusRolls, profile)
+        -- The same order a synchronous import uses: row roles, then replay.
+        profile:ApplyRowRoles()
+        SF.LootHelperIdentity.ApplyToProfileMembers(profile)
+        SF.LootHelperIdentity.RebuildCausalDependents(profile)
+        profile:ComputeAuthorWindowSummary()
+        profile:ComputeAuthorMax()
+        return { inserted = #unique }
+    end
+
+    -- The window shows that a profile is on its way, and stops when it lands.
+    local function announce()
+        if SF.LootHelperEvents and SF.LootHelperEvents.NotifyDataChanged then
+            SF.LootHelperEvents:NotifyDataChanged("SYNC:IMPORTING", { profileId = profileId })
+        end
+    end
+
+    local function release()
+        if self.importing[profileId] == record then
+            self.importing[profileId] = nil
+            announce()
+        end
+    end
+
+    -- Held captures, then held rows in arrival order, a few per frame. Rows
+    -- arriving meanwhile join the back of the queue.
+    local function drain()
+        Jobs.Post("importrelease:" .. profileId, function()
+            while Jobs.Atomic(self.ReplayNextHeldCapture, self, profileId) do
+                Jobs.Step()
+            end
+            local i = 1
+            while i <= #record.rows do
+                local held = record.rows[i]
+                record.releasing = true
+                Jobs.Atomic(self.HandleNewLog, self, held.sender, held.payload)
+                record.releasing = false
+                i = i + 1
+                Jobs.Step()
+            end
+            -- Nothing can arrive between the last check and this.
+            self.importing[profileId] = nil
+        end, announce, function()
+            record.releasing = false
+            release()
+        end)
+    end
+
+    announce()
+
+    Jobs.Post("import:" .. profileId, build, function(result)
+        profile._detached = nil
+        if not result.inserted then
+            release()
+            done(false, 0, result.err)
+            return
+        end
+        profile._derivedStale = nil
+        profile._viewJustBuilt = true
+        local db = SF.lootHelperDB
+        done(true, result.inserted, nil, db.activeProfileId == record.activeAtStart)
+        drain()
+    end, function()
+        release()
+        done(false, 0, "import failed")
+    end, { background = true })
 end
 
 function Sync:_AutomaticBisBackfillBlocked()
@@ -1948,223 +2253,53 @@ function Sync:RebuildProfile(profileId, reason)
 		profile:_EnsureRewardPotConfig()
 	end
 
-	local lootMode = profile._lootMode
-	local startingPotCopper = tonumber(profile._rewardPotStartingCopper) or 0
-	local deductionType = profile._rewardPotDeductionType
-	local deductionValue = tonumber(profile._rewardPotDeductionValue) or 0
-
 	local rebuildReason = tostring(reason or "unknown")
-	local logs = profile.GetLootLogs and profile:GetLootLogs() or profile._lootLogs or {}
+	profile._lootLogs = profile._lootLogs or {}
 	if SF.Debug then
 		SF.Debug:Info("SYNC_PROFILE", "Rebuild start (profileId=%s, reason=%s, logs=%d)",
-			tostring(profileId), rebuildReason, #logs)
+			tostring(profileId), rebuildReason, #profile._lootLogs)
     end
 
-    -- 1) Ensure deterministic log order (MergeLogTables already sorts, but safe to re-sort)
-    if type(profile._lootLogs) == "table" and type(profile._CompareLogs) == "function" then
+    -- 1) Writers keep order, index and counters current. Re-do them only for a
+    -- history that reached the profile some other way.
+    local Derivation = SF.LootDerivation
+    if not profile:HasCurrentLogIndex() then
         table.sort(profile._lootLogs, function(a, b)
             return profile:_CompareLogs(a, b)
         end)
-    end
-
-    -- 2) Rebuild index + per-author max counters (critical for dedup + AllocateNextCounter)
-    if type(profile.RebuildLogIndex) == "function" then
         profile:RebuildLogIndex()
-    else
-        -- Fallback (older profile versions)
-        profile._logIndex = {}
-        profile._authorCounters = {}
-
-        for _, log in ipairs(profile._lootLogs or {}) do
-            local id = (log and log.GetID and log:GetID()) or (log and log._id)
-            if type(id) == "string" and id ~= "" then
-                profile._logIndex[id] = true
-            end
-
-            local author = (log and log.GetAuthor and log:GetAuthor()) or (log and log._author)
-            local counter = (log and log.GetCounter and log:GetCounter()) or (log and log._counter)
-            if type(author) == "string" and type(counter) == "number" and counter >= 1 then
-                local prev = profile._authorCounters[author] or 0
-                if counter > prev then
-                    profile._authorCounters[author] = counter
-                end
-            end
-        end
+        Derivation.InvalidateAuthority(profile)
+        profile._derivedStale = true
     end
 
-    -- 3) Rebuild member/admin derived state from logs (authoritative source of truth)
-    local existingMembers = {}
-    if type(profile._members) == "table" then
-        for _, m in ipairs(profile._members) do
-            local mid = _MemberId(m)
-            if mid then
-                existingMembers[mid] = m
-                _ResetMemberState(m)
-            end
-        end
+    -- 2) Members, admins and settings named by the history. Only relationship,
+    -- admin and settings rows are read here.
+    local memberCount = #(profile._members or {})
+    if profile._viewJustBuilt then
+        profile._viewJustBuilt = nil
+    elseif profile.ApplyRowRoles then
+        profile:ApplyRowRoles()
     end
+    local createdMembers = #(profile._members or {}) - memberCount
 
-    -- Seed admins from existing list to avoid dropping explicit grants not yet logged
-    local adminSet = {}
-    if type(profile._adminUsers) == "table" then
-        for _, admin in ipairs(profile._adminUsers) do
-            local norm = _NormalizeMemberId(admin)
-            if norm then adminSet[norm] = true end
-        end
+    -- 3) Totals come from the identity view: write the current one, or let the
+    -- background job replay the history and publish it.
+    local projection = profile._identityProjection
+    if projection and not profile:IsIdentityViewCurrent() then
+        profile._derivedStale = true
     end
-
-    local createdMembers = 0
-    local function ensureMember(id)
-        local norm = _NormalizeMemberId(id)
-        if not norm then return nil end
-
-        if not existingMembers[norm] then
-            if SF.Member and SF.Member.new then
-                local m = SF.Member.new(norm)
-                _ResetMemberState(m)
-                existingMembers[norm] = m
-                createdMembers = createdMembers + 1
-            end
-        end
-
-        return existingMembers[norm]
-    end
-
-    for _, log in ipairs(logs) do
-        local eventType = (log.GetEventType and log:GetEventType()) or log._eventType
-        local data = (log.GetEventData and log:GetEventData()) or log._data
-
-        if type(eventType) == "string" and type(data) == "table" then
-            if eventType == (SF.LootLogEventTypes and SF.LootLogEventTypes.POINT_CHANGE) then
-                local member = ensureMember(data.member)
-                local oldPoints = member and (tonumber(member.pointBalance) or 0) or nil
-                local amount = (SF.LootLog and SF.LootLog.GetPointChangeAmount and SF.LootLog.GetPointChangeAmount(data)) or 1
-                if member and data.change == SF.LootLogPointChangeTypes.INCREMENT then
-                    member.pointBalance = (member.pointBalance or 0) + amount
-                elseif member and data.change == SF.LootLogPointChangeTypes.DECREMENT then
-                    member.pointBalance = (member.pointBalance or 0) - amount
-                end
-                if member and SF.Debug then
-                    local newPoints = tonumber(member.pointBalance) or 0
-                    SF.Debug:Verbose("SYNC_POINTS", "Apply log (path=replay reason=%s member=%s old=%s delta=%s new=%s change=%s)",
-                        rebuildReason, tostring(_MemberId(member) or data.member), tostring(oldPoints or 0), tostring(newPoints - oldPoints),
-                        tostring(newPoints), tostring(data.change))
-                end
-            elseif eventType == (SF.LootLogEventTypes and SF.LootLogEventTypes.ATTENDANCE_CHANGE) then
-                local member = ensureMember(data.member)
-                local amount = (SF.LootLog and SF.LootLog.GetAttendanceChangeAmount and SF.LootLog.GetAttendanceChangeAmount(data)) or 1
-                if member then
-                    member.attendanceBalance = tonumber(member.attendanceBalance) or 0
-                    if data.change == SF.LootLogPointChangeTypes.INCREMENT then
-                        member.attendanceBalance = member.attendanceBalance + amount
-                    elseif data.change == SF.LootLogPointChangeTypes.DECREMENT then
-                        member.attendanceBalance = member.attendanceBalance - amount
-                    end
-                    if member.attendanceBalance < 0 then
-                        member.attendanceBalance = 0
-                    end
-                end
-            elseif eventType == (SF.LootLogEventTypes and SF.LootLogEventTypes.LOOT_MODE_CHANGE) then
-                if type(data.newMode) == "string" then
-                    lootMode = data.newMode
-                end
-            elseif eventType == (SF.LootLogEventTypes and SF.LootLogEventTypes.REWARD_POT_CONFIG_CHANGE) then
-                if data.startingPotCopper ~= nil then
-                    startingPotCopper = math.floor(tonumber(data.startingPotCopper) or 0)
-                    if startingPotCopper < 0 then startingPotCopper = 0 end
-                end
-                if type(data.deductionType) == "string" then
-                    deductionType = data.deductionType
-                end
-                if data.deductionValue ~= nil then
-                    deductionValue = tonumber(data.deductionValue) or 0
-                    if deductionValue < 0 then deductionValue = 0 end
-                end
-            elseif eventType == (SF.LootLogEventTypes and SF.LootLogEventTypes.ARMOR_CHANGE) then
-                local member = ensureMember(data.member)
-                if member and data.slot then
-                    member.armor = member.armor or _BuildEmptyArmor()
-                    if data.action == SF.LootLogArmorActions.USED then
-                        member.armor[data.slot] = true
-                    elseif data.action == SF.LootLogArmorActions.AVAILABLE then
-                        member.armor[data.slot] = false
-                    end
-                end
-            elseif eventType == (SF.LootLogEventTypes and SF.LootLogEventTypes.ROLE_CHANGE) then
-                local member = ensureMember(data.member)
-                if member and data.newRole then
-                    member.role = data.newRole
-                    if data.newRole == SF.MemberRoles.ADMIN then
-                        adminSet[_MemberId(member) or data.member] = true
-                    elseif data.newRole == SF.MemberRoles.MEMBER then
-                        adminSet[_MemberId(member) or data.member] = nil
-                    end
-                end
-            elseif eventType == (SF.LootLogEventTypes and SF.LootLogEventTypes.ADMIN_ADDED) then
-                local member = ensureMember(data.member)
-                adminSet[_MemberId(member) or _NormalizeMemberId(data.member) or data.member] = true
-            elseif eventType == (SF.LootLogEventTypes and SF.LootLogEventTypes.ADMIN_REMOVED) then
-                local norm = _NormalizeMemberId(data.member) or data.member
-                adminSet[norm] = nil
-            elseif eventType == (SF.LootLogEventTypes and SF.LootLogEventTypes.MAIN_SWAP) then
-                ensureMember(data.member)
-                ensureMember(data.sourceMember)
-            elseif eventType == (SF.LootLogEventTypes and SF.LootLogEventTypes.CHARACTER_LINK) then
-                ensureMember(data.memberA)
-                ensureMember(data.memberB)
-            elseif eventType == (SF.LootLogEventTypes and SF.LootLogEventTypes.CHARACTER_UNLINK) then
-                ensureMember(data.member)
-            end
-        end
-    end
-
-    -- Commit rebuilt members/admins
-    profile._members = {}
-    for id, member in pairs(existingMembers) do
-        table.insert(profile._members, member)
-    end
-    table.sort(profile._members, function(a, b)
-        return (_MemberId(a) or "") < (_MemberId(b) or "")
-    end)
-
-    profile._adminUsers = {}
-    for adminId in pairs(adminSet) do
-        table.insert(profile._adminUsers, adminId)
-    end
-    table.sort(profile._adminUsers)
-
-    if SF.MemberRoles then
-        for _, member in ipairs(profile._members) do
-            local mid = _MemberId(member)
-            if mid and adminSet[mid] then
-                member.role = SF.MemberRoles.ADMIN
-            else
-                member.role = SF.MemberRoles.MEMBER
-            end
-        end
-    end
-
-    if profile._EnsureOwnerIsAdmin then
-        profile:_EnsureOwnerIsAdmin()
-    end
-
-    profile._lootMode = lootMode
-    profile._rewardPotStartingCopper = startingPotCopper
-    profile._rewardPotDeductionType = deductionType
-    profile._rewardPotDeductionValue = deductionValue
-    if profile._EnsureRewardPotConfig then
-        profile:_EnsureRewardPotConfig()
-    end
-
-    if profile.ApplyIdentityProjection then
+    if projection then
         profile:ApplyIdentityProjection()
+    end
+    if profile.ApplyIdentityProjection and (not projection or Derivation.IsStale(profile)) then
+        Derivation.MarkStale(profile, { overlay = true })
     end
 
     if SF.Debug then
         local summary = _BuildPointsSummary(profile)
-        SF.Debug:Info("SYNC_PROFILE", "Rebuild done (profileId=%s, reason=%s, members=%d, admins=%d, created=%d, pointsMembers=%d, pointsSum=%d, pointsChecksum=%d)",
-            tostring(profileId), rebuildReason, #profile._members, #profile._adminUsers, createdMembers,
-            summary.count, summary.sum, summary.checksum)
+        SF.Debug:Info("SYNC_PROFILE", "Rebuild done (profileId=%s, reason=%s, members=%d, admins=%d, created=%d, updating=%s, pointsMembers=%d, pointsSum=%d, pointsChecksum=%d)",
+            tostring(profileId), rebuildReason, #(profile._members or {}), #(profile._adminUsers or {}), createdMembers,
+            tostring(Derivation.IsStale(profile)), summary.count, summary.sum, summary.checksum)
     end
 
     -- 4) If profile is active, refresh cached/UI state (if your core uses this)
@@ -2186,7 +2321,15 @@ function Sync:RebuildProfile(profileId, reason)
     -- AUTH_LOGS / snapshot / session-start rebuilds still reconcile after
     -- advertised history is present.
     if rebuildReason ~= "live_update" then
-        self:ScheduleIdentityAdminReconcile(profileId)
+        if Derivation.IsStale(profile) then
+            Derivation.Request(profile, {
+                onPublished = function()
+                    self:ScheduleIdentityAdminReconcile(profileId)
+                end,
+            })
+        else
+            self:ScheduleIdentityAdminReconcile(profileId)
+        end
     end
 
     if self.ReconcileSessionAuthorization then

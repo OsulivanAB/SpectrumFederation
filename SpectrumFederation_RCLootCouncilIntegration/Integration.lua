@@ -423,6 +423,18 @@ function Integration.WarnNonMember(canonical, profile)
     return false
 end
 
+-- The session profile can still be importing. The addon keeps the capture and
+-- records it on that profile once it is stored.
+function Integration.HoldForImport(kind, canonical)
+    local SF = ParentAddon()
+    local sync = SF and SF.LootHelperSync
+    local profileId = sync and sync.state and sync.state.profileId
+    if not (sync and sync.HoldCapture and type(profileId) == "string") then
+        return false
+    end
+    return sync:HoldCapture(profileId, kind, canonical) == true
+end
+
 function Integration.ProcessBonusRoll(canonical, source)
     if type(canonical) ~= "table" then
         return "invalid"
@@ -436,6 +448,9 @@ function Integration.ProcessBonusRoll(canonical, source)
 
     local profile, profileErr = Integration.GetSessionProfile()
     if not profile then
+        if Integration.HoldForImport("bonus", canonical) then
+            return "held"
+        end
         return profileErr or "no_profile"
     end
 
@@ -469,6 +484,9 @@ function Integration.ProcessCanonicalAward(canonical, source)
 
     local profile, profileErr = Integration.GetSessionProfile()
     if not profile then
+        if Integration.HoldForImport("award", canonical) then
+            return "held"
+        end
         return profileErr or "no_profile"
     end
 

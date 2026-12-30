@@ -73,6 +73,34 @@ Admin missing-grant reconciliation is coordinator-only, outside silent rebuild, 
 
 Fingerprint repair may normalize a sequential log only when a batch/import/snapshot/`AUTH_LOGS` caller opts in. MAIN_SWAP lineage plus ancestor substitution proves the known rewrite bug. When that lineage is missing, an unrostered historical source candidate (for example an RC recipient) may prove the same stale-fingerprint rewrite by reproducing the stored fingerprint from the rewritten payload; the fingerprint is then recomputed for current content and no LINK is invented. Incoming single `NEW_LOG` validation stays strict. Unrelated mismatches and ambiguous candidates are rejected.
 
+### Derived state and background work
+
+Stored log rows are facts. Every writer stores its row before it returns.
+Totals, attendance, gear state and BiS assignments are derived from those rows.
+
+- A row that can be applied exactly is fanned out to the current view at once.
+- Anything else marks the view as updating (`_derivedStale`, saved with the
+  profile). `Derivation.lua` replays a copy of the history in a background job
+  and publishes the whole result in one step, then applies rows written
+  meanwhile. Login finishes a recalculation that a reload interrupted.
+- While updating, the last published totals stay visible. No automatic BiS
+  outcome is decided and gear overrides are refused. Admin, relationship and role
+  rows apply at once, so a revocation takes effect before the replay does.
+- `JobLane.lua` runs jobs about 2 ms per frame (1 ms in combat). A job pauses
+  only at `Step` points. Use `Jobs.Atomic` around changes other code can see.
+  Never pause inside `pcall`, a sort comparator or a secure hook; Lua 5.1 cannot
+  resume there.
+- Large catch-up batches merge in steps of 100 rows, each a complete merge. A
+  sender who loses authority stops the remaining steps.
+- A profile received for the first time is built apart and stored whole. Live
+  rows are held until then, and RC awards and bonus rolls seen meanwhile are
+  saved in `heldCaptures`. Both are then applied a few per frame, in arrival
+  order.
+
+The sync summaries, the scan for undecided awards and the Loot Logs list of a
+large history are built the same way. Until its integrity windows are ready a
+client sends none, and peers treat that as no window information.
+
 ## Persistence and restoration
 
 `modules/LootHelper/LootHelper.lua` initializes `SpectrumFederationDB.lootHelper`, fills local defaults, restores model metatables, and reconnects active-profile references.

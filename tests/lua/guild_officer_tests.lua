@@ -749,10 +749,12 @@ end
 loadModule("SpectrumFederation/modules/LootHelper/Members.lua")
 loadModule("SpectrumFederation/modules/LootHelper/LootLogValidators.lua")
 loadModule("SpectrumFederation/modules/LootHelper/LootLogs.lua")
+loadModule("SpectrumFederation/modules/LootHelper/JobLane.lua")
 loadModule("SpectrumFederation/modules/LootHelper/Identity.lua")
 loadModule("SpectrumFederation/modules/LootHelper/SpecWeapons.lua")
 loadModule("SpectrumFederation/modules/LootHelper/Bis.lua")
 loadModule("SpectrumFederation/modules/LootHelper/Profiles.lua")
+loadModule("SpectrumFederation/modules/LootHelper/Derivation.lua")
 
 local function newProfile()
     local profile = SF.LootProfile.new("Officer Grant")
