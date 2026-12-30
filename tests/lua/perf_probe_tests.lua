@@ -67,6 +67,7 @@ local function Snapshot(peer)
     local functions = {
         { peer.Sync, "OnControlMessage" }, { peer.Sync, "OnBulkMessage" }, { peer.Sync, "BuildProfileSnapshot" },
         { peer.SF.LootProfile, "TryAddRCLootCouncilAward" }, { peer.SF.LootProfile, "MergeLogTables" },
+        { peer.SF.LootProfile, "_PumpAutomaticBisBackfill" },
         { peer.SF, "InitializeLootHelperDatabase" }, { peer.SF.LootHelperComm, "Send" },
     }
     for i, entry in ipairs(functions) do
@@ -488,6 +489,76 @@ do
     Frame()
     equal(Find(Probe:Report(), "frame time %[encounter%]"), nil, "a later start does not inherit it")
     Probe:Stop()
+end
+
+-- A backfill goes on from timers, outside every other measured call -----------
+
+do
+    local w, a = World()
+    local Profile = a.SF.LootProfile
+    Profile.AUTO_BIS_BACKFILL_BATCH = 2
+    local write = Profile._MaybeWriteAutomaticBisOutcome
+    -- Five awards that nobody has given a BiS outcome yet.
+    Profile._MaybeWriteAutomaticBisOutcome = function() return false end
+    local awards = {}
+    for i = 1, 5 do
+        local ok, err, key = a:Award(COORD, WINNER, a:History("1800000000-" .. i, WINNER, 19000 + i))
+        assert(ok, err)
+        awards[i] = key
+    end
+    w:Run(5)
+    LoadInto(a, PROBE)
+    local Probe = a.SF.PerfProbe
+    local clock = Clocked(a)
+    -- Later awards cost more, so the last slice, which only a timer reaches,
+    -- is the worst: slices of 2, 6 and 20 ms.
+    local costs, written = { 1, 1, 3, 3, 20 }, 0
+    Profile._MaybeWriteAutomaticBisOutcome = function(...)
+        written = written + 1
+        clock.ms = clock.ms + (costs[written] or 0)
+        return write(...)
+    end
+    Probe:Start()
+    local sampler = Sampler(a)
+    local function Frame() sampler.scripts.OnUpdate(sampler, 0.016) end
+    Frame()
+
+    equal(a.Sync:BackfillAutomaticBisOnPromotion(false, "test"), 2, "the first slice reports what it wrote")
+    Frame()
+    check(a:Profile()._autoBisBackfill ~= nil, "the rest is left for timers")
+    local first = Find(Probe:Report(), "PERF addon time per frame")
+    check(first and first:find("n=1 ") and first:find("max=2.0 "),
+        "the nested first slice adds to its frame once: " .. tostring(first))
+    for _ = 1, 2 do
+        w:Run(0.05)
+        Frame()
+    end
+
+    equal(written, 5, "the timers finished the backfill")
+    equal(a:Profile()._autoBisBackfill, nil, "nothing is left queued")
+    local outcomes = 0
+    for i = 1, #awards do
+        local _, count = a:OutcomeFor(awards[i])
+        outcomes = outcomes + count
+    end
+    equal(outcomes, 5, "one outcome for each award")
+
+    local lines = Probe:Report()
+    local pump = Find(lines, "PERF unit loot:_PumpAutomaticBisBackfill")
+    check(pump and pump:find("n=3 ") and pump:find("max=20.0 ") and pump:find("total=28.0 first=2.0"),
+        "every slice is timed, the deferred ones too: " .. tostring(pump))
+    local promotion = Find(lines, "PERF unit sync:BackfillAutomaticBisOnPromotion")
+    check(promotion and promotion:find("n=1 ") and promotion:find("total=2.0 "),
+        "the call that started it holds only the first slice: " .. tostring(promotion))
+    local frames = Find(lines, "PERF addon time per frame")
+    check(frames and frames:find("n=3 ") and frames:find("max=20.0 "),
+        "each slice is in its own frame: " .. tostring(frames))
+    check(Find(lines, "PERF worst 1: loot:_PumpAutomaticBisBackfill 20%.0 "), "the worst slice is listed")
+    check(Find(lines, "PERF worst 2: loot:_PumpAutomaticBisBackfill 6%.0 "), "then the other deferred one")
+    check(Find(lines, "PERF worst 3: sync:BackfillAutomaticBisOnPromotion 2%.0 "),
+        "and the first counts under its caller")
+    Probe:Stop()
+    equal(#w.errors, 0, "no errors")
 end
 
 -- The slash command ----------------------------------------------------------

@@ -61,7 +61,7 @@ the two scenarios mix. Record the report and what you felt.
 | Idle in raid, 5 minutes | Stand still, out of combat | `recv:SES_HEARTBEAT`, `sync:BroadcastSessionHeartbeat` |
 | Trash with awards | Normal RC Loot Council awards and bonus rolls | `loot:TryAddRCLootCouncilAward`, `recv:NEW_LOG`, frame time `[combat]` |
 | Boss encounter | A real pull | frame time `[encounter]` |
-| Coordinator handover or reload | Take over, or `/reload` mid-raid | `sync:BackfillAutomaticBisOnPromotion`, `sync:TakeoverSession` |
+| Coordinator handover or reload | Take over, or `/reload` mid-raid | `sync:BackfillAutomaticBisOnPromotion`, `loot:_PumpAutomaticBisBackfill`, `sync:TakeoverSession` |
 | Reconnect behind | Join after missing part of a raid | `recv:AUTH_LOGS`, `loot:MergeLogTables` |
 
 Also note, for each run:
@@ -74,6 +74,9 @@ Also note, for each run:
 
 - `PERF unit` lines are single calls, including what they call. `max` is the
   worst, `p99` the tail, `total` the sum, `first` the cold call.
+- `loot:_PumpAutomaticBisBackfill` is one batch of the automatic BiS backfill.
+  The first runs inside the call that started it and is also part of that unit's
+  time. Later batches run from a timer and appear only under this name.
 - `PERF addon time per frame` sums the measured calls in each frame. Work outside
   the listed entry points, such as other timers, is not in it.
 - `PERF frame time` is the client's own frame duration, split into encounter,

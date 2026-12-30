@@ -217,6 +217,8 @@ local function Targets()
     local profileCalls = {
         "TryAddRCLootCouncilAward", "TryAddBonusRoll", "AddLootLog", "MergeLogTables",
         "ImportSnapshot", "ExportSnapshot",
+        -- One batch of the BiS backfill. Later batches run from a timer.
+        "_PumpAutomaticBisBackfill",
     }
     for i = 1, #profileCalls do
         add(profile, "LootProfile", profileCalls[i], "loot:" .. profileCalls[i])
