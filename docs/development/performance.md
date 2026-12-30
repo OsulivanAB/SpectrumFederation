@@ -84,7 +84,8 @@ Also note, for each run:
   how long the click took to show. Settings actions also name the page reached:
   `first` when that click built it, `repeat` when it already existed, `close`
   when the window closed. Refreshes the addon runs by itself are timed as units
-  but have no such line.
+  but have no such line. A loot window show that could not open it, such as
+  `/sf loot` outside a raid, is listed as `ui:lootWindowShow rejected`.
 - If an addon error is raised inside a measured call, the per-frame, worst and
   frame-after figures can miss other calls in that frame. Repeat the scenario.
 - A minimized or background client is frame capped. Do not record from one.

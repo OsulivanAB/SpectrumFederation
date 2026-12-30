@@ -316,12 +316,20 @@ do
     a.SF.LootHelperWindow = a.SF.LootHelperWindow or {}
     LoadInto(a, "SpectrumFederation/modules/UI/LootHelper/Controller.lua")
     local window = a.SF.LootHelperWindow.Controller
-    -- Only the widgets are stubbed; showing, hiding and closing are production.
-    window.GetFrame = function() return {} end
-    window.ShouldBeVisible = function() return true end
-    window.IsWindowShown = function(self) return self.shown end
-    window._ApplyFrameVisibility = function(self, shown) self.shown = shown end
-    window.shown = true
+    local inRaid = false
+    a.env.IsInRaid = function() return inRaid end
+    a.SF.lootHelperDB = { enabled = true, showWindowOutsideRaid = false }
+    a.SF.GetActiveProfile = function() return {} end
+    -- Only the widgets are stubbed; eligibility, showing, hiding and closing
+    -- are production.
+    local frame = { shown = false }
+    function frame:Show() self.shown = true end
+    function frame:Hide() self.shown = false end
+    function frame:IsShown() return self.shown end
+    window.GetFrame = function() return frame end
+    for _, name in ipairs({ "RefreshTitle", "RequestRefresh", "_SyncReadinessListener", "_UnbindReadinessListener" }) do
+        window[name] = function() end
+    end
     LoadInto(a, PROBE)
     local Probe = a.SF.PerfProbe
     Clocked(a)
@@ -330,18 +338,35 @@ do
     local function Frame() sampler.scripts.OnUpdate(sampler, 0.016) end
     Frame()
 
+    -- Outside a raid the window may not open.
+    local eligible, why = window:ShowWindow("Slash:/sf loot")
+    Frame()
+    check(eligible == false and why == "not_in_raid", "a refused show still returns why")
+    eligible, why = window:ToggleWindow()
+    Frame()
+    check(eligible == false and why == "not_in_raid", "so does a refused toggle")
+    equal(frame.shown, false, "nothing opened")
+    local lines = Probe:Report()
+    check(Find(lines, "PERF frame after ui:lootWindowShow rejected: n=2 "), "a refused open is labelled")
+    equal(Find(lines, "PERF frame after ui:lootWindowShow: "), nil, "and is not counted as an open")
+    check(Find(lines, "PERF unit ui:lootWindowShow: n=2 "), "the refused call is still timed")
+
+    inRaid = true
+    eligible, why = window:ShowWindow("Slash:/sf loot") -- /sf loot and the Settings button
+    Frame()
+    check(eligible == true and why == "in_raid", "an allowed show returns the same as before")
     window:OnCloseClicked() -- the X button
     Frame()
-    window:ShowWindow("Slash:/sf loot") -- /sf loot and the Settings button
-    Frame()
     window:ToggleWindow()
     Frame()
-    window:ToggleWindow()
+    equal(frame.shown, true, "the toggle opened it")
+    equal(window:ToggleWindow(), false, "and closes it again")
     Frame()
 
-    local lines = Probe:Report()
+    lines = Probe:Report()
     check(Find(lines, "PERF frame after ui:lootWindowHide: n=2 "), "every way of hiding the window is sampled")
     check(Find(lines, "PERF frame after ui:lootWindowShow: n=2 "), "every way of showing it is sampled")
+    check(Find(lines, "PERF frame after ui:lootWindowShow rejected: n=2 "), "apart from the refused opens")
     equal(Find(lines, "lootWindowToggle"), nil, "a toggle is not counted a second time")
     Probe:Stop()
 end

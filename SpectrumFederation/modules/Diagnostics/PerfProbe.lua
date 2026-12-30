@@ -168,6 +168,13 @@ local function NavigationResponse(label)
     return string.format("%s %s %s", label, tostring(window.currentPageId), builtPage and "first" or "repeat")
 end
 
+-- /sf loot and the toggle call ShowWindow even when the window may not open,
+-- outside a raid for one. Keep those frames apart from real opens.
+local function ShowResponse(label)
+    if SF.LootHelperWindow.Controller:IsWindowShown() then return label end
+    return label .. " rejected"
+end
+
 local function MessageLabel(prefix, position)
     local known = {}
     local sync = SF.LootHelperSync
@@ -230,7 +237,7 @@ local function Targets()
     end
     -- Every show and hide goes through these two, the toggle included.
     local window = SF.LootHelperWindow and SF.LootHelperWindow.Controller
-    add(window, "LootWindow", "ShowWindow", "ui:lootWindowShow", true)
+    add(window, "LootWindow", "ShowWindow", "ui:lootWindowShow", ShowResponse)
     add(window, "LootWindow", "HideWindow", "ui:lootWindowHide", true)
     add(window, "LootWindow", "RefreshRoster", "ui:lootWindowRefresh")
     for id, page in pairs(SF.SettingsUI and SF.SettingsUI.pagesById or {}) do
