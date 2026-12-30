@@ -65,9 +65,30 @@ Canonical runtime detail: `SpectrumFederation/AGENTS.md`.
 
 ## Quality Priorities
 
-Preventing World of Warcraft client crashes, freezes, severe UI hangs, runaway execution, and long-session performance degradation is one of the highest priorities whenever reviewing, auditing, designing, or modifying SpectrumFederation.
+**Gameplay performance and responsiveness are the number one design priority** in all addon
+development, for every module and every role, including officers.
 
-This is an engineering requirement, not a generic reminder to consider performance. It sits alongside—and does not replace—inspect-before-assuming, architecture-first changes, compatibility, functionality preservation, appropriate testing, and minimal targeted edits.
+- The goal is no perceptible freeze or hitch caused by the addon. Blocking that a player can notice
+  is a defect, even if it is temporary.
+- Keep noticeable impact on FPS, frame pacing, input latency, and UI responsiveness as low as
+  practicable. Any addon has some measurable overhead; a small cost is acceptable while gameplay
+  stays responsive.
+- For large work, prefer bounded, resumable background processing over one blocking call, even if
+  it takes longer. The work must still complete.
+- Correctness, authorization, and data integrity are not traded for speed. Do not drop or
+  force-finish required work to save frame time.
+- Use evidence from realistic, representative workloads: worst single units and frame timing, not
+  only averages or totals, and in-game behavior where it matters. State what was not measured.
+- Be proportionate. Pursue improvements players can notice. Do not trade simplicity or correctness
+  for tiny benchmark gains, theoretical edge cases, or arbitrary thresholds. A CPU-time figure, or
+  a rare pause from the engine or garbage collection that the addon did not cause, does not by
+  itself show a player-visible regression.
+- If a design risks freezing the WoW client, redesign it or flag it to the owner. Do not accept it
+  as a trade-off.
+
+This covers client crashes, runaway execution, and long-session degradation as well. It does not
+replace inspect-before-assuming, architecture-first changes, compatibility, functionality
+preservation, appropriate testing, or minimal targeted edits.
 
 Addon Lua executes primarily on the game's UI thread. Work does not need to be literally infinite to freeze the client. Feedback loops and high-frequency expensive work can make the client appear frozen even if execution eventually yields.
 
@@ -196,6 +217,7 @@ their focused suite without re-listing the whole repository map.
 - Settings navigation or Registry helpers: also run `python -m pytest tests/test_settings_navigation.py`
 - Mouse Tracer constants or trail engine: also run `python -m pytest tests/test_mouse_tracer.py`
 - TradeSkillMaster adapter: also run `python -m pytest tests/test_tsm_integration.py`
+- Performance probe or synthetic baseline harness: also run `python -m pytest tests/test_perf_probe.py`
 - Loot Helper window minimize/positioning: also run `python -m pytest tests/test_loot_helper_window.py`
 - Sync protocol NACK/warning throttling: also run `python -m pytest tests/test_sync_protocol.py`
 - Loot job lane or background profile import: also run `python -m pytest tests/test_loot_job_lane.py`
