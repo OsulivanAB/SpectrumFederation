@@ -286,9 +286,28 @@ LootLog.__index = LootLog
 local ROW_MEMO_GENERATION_BYTES = 2 * 1024 * 1024
 local rowMemo, previousRowMemo, rowMemoBytes = {}, {}, 0
 
+-- A key is every row's length, then every row. The header holds only digits and
+-- commas, so two different row sequences never share a key, whatever the rows
+-- contain. Length texts are kept so a key formats no numbers after first use.
+local lengthText = setmetatable({}, {
+    __index = function(texts, length)
+        texts[length] = tostring(length)
+        return texts[length]
+    end,
+})
+local keyLengths = {}
+
+local function RowsKey(rows)
+    local count = #rows
+    for i = 1, count do
+        keyLengths[i] = lengthText[#rows[i]]
+    end
+    return table.concat(keyLengths, ",", 1, count) .. ":" .. table.concat(rows)
+end
+
 -- Checksum of the rows in sorted order. May leave `rows` in any order.
 function LootLog.RowsChecksum(rows)
-    local key = table.concat(rows, "\0")
+    local key = RowsKey(rows)
     local checksum = rowMemo[key]
     if checksum then
         return checksum

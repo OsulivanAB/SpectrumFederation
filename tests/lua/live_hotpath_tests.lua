@@ -120,6 +120,44 @@ do
     check(checked > 5 and wrong == 0, "stored fingerprints match the byte-by-byte value (" .. checked .. " logs)")
 end
 
+-- A remembered checksum belongs to exactly one sequence of rows.
+do
+    local _, a = World()
+    local LootLog = a.SF.LootLog
+    local function copy(rows)
+        local out = {}
+        for i = 1, #rows do out[i] = rows[i] end
+        return out
+    end
+    local cases = {
+        { "a window", { "Alice-Realm:2=1987654", "Alice-Realm:1=22", "Alice-Realm:10=3" } },
+        { "one row changed", { "Alice-Realm:2=1987654", "Alice-Realm:1=23", "Alice-Realm:10=3" } },
+        { "the same rows reordered", { "Alice-Realm:10=3", "Alice-Realm:2=1987654", "Alice-Realm:1=22" } },
+        { "one row fewer", { "Alice-Realm:2=1987654", "Alice-Realm:1=22" } },
+        { "no rows", {} },
+        { "one empty row", { "" } },
+        { "short and long rows", { "a", string.rep("Bob-Realm:7=1234567890;", 12), "", "bc" } },
+        { "the same text split elsewhere", { "b", "a1" } },
+        { "and split the other way", { "a", "b1" } },
+    }
+    local wrong = nil
+    for pass = 1, 3 do
+        for _, case in ipairs(cases) do
+            local expected = ReferenceRows(copy(case[2]))
+            local got = LootLog.RowsChecksum(copy(case[2]))
+            if got ~= expected then
+                wrong = wrong or (case[1] .. ", pass " .. pass .. ": " .. got .. " ~= " .. expected)
+            end
+        end
+    end
+    equal(wrong, nil, "each sequence keeps its own checksum, first time and repeated")
+
+    local first, again = { "Carol-Realm:2=5", "Carol-Realm:1=4" }, { "Carol-Realm:2=5", "Carol-Realm:1=4" }
+    LootLog.RowsChecksum(first)
+    LootLog.RowsChecksum(again)
+    equal(again[1], "Carol-Realm:2=5", "a repeated window is answered from memory, without sorting")
+end
+
 -- One slot map visits each award and assignment once -------------------------
 
 do
