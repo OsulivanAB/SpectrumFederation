@@ -229,20 +229,6 @@ do
     a.Sync:OnControlMessage(MEMBER, "SES_HEARTBEAT", {}, "RAID")
     a.Sync:OnControlMessage(MEMBER, "MADE_UP_TYPE_" .. MEMBER, {}, "RAID")
 
-    -- A call inside a lane job may yield; it is passed through untimed.
-    local jobs = a.SF.LootJobs or {}
-    a.SF.LootJobs = jobs
-    local yielding = { Build = function() coroutine.yield("paused") return "done" end }
-    a.SF.SettingsUI.pagesById.yielding = yielding
-    Probe:Stop()
-    Probe:Start()
-    jobs.running = {}
-    local co = coroutine.create(function() return yielding:Build() end)
-    local _, first = coroutine.resume(co)
-    local _, second = coroutine.resume(co)
-    jobs.running = nil
-    check(first == "paused" and second == "done", "a measured function can still yield inside a job")
-    equal(Find(Probe:Report(), "page:yielding"), nil, "and is not timed there")
     Probe:Stop()
 
     equal(#w.errors, 0, "no errors")

@@ -119,8 +119,6 @@ local function Reset()
         worst = {},
         encounters = 0,
         encounter = false,
-        jobs = NewStat(UNIT_MARKS),
-        lastJob = SF.LootJobs and SF.LootJobs.lastJob or nil,
     }
     depth, frameAddonMs, responseFor = 0, 0, nil
 end
@@ -142,10 +140,7 @@ end
 
 local function Wrap(label, original, ui)
     return function(...)
-        local jobs = SF.LootJobs
-        -- Inside a lane job a call can yield, and its time would include the
-        -- frames it waited. The lane's own slice times cover that work.
-        if not Probe.active or Probe.quiet or (jobs and jobs.running) then
+        if not Probe.active or Probe.quiet then
             return original(...)
         end
         local name = type(label) == "function" and label(...) or label
@@ -250,12 +245,6 @@ local function OnUpdate(_, elapsed)
     local addonMs, response = frameAddonMs, responseFor
     frameAddonMs, responseFor, depth = 0, nil, 0
     Probe.quiet = false
-
-    local job = SF.LootJobs and SF.LootJobs.lastJob
-    if job and job ~= data.lastJob then
-        data.lastJob = job
-        if job.maxSliceMs then Add(data.jobs, job.maxSliceMs) end
-    end
 
     -- A loading screen is the client loading, not a hitch during play.
     if data.loading then return end
@@ -401,7 +390,6 @@ function Probe:Report()
         local w = data.worst[i]
         line("PERF worst %d: %s %.1f [%s] at +%.0f s", i, w.label, w.ms, w.context, w.at / 1000)
     end
-    if data.jobs.n > 0 then line("PERF background job worst slice: %s", Summary(data.jobs)) end
     if #missing > 0 then line("PERF not present, so not measured: %s", table.concat(missing, ", ")) end
     return lines
 end

@@ -167,9 +167,8 @@ local mix = {}
 for k, v in pairs(types) do mix[#mix + 1] = k .. "=" .. v end
 table.sort(mix)
 
-local lane = a.SF.LootJobs ~= nil
-print(string.format("DATASET rows=%d clocks=%s members=%d writers=4 backgroundLane=%s %s",
-    #profile._lootLogs, SKEW > 0 and "skew" or "equal", #members, tostring(lane), table.concat(mix, " ")))
+print(string.format("DATASET rows=%d clocks=%s members=%d writers=4 %s",
+    #profile._lootLogs, SKEW > 0 and "skew" or "equal", #members, table.concat(mix, " ")))
 
 -- Helpers --------------------------------------------------------------------
 

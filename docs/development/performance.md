@@ -56,7 +56,7 @@ do not mix. Record the report and what you felt.
 | First and second Loot Logs open | Open Settings, then Loot Logs, close, open again | `frame after ui:...`, `page:...:build` and `:refresh` |
 | Loot window | Toggle it open and closed several times | `ui:lootWindowToggle` |
 | Start a session | As coordinator, with the raid grouped | `sync:StartSession`, `sync:BuildProfileSnapshot`, `codec:encode` |
-| Joiner without the profile | A second client joins while you play | On the joiner: `recv:PROFILE_SNAPSHOT`, `codec:decode`, background job slices |
+| Joiner without the profile | A second client joins while you play | On the joiner: `recv:PROFILE_SNAPSHOT`, `codec:decode` |
 | Idle in raid, 5 minutes | Stand still, out of combat | `recv:SES_HEARTBEAT`, `sync:BroadcastSessionHeartbeat` |
 | Trash with awards | Normal RC Loot Council awards and bonus rolls | `loot:TryAddRCLootCouncilAward`, `recv:NEW_LOG`, frame time `[combat]` |
 | Boss encounter | A real pull | frame time `[encounter]` |
@@ -105,8 +105,7 @@ BiS outcomes, attendance changes and specialization rows.
 The 60-day sizes are estimates, not counts from a real profile. Replace them when
 a real count is available.
 
-Each line reports the units of one scenario: a direct call, a timer callback (one
-frame of a background job) or a delivered addon message. `worst` is the longest
+Each line reports the units of one scenario: a direct call, a timer callback or a delivered addon message. `worst` is the longest
 single unit and is the figure that relates to a hitch. `total` is the CPU spent.
 
 Not included: `C_EncodingUtil` encoding and decoding, item data, widgets,
@@ -158,16 +157,8 @@ One writer's clock an hour ahead:
 Most single units grow with the stored history. A few cells depend heavily on
 clock skew at 500 rows (live awards, BiS backfill).
 
-With the import slicing of PR #513 (**worst / p95 unit (total)**, equal clocks).
-The other scenarios match `beta` within run-to-run noise:
-
-| Scenario | 500 rows | 4,000 rows | 17,000 rows | 21,000 rows |
-| --- | --- | --- | --- | --- |
-| first-time import | 2.8 / 2.2 (129) | 8.5 / 2.2 (956) | 42 / 2.2 (4309) | 53 / 2.2 (5368) |
-| import + live | 58 / 3.1 (244) | 491 / 2.2 (1774) | 2279 / 2.2 (8400) | 3025 / 2.2 (10418) |
-
-Run-to-run noise is large for long units. Three runs of catch-up at 21,000 skewed
-rows gave 4.7 to 7.8 s for one tree. Repeat a measurement before reading a
-difference below about 1.5 times as real.
+Long units are noisy on a shared machine: repeats of the same work have differed
+by up to about 1.7 times. Repeat a measurement before reading a difference as
+real.
 
 No Retail measurements have been recorded yet.
