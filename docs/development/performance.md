@@ -268,4 +268,94 @@ out-of-order rows and imports, and the causal sort in the first backfill turn
 when two or more awards are undecided. A large history is therefore still far
 above the working targets.
 
+## Stage 2 before and after
+
+Synthetic, not Retail: CPU milliseconds, each cell the **worst single unit
+(total)**. *Before* is the Stage 1 code at `c2f64db8`, *after* is the Stage 2
+branch (#516), both with the current harness, which now lets background work
+drain between scenarios. 500 and 4,000 rows are medians of three runs, 21,000
+rows one run. Compare these cells only with each other.
+
+A unit is a direct call, a delivered message or one timer callback. A
+background job is one unit per frame, so *after* the worst unit is the longest
+frame's share and the total adds every frame. A job takes more frames than the
+single call it replaces and often more CPU in total.
+
+Equal writer clocks:
+
+| Scenario | 500 before | 500 after | 4,000 before | 4,000 after | 21,000 before | 21,000 after |
+| --- | --- | --- | --- | --- | --- | --- |
+| login | 4.5 (4.5) | 7.0 (7.0) | 27 (27) | 54 (79) | 177 (178) | 187 (282) |
+| first UI data | 8.4 (8.4) | 2.6 (11) | 50 (50) | 7.1 (79) | 270 (270) | 38 (426) |
+| repeat UI data | 3.4 (3.4) | 2.5 (2.5) | 11 (11) | 4.4 (4.4) | 46 (46) | 6.6 (6.6) |
+| publish (first) | 0.7 (0.7) | 0.7 (0.7) | 5.0 (5.0) | 5.9 (5.9) | 29 (29) | 37 (37) |
+| publish (repeat) | 0.7 (1.7) | 0.7 (1.8) | 6.2 (15) | 7.4 (18) | 36 (90) | 43 (98) |
+| heartbeat (first) | 1.5 (1.6) | 2.1 (2.1) | 15 (15) | 7.1 (20) | 90 (90) | 34 (114) |
+| heartbeat (next 3) | 0.4 (1.1) | 0.2 (0.5) | 3.7 (10) | 1.1 (2.4) | 23 (58) | 5.9 (10) |
+| live awards x5 | 5.6 (46) | 1.7 (15) | 24 (154) | 9.9 (71) | 126 (750) | 47 (354) |
+| first-time import | 109 (109) | 2.4 (114) | 751 (751) | 5.8 (1036) | 4080 (4080) | 28 (4836) |
+| import + live | 109 (204) | 5.1 (318) | 752 (1596) | 29 (2855) | 4681 (9155) | 105 (10586) |
+| catch-up into profile | 100 (101) | 3.1 (115) | 764 (764) | 14 (1401) | 3931 (3931) | 43 (4686) |
+| BiS backfill | 69 (165) | 9.9 (154) | 399 (725) | 9.5 (797) | 2053 (3748) | 30 (2612) |
+
+One writer's clock an hour ahead:
+
+| Scenario | 500 before | 500 after | 4,000 before | 4,000 after | 21,000 before | 21,000 after |
+| --- | --- | --- | --- | --- | --- | --- |
+| login | 5.3 (5.4) | 10 (12) | 27 (27) | 34 (49) | 168 (168) | 183 (281) |
+| first UI data | 6.9 (6.9) | 2.7 (15) | 52 (52) | 4.0 (80) | 283 (283) | 29 (400) |
+| repeat UI data | 1.7 (1.7) | 1.9 (1.9) | 10 (10) | 4.3 (4.3) | 45 (45) | 6.8 (6.8) |
+| publish (first) | 0.7 (0.7) | 1.1 (1.1) | 5.4 (5.4) | 7.3 (7.3) | 29 (30) | 38 (38) |
+| publish (repeat) | 0.7 (1.8) | 1.1 (3.0) | 7.0 (17) | 8.0 (20) | 34 (87) | 42 (102) |
+| heartbeat (first) | 1.5 (1.6) | 2.6 (3.0) | 16 (16) | 8.4 (27) | 91 (91) | 32 (107) |
+| heartbeat (next 3) | 0.5 (1.2) | 0.3 (0.8) | 3.4 (8.6) | 1.5 (3.0) | 24 (61) | 5.4 (10) |
+| live awards x5 | 108 (1087) | 14 (1027) | 24 (146) | 14 (101) | 130 (755) | 49 (353) |
+| first-time import | 110 (110) | 2.5 (188) | 779 (779) | 5.7 (1004) | 4153 (4153) | 23 (4605) |
+| import + live | 107 (244) | 6.4 (491) | 774 (1653) | 27 (2223) | 4209 (9301) | 134 (11646) |
+| catch-up into profile | 115 (115) | 3.9 (145) | 857 (857) | 11 (1310) | 4356 (4356) | 36 (4833) |
+| BiS backfill | 118 (1362) | 22 (1973) | 398 (731) | 10 (750) | 2132 (3875) | 35 (4675) |
+
+### Without garbage collection
+
+The same harness with the Lua collector paused during each scenario (equal
+clocks, one run, **worst single unit** only). This separates addon work from
+collector pauses, which land in whichever unit is running. The harness keeps
+several clients in one Lua state, so its collector pauses are not a client's.
+
+| Scenario | 4,000 before | 4,000 after | 21,000 before | 21,000 after |
+| --- | --- | --- | --- | --- |
+| login | 26 | 28 | 159 | 157 |
+| first UI data | 52 | 7.5 | 290 | 42 |
+| repeat UI data | 11 | 4.0 | 48 | 2.6 |
+| publish (first) | 5.7 | 5.9 | 30 | 41 |
+| publish (repeat) | 6.8 | 7.8 | 40 | 40 |
+| heartbeat (first) | 17 | 6.3 | 93 | 32 |
+| heartbeat (next 3) | 3.6 | 1.0 | 24 | 5.4 |
+| live awards x5 | 28 | 8.2 | 141 | 46 |
+| first-time import | 778 | 6.8 | 4310 | 26 |
+| import + live | 815 | 6.1 | 4324 | 25 |
+| catch-up into profile | 737 | 7.1 | 4015 | 37 |
+| BiS backfill | 362 | 7.5 | 2079 | 47 |
+
+Reading it:
+
+- Import, catch-up, the undecided-award scan and the first Loot Logs list no
+  longer replay the whole history in one unit. At 4,000 rows every unit but
+  login is 8 ms or less without the collector.
+- With the collector running, units at 4,000 rows reach about 30 ms (55 ms for
+  login), and import + live reaches 105-134 ms at 21,000 rows.
+- Publication of a background result is included in these units.
+- Login still rebuilds the log index in one call. It runs behind the loading
+  screen, and writes need that index, so it was left. It now also runs the first
+  slice of the sync summaries.
+- At 21,000 rows units of 25-50 ms remain without the collector: the live award
+  writer, the snapshot build for a joiner, the first heartbeat, the step between
+  index and replay in an import, the last step of a large merge, the end of the
+  undecided-award scan and the first Loot Logs list. Login takes about 160 ms.
+- The snapshot build was not changed. It reads higher after at 21,000 rows, but
+  the repeat publish without the collector is the same, so this is probably
+  collector work on a larger heap. That is not proven.
+- Live awards at 500 rows with a skewed clock went from about 110 ms to about
+  14 ms.
+
 No Retail measurements have been recorded yet.
