@@ -163,6 +163,9 @@ modules/UI/LootHelper/EquipmentWindow.lua
 modules/UI/LootHelper/Controller.lua
 modules/UI/VersionCheck/Window.lua
 
+# --- Developer diagnostics (off unless /sf perf start) ---
+modules/Diagnostics/PerfProbe.lua
+
 modules/Init.lua
 
 SpectrumFederation.lua
