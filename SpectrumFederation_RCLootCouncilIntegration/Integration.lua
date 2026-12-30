@@ -424,7 +424,7 @@ function Integration.WarnNonMember(canonical, profile)
 end
 
 -- The session profile can still be importing. The addon keeps the capture and
--- records it on that profile once it is stored.
+-- records it on that profile once the import has caught up.
 function Integration.HoldForImport(kind, canonical)
     local SF = ParentAddon()
     local sync = SF and SF.LootHelperSync
@@ -446,11 +446,12 @@ function Integration.ProcessBonusRoll(canonical, source)
         return "seen"
     end
 
+    -- While the session profile imports, captures queue in arrival order.
+    if Integration.HoldForImport("bonus", canonical) then
+        return "held"
+    end
     local profile, profileErr = Integration.GetSessionProfile()
     if not profile then
-        if Integration.HoldForImport("bonus", canonical) then
-            return "held"
-        end
         return profileErr or "no_profile"
     end
 
@@ -482,11 +483,11 @@ function Integration.ProcessCanonicalAward(canonical, source)
         return "seen"
     end
 
+    if Integration.HoldForImport("award", canonical) then
+        return "held"
+    end
     local profile, profileErr = Integration.GetSessionProfile()
     if not profile then
-        if Integration.HoldForImport("award", canonical) then
-            return "held"
-        end
         return profileErr or "no_profile"
     end
 

@@ -696,4 +696,373 @@ do
     equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
 end
 
+-- 5. Repairs from the review of #521 -----------------------------------------
+
+local function StripOutcomes(world, peer, profile)
+    for i = #profile._lootLogs, 1, -1 do
+        if profile._lootLogs[i]:GetEventType() == "BIS_OUTCOME" then
+            table.remove(profile._lootLogs, i)
+        end
+    end
+    profile._autoBisBackfill = nil
+    profile:RebuildLogIndex()
+    peer.SF.LootDerivation.MarkStale(profile)
+    peer.SF.LootDerivation.Request(profile)
+    Settle(world, peer)
+end
+
+local function Coordinator()
+    local world, peer, profile = NewPeer()
+    assert(peer.Sync:StartSession(peer.profileId))
+    world:Run(60)
+    Settle(world, peer)
+    return world, peer, profile
+end
+
+local function Drain(world, peer)
+    for _ = 1, 5 do
+        world:Run(1)
+        Settle(world, peer)
+    end
+end
+
+-- What replay order gives two head awards to one character.
+local function HeadOutcomes()
+    local world, peer = Coordinator()
+    local _, _, first = Award(world, peer, MEMBERS[3], 1001)
+    local _, _, second = Award(world, peer, MEMBERS[3], 1002)
+    Drain(world, peer)
+    local older, newer = (peer:OutcomeFor(first)), (peer:OutcomeFor(second))
+    check(older ~= nil and newer ~= nil and older ~= newer, "control: two awards for one slot differ")
+    return older, newer
+end
+local olderOutcome, newerOutcome = HeadOutcomes()
+
+local function CheckOrderedOutcomes(peer, first, second, label)
+    local older, olderCount = peer:OutcomeFor(first)
+    local newer, newerCount = peer:OutcomeFor(second)
+    equal(olderCount, 1, label .. ": the older award has one outcome")
+    equal(newerCount, 1, label .. ": the newer award has one outcome")
+    equal(older, olderOutcome, label .. ": the older award takes the slot")
+    equal(newer, newerOutcome, label .. ": the newer award is decided after it")
+end
+
+-- A new award waits for the scan that will decide older ones.
+do
+    local world, peer, profile = Coordinator()
+    local _, _, first = Award(world, peer, MEMBERS[3], 1001)
+    Drain(world, peer)
+    StripOutcomes(world, peer, profile)
+    peer.SF.LootProfile.AUTO_BIS_SLICE_ROWS = 2
+    FakeClock(peer, 0.9)
+    profile:ReconcileMissingAutomaticBisOutcomes()
+    check(not peer.SF.LootJobs.IsIdle(), "the scan is still running")
+    local _, _, second = Award(world, peer, MEMBERS[3], 1002)
+    local _, early = peer:OutcomeFor(second)
+    equal(early, 0, "the new award is not decided ahead of the scan")
+    Drain(world, peer)
+    CheckOrderedOutcomes(peer, first, second, "pending scan")
+    CheckMatchesReference(peer, "award during the scan")
+    equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+end
+
+-- An older award added to a job that has not run yet goes first.
+do
+    local world, peer, profile = Coordinator()
+    local _, _, first = Award(world, peer, MEMBERS[3], 1001)
+    local _, _, second = Award(world, peer, MEMBERS[3], 1002)
+    Drain(world, peer)
+    StripOutcomes(world, peer, profile)
+    peer.Sync._AutomaticBisBackfillBlocked = function() return true end
+    profile:ReconcileInsertedRCAwards({ second })
+    profile:ReconcileInsertedRCAwards({ first })
+    peer.Sync._AutomaticBisBackfillBlocked = nil
+    profile:_PumpAutomaticBisBackfill()
+    Drain(world, peer)
+    CheckOrderedOutcomes(peer, first, second, "paused job")
+    equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+end
+
+-- A backfill that meets a merge keeps its place; nothing is passed over.
+do
+    local world, peer, profile = Coordinator()
+    local keys = {}
+    for i = 1, 4 do
+        keys[i] = select(3, Award(world, peer, MEMBERS[i + 1], 1000 + i))
+    end
+    Drain(world, peer)
+    StripOutcomes(world, peer, profile)
+    peer.SF.LootProfile.AUTO_BIS_BACKFILL_BATCH = 1
+    profile:ReconcileMissingAutomaticBisOutcomes()
+    peer.SF.LootDerivation.BeginIntake(profile)
+    world:Run(0.06)
+    peer.SF.LootDerivation.EndIntake(profile)
+    Drain(world, peer)
+    for i = 1, 4 do
+        local _, count = peer:OutcomeFor(keys[i])
+        equal(count, 1, "award " .. i .. " is decided after the merge")
+    end
+    CheckMatchesReference(peer, "backfill across a merge")
+    equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+end
+
+-- A manual slot toggle reads current state, so it is refused while updating.
+do
+    local world, peer, profile = Seeded()
+    local member = profile:getMemberByID(MEMBERS[2])
+    for _, phase in ipairs({ "recalculation", "merge" }) do
+        if phase == "merge" then
+            Settle(world, peer)
+            peer.SF.LootDerivation.BeginIntake(profile)
+        else
+            Pause(peer)
+        end
+        local before = #profile._lootLogs
+        local ok, reason = member:ToggleEquipment("Back", { profile = profile })
+        check(ok == false and reason == "updating", "slot toggle is refused during a " .. phase)
+        equal(#profile._lootLogs, before, "and writes nothing")
+        member = profile:getMemberByID(MEMBERS[2])
+    end
+    peer.SF.LootDerivation.EndIntake(profile)
+    Settle(world, peer)
+    check(member:ToggleEquipment("Back", { profile = profile }), "and works once current")
+end
+
+-- A summary overtaken by a history change is not published as current.
+do
+    local world, peer, profile = Seeded(700)
+    peer.SF.LootProfile.SUMMARY_SLICE_ROWS = 10
+    FakeClock(peer, 0.9)
+    profile:_MarkIntegritySummaryDirty()
+    profile:WarmSyncSummaries()
+    Frame(world)
+    check(not peer.SF.LootJobs.IsIdle(), "the summary pass is paused")
+    table.remove(profile._lootLogs, 5)
+    profile:RebuildLogIndex()
+    profile:_MarkIntegritySummaryDirty()
+    Settle(world, peer)
+    local function Counted()
+        local counted = 0
+        for _, windows in pairs(profile:ComputeAuthorWindowSummary()) do
+            for _, window in ipairs(windows) do counted = counted + window.count end
+        end
+        return counted
+    end
+    local served = Counted()
+    profile:_MarkIntegritySummaryDirty()
+    equal(served, Counted(), "the served summary describes the current history")
+end
+
+-- A grant tied to a link that has not arrived does not count after a rebuild.
+do
+    local world, peer, profile = Seeded()
+    local target = MEMBERS[4]
+    local linkType = peer.SF.LootLogEventTypes.CHARACTER_LINK
+    local data = peer.SF.LootLog.GetEventDataTemplate(linkType)
+    data.memberA, data.memberB, data.adminMembersAtLink = ADMIN, target, { ADMIN }
+    local link = assert(peer.SF.LootLog.new(linkType, data, { profile = profile, skipPermission = true }))
+    world.now = world.now + 1
+    profile:AddAdminMemberId(target, { skipPermission = true, skipBroadcast = true, sourceLogId = link:GetID() })
+    local function Rebuilt(label, expected)
+        peer.Sync:RebuildProfile(profile:GetProfileId(), "test")
+        equal(profile:IsAdminMemberId(target), expected, label .. " (rebuild)")
+        peer.SF.LootDerivation.MarkStale(profile, { overlay = true })
+        Drain(world, peer)
+        equal(profile:IsAdminMemberId(target), expected, label .. " (publication)")
+        CheckMatchesReference(peer, label)
+    end
+    Rebuilt("without its link the grant does not apply", false)
+    profile:AddLootLog(link, { skipPermission = true, skipBroadcast = true })
+    Rebuilt("with its link it does", true)
+    equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+end
+
+-- A member who holds the profile, with a session running.
+local function Member(rows)
+    local world, owner = Seeded(rows)
+    local member = world:Peer("Bravo-Garona")
+    world:Peer(ADMIN) -- in the raid, so it can serve a snapshot
+    member:ImportFrom(owner)
+    member.profileId = owner.profileId
+    assert(owner.Sync:StartSession(owner.profileId))
+    world:Run(10)
+    Settle(world, member)
+    Settle(world, owner)
+    return world, owner, member, member:Profile()
+end
+
+local function Wire(value)
+    if type(value) ~= "table" then return value end
+    local out = {}
+    for k, v in pairs(value) do out[k] = Wire(v) end
+    return out
+end
+
+local function Snapshot(owner, member)
+    local snapshot = Wire(owner:Profile():ExportSnapshot())
+    return { sessionId = member.Sync.state.sessionId, profileId = owner.profileId, snapshot = snapshot }
+end
+
+-- Snapshots of one stored profile merge one at a time, and a sender that loses
+-- admin authority part way does not get its header applied.
+do
+    local world, owner, member, profile = Member(700)
+    local newer = {}
+    for i = 1, 300 do
+        world.now = world.now + 1
+        newer[i] = i
+        owner.Sync.state.active = false -- keep these rows off the wire
+        Points(owner, MEMBERS[i % #MEMBERS + 1], true)
+    end
+    member.Sync.SLICE_HISTORY = 100
+    member.Sync.state.helpers = { ADMIN }
+    FakeClock(member, 0.9)
+    local merges = 0
+    local merge = member.Sync.MergeLogsInSlices
+    member.Sync.MergeLogsInSlices = function(...)
+        merges = merges + 1
+        return merge(...)
+    end
+    local payload = Snapshot(owner, member)
+    payload.snapshot.pointName = "Sparks"
+    member.Sync:HandleProfileSnapshot(ADMIN, payload)
+    member.Sync:HandleProfileSnapshot(ADMIN, payload)
+    equal(merges, 1, "a second snapshot does not start a second merge")
+    Frame(world)
+    check(member.Sync:IsProfileSnapshotMerging(owner.profileId), "the merge spans frames")
+    local before = profile._pointName
+    local removal = owner.SF.LootLog.new(owner.SF.LootLogEventTypes.ADMIN_REMOVED, { member = ADMIN },
+        { profile = owner:Profile(), skipPermission = true })
+    profile:MergeLogTables({ Wire(removal:ToTable()) }, { allowUnknownEventType = true })
+    Settle(world, member)
+    equal(profile._pointName, before, "the header of a revoked sender is not applied")
+    equal(profile:IsAdminMemberId(ADMIN), false, "and the revocation stands")
+    equal(member.Sync:IsProfileSnapshotMerging(owner.profileId), false, "the merge slot is released")
+    CheckMatchesReference(member, "stopped snapshot")
+
+    local again = Snapshot(owner, member)
+    again.snapshot.pointName = "Sparks"
+    member.Sync:HandleProfileSnapshot(OWNER, again)
+    equal(merges, 2, "a later snapshot is accepted")
+    Settle(world, member)
+    equal(profile._pointName, "Sparks", "and its header applies")
+    equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+end
+
+local function Capture(peer, id, awarder, winner)
+    local history = peer:History(id, winner, 30001)
+    return peer.SF.LootLog.BuildRCLootCouncilCanonical(awarder, winner, history)
+end
+
+local function HeldCount(peer, profileId)
+    local held = peer.SF.lootHelperDB.heldCaptures
+    return held and held[profileId] and #held[profileId] or 0
+end
+
+-- Captures wait, however many, until they can be recorded.
+do
+    local world, owner, member, profile = Member()
+    local profileId = owner.profileId
+    local events = assert(loadfile("SpectrumFederation/modules/LootHelper/Events.lua"))
+    setfenv(events, member.env)
+    events("SpectrumFederation", member.SF)
+    member.Sync.importing = { [profileId] = { rows = {} } }
+    local keys = {}
+    for i = 1, 230 do
+        world.now = world.now + 1
+        local canonical = Capture(member, math.floor(world.now) .. "-" .. i, "Bravo-Garona", "Charlie-Garona")
+        keys[i] = canonical.awardKey
+        member.Sync:HoldCapture(profileId, "award", canonical)
+    end
+    member.Sync.importing[profileId] = nil
+    equal(HeldCount(member, profileId), 230, "no capture is dropped for room")
+    member.Sync:RetryHeldCaptures(profileId)
+    Drain(world, member)
+    equal(HeldCount(member, profileId), 230, "a capture without permission stays saved")
+    FakeClock(member, 0.9)
+    local grant = owner.SF.LootLog.new(owner.SF.LootLogEventTypes.ADMIN_ADDED, { member = "Bravo-Garona" },
+        { profile = owner:Profile(), skipPermission = true })
+    profile:MergeLogTables({ Wire(grant:ToTable()) }, { allowUnknownEventType = true })
+    member.SF.LootHelperEvents:NotifyDataChanged("test", { profileId = profileId })
+    equal(HeldCount(member, profileId), 230, "nothing is written inside the change notification")
+    Frame(world)
+    Frame(world)
+    check(HeldCount(member, profileId) > 0, "the retry spreads over frames")
+    Drain(world, member)
+    equal(HeldCount(member, profileId), 0, "the grant lets every capture be recorded")
+    local missing = 0
+    for i = 1, #keys do
+        if not profile:GetRCAwardLogId(keys[i]) then missing = missing + 1 end
+    end
+    equal(missing, 0, "and each is in history")
+    equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+end
+
+-- During a first import, a held admin grant applies before held captures, and
+-- the coordinator hears from the member once the import is released.
+do
+    local world = H.NewWorld()
+    local a, b = world:Peer(OWNER), world:Peer(ADMIN)
+    a:CreateProfile("Join", MEMBERS)
+    for i = 1, 420 do
+        world.now = world.now + 1
+        Points(a, MEMBERS[i % #MEMBERS + 1], true)
+    end
+    FakeClock(b, 0.4)
+    local reported = false
+    local send = b.Sync.SendJoinStatus
+    b.Sync.SendJoinStatus = function(self, ...)
+        if not self:IsProfileImporting(a.profileId) and b:Profile() then
+            reported = true
+        end
+        return send(self, ...)
+    end
+    assert(a.Sync:StartSession(a.profileId))
+    b.profileId = a.profileId
+    local granted, heldKey, finished, reportedAtRelease = false, nil, false, false
+    for _ = 1, 20000 do
+        world:Deliver()
+        world.now = world.now + 0.02
+        Frame(world)
+        world:Deliver()
+        if b.Sync:IsProfileImporting(a.profileId) then
+            if not granted then
+                granted = true
+                world.now = world.now + 1
+                a:Profile():AddAdminMemberId(ADMIN, {})
+                a.Sync:BroadcastNewLog(a.profileId, a:Profile()._lootLogs[#a:Profile()._lootLogs])
+                local canonical = Capture(b, math.floor(world.now) .. "-1", ADMIN, "Charlie-Garona")
+                heldKey = canonical.awardKey
+                check(b.Sync:HoldCapture(a.profileId, "award", canonical), "the capture is held")
+            end
+        elseif granted and not finished then
+            finished, reportedAtRelease = true, reported
+        end
+        if finished and b.SF.LootJobs.IsIdle() then break end
+    end
+    Drain(world, b)
+    check(finished, "the import finished")
+    check(reportedAtRelease, "join status is sent when the import is released")
+    check(b:Profile():IsAdminMemberId(ADMIN), "the held grant applied")
+    check(b:Profile():GetRCAwardLogId(heldKey) ~= nil, "the capture seen before the grant is recorded")
+    equal(HeldCount(b, a.profileId), 0, "and no longer held")
+    equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+end
+
+-- The RC integration queues behind held captures while a stored profile still
+-- counts as importing, so captures keep their order.
+do
+    local world, owner, member = Member()
+    local chunk = assert(loadfile("SpectrumFederation_RCLootCouncilIntegration/Integration.lua"))
+    setfenv(chunk, member.env)
+    member.env.SpectrumFederation = member.SF
+    local ns = {}
+    chunk("SpectrumFederation_RCLootCouncilIntegration", ns)
+    member.Sync.importing = { [owner.profileId] = { rows = {} } }
+    local canonical = Capture(member, math.floor(world.now) .. "-1", "Bravo-Garona", "Charlie-Garona")
+    equal(ns.RCLootCouncilIntegration.ProcessCanonicalAward(canonical, "test"), "held",
+        "a capture during the post-import drain is queued")
+    equal(HeldCount(member, owner.profileId), 1, "behind the ones already held")
+end
+
 finish()

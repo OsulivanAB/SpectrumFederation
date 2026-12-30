@@ -103,6 +103,9 @@ function Derivation.EndIntake(profile)
         return
     end
     intake[profile] = nil
+    for _, waiter in pairs(record.waiters or {}) do
+        Jobs.CallOut(Derivation.WhenCurrent, profile, waiter.key, waiter.fn)
+    end
     local keys = {}
     for key in pairs(record.outcomes) do
         keys[#keys + 1] = key
@@ -119,14 +122,45 @@ function Derivation.IsUpdating(profile)
     return Derivation.IsStale(profile) or (profile ~= nil and intake[profile] ~= nil)
 end
 
+-- Function Run fn once the view is neither stale nor part way through a merge.
+-- Only the latest fn for a key waits.
+function Derivation.WhenCurrent(profile, key, fn)
+    local record = intake[profile]
+    if record then
+        record.waiters = record.waiters or {}
+        record.waiters[key] = { key = key, fn = fn }
+        return
+    end
+    if not Derivation.IsStale(profile) then
+        fn(profile)
+        return
+    end
+    local st = State(profile)
+    st.waiters = st.waiters or {}
+    local first = st.waiters[key] == nil
+    st.waiters[key] = fn
+    if first then
+        Derivation.Request(profile, {
+            onPublished = function(current)
+                local waiting = st.waiters[key]
+                st.waiters[key] = nil
+                if waiting then
+                    Derivation.WhenCurrent(current, key, waiting)
+                end
+            end,
+        })
+    end
+end
+
 -- The relationships and admin grants as of the latest rows, whether or not the
--- full view has caught up.
-function Derivation.Authority(profile)
+-- full view has caught up. controlRows saves a second scan of history when the
+-- caller has just collected them.
+function Derivation.Authority(profile, controlRows)
     local st = State(profile)
     if not st.authority then
         local Identity = SF.LootHelperIdentity
         local legacy = Identity.EnsureLegacyCanonicalAdmins(profile)
-        local result = Identity.Replay(Derivation.ControlRows(profile._lootLogs), {
+        local result = Identity.Replay(controlRows or Derivation.ControlRows(profile._lootLogs), {
             owner = profile._owner,
             legacyAdmins = legacy,
             members = profile._members,

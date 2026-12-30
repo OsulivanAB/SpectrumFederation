@@ -1051,6 +1051,10 @@ function Member:ToggleEquipment(slot, opts)
     if not CanCurrentUserEditActiveProfile(opts.profile) then
         return false
     end
+    -- The action depends on the slot's current state, which may be out of date.
+    if opts.profile and SF.LootDerivation and SF.LootDerivation.IsUpdating(opts.profile) then
+        return false, "updating"
+    end
 
     if self.armor[slot] == nil then
         SF:PrintError("Invalid armor slot specified: " .. tostring(slot))

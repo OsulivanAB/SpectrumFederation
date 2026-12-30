@@ -755,13 +755,12 @@ function LootProfile:ComputeAuthorWindowSummary(windowSize)
 
     local summary, windowRows = BuildWindowSummary(logs, windowSize)
 
-    if building then
-        if cache.building ~= building then
-            -- A row changed underneath this pass, so it proves nothing.
-            return nil
-        end
-        cache.building = nil
+    if building and (integrityCache[self] ~= cache or cache.building ~= building) then
+        -- A row changed underneath this pass, or a newer pass replaced it.
+        return nil
     end
+    -- A pass that ran to completion also supersedes one still paused.
+    cache.building = nil
     self._authorWindowSummary = summary
     self._authorWindowSummaryDirty = false
     self._authorWindowSummarySize = windowSize
@@ -3392,6 +3391,7 @@ function LootProfile:ClearTransientAutomaticBisBackfill()
     self._autoBisBackfill = nil
     self._autoBisBackfillArmed = nil
     self._autoBisBackfillPumping = nil
+    self._autoBisScan = nil
     self._autoBisFrontierPending = nil
     self._writingAutoBis = nil
 end
@@ -3416,7 +3416,7 @@ function LootProfile:_QueueAwardBehindAutomaticBisBackfill(awardKey)
         return false
     end
     if not self:_AutomaticBisBackfillJobIsCurrent() then
-        return false
+        return self:_HoldAwardsForAutomaticBisScan({ awardKey })
     end
     local job = self._autoBisBackfill
     local keys = job.keys
@@ -3432,6 +3432,37 @@ function LootProfile:_QueueAwardBehindAutomaticBisBackfill(awardKey)
     keys[#keys + 1] = awardKey
     job._awardTailDirty = true
     return true
+end
+
+-- The scan for undecided awards is owed or still running. It decides older
+-- awards first, so a newer one waits for it.
+-- @return boolean true when the scan will decide these awards
+function LootProfile:_HoldAwardsForAutomaticBisScan(awardKeys)
+    local Sync = SF.LootHelperSync
+    local state = Sync and Sync.state
+    if not (state and state.isCoordinator == true and self:IsActiveSessionCoordinator())
+        or state.profileId ~= self:GetProfileId()
+    then
+        return false
+    end
+    local owed = type(state._bisBackfillPendingReason) == "string"
+    if owed then
+        -- Starts the scan unless repairs are still open. It reads history, so
+        -- it finds these awards either way.
+        Sync:_DrainAutomaticBisBackfill()
+    end
+    local scan = self._autoBisScan
+    if scan and scan.sessionId == state.sessionId then
+        for i = 1, #awardKeys do
+            local awardKey = awardKeys[i]
+            if type(awardKey) == "string" and not scan.seen[awardKey] then
+                scan.seen[awardKey] = true
+                scan.keys[#scan.keys + 1] = awardKey
+            end
+        end
+        return true
+    end
+    return owed
 end
 
 function LootProfile:_MaybeWriteAutomaticBisOutcome(rcLog, opts)
@@ -3512,7 +3543,7 @@ end
 -- Orders only the unprocessed tail. Keys before startIndex were already
 -- evaluated and must stay put. Called once after a new key is appended,
 -- using the same timestamp, author, counter, and id order as Identity.CompareLogs.
-function LootProfile:_OrderUnprocessedAutomaticBisAwardKeys(keys, startIndex)
+function LootProfile:_OrderUnprocessedAutomaticBisAwardKeys(keys, startIndex, byHistory)
     local n = type(keys) == "table" and #keys or 0
     startIndex = tonumber(startIndex) or 1
     if startIndex < 1 or startIndex >= n then
@@ -3528,7 +3559,25 @@ function LootProfile:_OrderUnprocessedAutomaticBisAwardKeys(keys, startIndex)
         tail[#tail + 1] = keys[i]
     end
     local profile = self
+    -- A job that has written nothing yet follows the order replay gives history.
+    local position = {}
+    local ordered = byHistory and self:_CausalHistory() or nil
+    if ordered then
+        local rcType = SF.LootLogEventTypes and SF.LootLogEventTypes.RC_LOOT_COUNCIL
+        for i = 1, #ordered do
+            local log = ordered[i]
+            local eventType = log.GetEventType and log:GetEventType() or log._eventType
+            local data = log.GetEventData and log:GetEventData() or log._data
+            local awardKey = eventType == rcType and type(data) == "table" and data.awardKey or nil
+            if awardKey and not position[awardKey] then
+                position[awardKey] = i
+            end
+        end
+    end
     table.sort(tail, function(a, b)
+        if position[a] and position[b] then
+            return position[a] < position[b]
+        end
         return compare(
             profile:_RCLogForAutomaticBisAwardKey(a),
             profile:_RCLogForAutomaticBisAwardKey(b)
@@ -3552,6 +3601,19 @@ LootProfile.AUTO_BIS_UNINDEXED_MAX = 5
 LootProfile.AUTO_BIS_SLICE_ROWS = 500
 -- Above this many rows, sync summaries are computed ahead of use.
 LootProfile.SUMMARY_SLICE_ROWS = 500
+
+function LootProfile:_ResumeAutomaticBisBackfillWhenCurrent()
+    SF.LootDerivation.WhenCurrent(self, "bisbackfill", function(profile)
+        if not profile._autoBisBackfill then
+            return
+        end
+        if profile:_AutomaticBisBackfillCanYield() then
+            profile:_ArmAutomaticBisBackfill()
+        else
+            profile:_PumpAutomaticBisBackfill()
+        end
+    end)
+end
 
 function LootProfile:_AutomaticBisBackfillCanYield()
     return C_Timer ~= nil and type(C_Timer.NewTimer) == "function"
@@ -3614,17 +3676,21 @@ function LootProfile:_PumpAutomaticBisBackfill()
             end
             break
         end
+        -- No award is decided from a view that lacks rows already received.
+        -- The job keeps its place and resumes when the view is current.
+        if SF.LootDerivation.IsUpdating(self) then
+            self:_ResumeAutomaticBisBackfillWhenCurrent()
+            break
+        end
         local keys = job.keys or {}
         local covered = job.covered or {}
         -- A yielded batch must see outcomes that arrived while this client waited:
         -- each one marks its award as unchecked, so history is read for it.
-        if job.index > 1 then
-            -- A delayed award is appended at the end. Order that tail once,
-            -- then leave later batches alone until another key is appended.
-            if job._awardTailDirty then
-                self:_OrderUnprocessedAutomaticBisAwardKeys(keys, job.index)
-                job._awardTailDirty = nil
-            end
+        -- A delayed award is appended at the end. Order that tail once, then
+        -- leave later batches alone until another key is appended.
+        if job._awardTailDirty then
+            self:_OrderUnprocessedAutomaticBisAwardKeys(keys, job.index, job.index == 1)
+            job._awardTailDirty = nil
         end
         job.covered = covered
         local opts = job.opts or {}
@@ -3637,7 +3703,7 @@ function LootProfile:_PumpAutomaticBisBackfill()
         local started = self:_AutomaticBisBackfillCanYield() and type(debugprofilestop) == "function"
             and debugprofilestop() or nil
         local budget = tonumber(self.AUTO_BIS_BACKFILL_BUDGET_MS) or 8
-        while job.index <= #keys and processed < batch do
+        while job.index <= #keys and processed < batch and not SF.LootDerivation.IsUpdating(self) do
             -- Every turn makes progress. A turn with legacy bonus rows keeps its
             -- batch: they are merged once per turn, and each merge replays history.
             if started and processed > 0 and #bonusLogs == 0 and debugprofilestop() - started >= budget then
@@ -3742,7 +3808,9 @@ function LootProfile:ReconcileInsertedRCAwards(awardKeys, opts)
         local seen = {}
         job.keys = job.keys or {}
         job.unchecked = job.unchecked or {}
-        for i = 1, #job.keys do
+        -- Only keys still to run count: one already passed may have no outcome,
+        -- and history is checked again before writing.
+        for i = job.index, #job.keys do
             seen[job.keys[i]] = true
         end
         for i = 1, #awardKeys do
@@ -3757,6 +3825,9 @@ function LootProfile:ReconcileInsertedRCAwards(awardKeys, opts)
         return self:_PumpAutomaticBisBackfill()
     end
     opts = type(opts) == "table" and opts or {}
+    if not opts.scanned and self:_HoldAwardsForAutomaticBisScan(awardKeys) then
+        return 0
+    end
     -- With a complete index of existing outcomes, a key is checked by lookup.
     -- A few awards are cheaper to check one at a time than indexing history.
     local covered = opts.covered
@@ -3775,6 +3846,8 @@ function LootProfile:ReconcileInsertedRCAwards(awardKeys, opts)
         opts = opts,
         index = 1,
         wrote = 0,
+        -- Keys from the scan arrive already ordered.
+        _awardTailDirty = not opts.scanned and #awardKeys > 1 or nil,
         sessionId = Sync and Sync.state and Sync.state.sessionId,
         profileId = self.GetProfileId and self:GetProfileId() or nil,
     }
@@ -3856,12 +3929,14 @@ function LootProfile:ReconcileMissingAutomaticBisOutcomes()
     end
     self:_ClearStaleAutomaticBisBackfill()
     if self._autoBisBackfill and self._autoBisBackfill.indexed then
+        self._autoBisScan = nil
         self:_AppendMissingAwardsToAutomaticBisBackfill()
         return self:_PumpAutomaticBisBackfill()
     end
     local Jobs = SF.LootJobs
     local logs = self._lootLogs or {}
     if not (Jobs and Jobs.CanSlice() and not Jobs.InJob() and #logs > self.AUTO_BIS_SLICE_ROWS) then
+        self._autoBisScan = nil
         return self:_StartMissingAutomaticBisBackfill(self:_ScanMissingAutomaticBisOutcomes(logs))
     end
     local key = "bisscan:" .. tostring(self._profileId)
@@ -3870,6 +3945,14 @@ function LootProfile:ReconcileMissingAutomaticBisOutcomes()
     end
     local Sync = SF.LootHelperSync
     local sessionId = Sync and Sync.state and Sync.state.sessionId
+    -- Live awards wait behind the scan from now on.
+    local pending = { sessionId = sessionId, keys = {}, seen = {} }
+    self._autoBisScan = pending
+    local function release()
+        if self._autoBisScan == pending then
+            self._autoBisScan = nil
+        end
+    end
     Jobs.Post(key, function()
         -- Rows that arrive during the scan are handled as they are merged.
         local rows = {}
@@ -3879,10 +3962,21 @@ function LootProfile:ReconcileMissingAutomaticBisOutcomes()
         end
         return self:_ScanMissingAutomaticBisOutcomes(rows)
     end, function(scan)
+        release()
         if self:IsActiveSessionCoordinator() and Sync and Sync.state and Sync.state.sessionId == sessionId then
+            local queued = {}
+            for i = 1, #scan.keys do
+                queued[scan.keys[i]] = true
+            end
+            for i = 1, #pending.keys do
+                local awardKey = pending.keys[i]
+                if not queued[awardKey] and not scan.covered[awardKey] then
+                    scan.keys[#scan.keys + 1] = awardKey
+                end
+            end
             self:_StartMissingAutomaticBisBackfill(scan)
         end
-    end, nil, { background = true })
+    end, release, { background = true })
     return 0
 end
 
@@ -3923,6 +4017,8 @@ function LootProfile:_StartMissingAutomaticBisBackfill(scan)
             ordered = self:_CausalHistory()
         end
         if not ordered then
+            local Sync = SF.LootHelperSync
+            self._autoBisScan = { sessionId = Sync and Sync.state and Sync.state.sessionId, keys = {}, seen = {} }
             SF.LootDerivation.Request(self, { onPublished = function(profile)
                 profile:ReconcileMissingAutomaticBisOutcomes()
             end })
@@ -3946,7 +4042,7 @@ function LootProfile:_StartMissingAutomaticBisBackfill(scan)
         end
         keys = sorted
     end
-    return self:ReconcileInsertedRCAwards(keys, { silent = true, covered = covered })
+    return self:ReconcileInsertedRCAwards(keys, { silent = true, covered = covered, scanned = true })
 end
 
 function LootProfile:ApplyRCAutoBisOutcome(rcLog, canonical, opts)
@@ -4580,14 +4676,15 @@ local unsyncedChangeNoted = {}
 
 -- Function Apply admins and member roles from the relationship and admin rows.
 -- Only those rows are replayed, so this stays small on a long history.
+-- @param controlRows table|nil Derivation.ControlRows of this history, if the caller has them
 -- @return nil
-function LootProfile:ApplyControlRows()
+function LootProfile:ApplyControlRows(controlRows)
     local Identity = SF.LootHelperIdentity
     local Derivation = SF.LootDerivation
     if not (Identity and Identity.ApplyCanonicalAdmins and Derivation) then
         return
     end
-    Identity.ApplyCanonicalAdmins(self, Derivation.Authority(self))
+    Identity.ApplyCanonicalAdmins(self, Derivation.Authority(self, controlRows))
 end
 
 -- Function Apply role, admin, loot mode and Reward Pot rows in history order,
@@ -4700,6 +4797,12 @@ function LootProfile:ApplyRowRoles()
 
     if self._EnsureOwnerIsAdmin then
         self:_EnsureOwnerIsAdmin()
+    end
+    -- A grant tied to a link that no longer holds does not count. The admin and
+    -- relationship replay has the last word.
+    if Derivation.InvalidateAuthority then
+        Derivation.InvalidateAuthority(self)
+        self:ApplyControlRows(rows)
     end
 
     self._lootMode = lootMode

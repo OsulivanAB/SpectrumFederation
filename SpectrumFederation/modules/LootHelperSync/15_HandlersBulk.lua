@@ -481,11 +481,9 @@ function Sync:HandleAuthLogs(sender, payload)
         afterMerge(self:MergeLogs(payload.profileId, logsToMerge, mergeOpts))
     else
         req.processing = true
-        local authorized = self:IsSenderAuthorized(payload.profileId, sender)
-        self:MergeLogsInSlices(payload.profileId, logsToMerge, mergeOpts, function()
-            -- A sender revoked while its rows merge stops being accepted.
-            return not authorized or self:IsSenderAuthorized(payload.profileId, sender)
-        end, function(changed, mergeDetails, complete)
+        -- A sender revoked while its rows merge stops being accepted.
+        self:MergeLogsInSlices(payload.profileId, logsToMerge, mergeOpts,
+            self:_SenderAuthorityCheck(payload.profileId, sender), function(changed, mergeDetails, complete)
             req.processing = nil
             local current = self.state.requests and self.state.requests[payload.requestId] == req
             if current and complete then
@@ -670,6 +668,10 @@ function Sync:HandleProfileSnapshot(sender, payload)
         return
     end
 
+    -- One snapshot merges at a time for a profile. The request it answers, if it
+    -- is a different one, times out and is sent again.
+    if self:IsProfileSnapshotMerging(profileId) then return end
+
     -- Validate snapshot
     if SF.LootProfile and SF.LootProfile.ValidateSnapshot then
         local okSnap, snapErr = SF.LootProfile.ValidateSnapshot(payload.snapshot)
@@ -718,6 +720,11 @@ function Sync:HandleProfileSnapshot(sender, payload)
         if not okImport then
             if SF.Debug then
                 SF.Debug:Warn("SYNC", "PROFILE_SNAPSHOT import failed: %s", tostring(importErr or "unknown"))
+            end
+            if snapReq and self.state.requests and self.state.requests[payload.requestId] == snapReq
+                and self._RetryRequestSoon
+            then
+                self:_RetryRequestSoon(snapReq)
             end
             return
         end
@@ -822,8 +829,15 @@ function Sync:HandleProfileSnapshot(sender, payload)
         snapReq.processing = true
     end
     if isNew then
-        self:ImportProfileInSlices(profile, payload.snapshot, importOpts, afterImport)
+        self:ImportProfileInSlices(profile, payload.snapshot, importOpts, afterImport, function()
+            -- Status is withheld while importing, so report it now, to the
+            -- session that is current.
+            if self.state.active and self.state.profileId == profileId and not self.state.isCoordinator then
+                self:SendJoinStatus()
+            end
+        end)
     else
-        self:ImportSnapshotInSlices(profile, payload.snapshot, importOpts, afterImport)
+        self:ImportSnapshotInSlices(profile, payload.snapshot, importOpts, afterImport,
+            self:_SenderAuthorityCheck(profileId, sender))
     end
 end

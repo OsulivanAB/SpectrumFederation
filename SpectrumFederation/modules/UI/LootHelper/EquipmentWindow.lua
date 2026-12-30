@@ -415,10 +415,7 @@ function EquipmentWindow:SetMember(rowModel, memberObj, canAdmin)
     local icon = TryGetSpecIcon(self._unit, rowModel.memberId) or GetClassIcon(rowModel.class)
     self._frame.Title.Icon:SetTexture(icon)
 
-    -- Update title text
-    local displayName = rowModel.displayName or "Unknown"
-    self._frame.Title.Text:SetText(displayName)
-
+    -- Refresh sets the title, which also carries the updating status.
     -- Refresh armor state
     self:Refresh()
 end
@@ -447,6 +444,14 @@ function EquipmentWindow:Refresh()
     if not self._memberObj then return end
 
     local profile = self._profile
+    if self._frame.Title and self._frame.Title.Text then
+        local name = (self._rowModel and self._rowModel.displayName) or "Unknown"
+        if profile and SF.LootDerivation and SF.LootDerivation.IsUpdating(profile) then
+            local status = SF.LocaleText and SF.LocaleText("LOOT_VIEW_UPDATING", "Updating") or "Updating"
+            name = string.format("%s (%s)", name, status)
+        end
+        self._frame.Title.Text:SetText(name)
+    end
     local itemAware = profile and profile.IsItemAwareEquipmentPopup and profile:IsItemAwareEquipmentPopup()
     local memberId = self._rowModel and self._rowModel.memberId
     local bisSlots = nil
@@ -625,9 +630,15 @@ function EquipmentWindow:_OnSlotClicked(slotKey)
 
     -- Call member toggle
     if self._memberObj.ToggleEquipment then
-        local ok = pcall(function()
-            self._memberObj:ToggleEquipment(slotKey, { profile = self._profile })
+        local ok, _, reason = pcall(function()
+            return self._memberObj:ToggleEquipment(slotKey, { profile = self._profile })
         end)
+        if ok and reason == "updating" and GameTooltip then
+            local fallback = "Gear data is still updating. Try again in a moment."
+            GameTooltip:SetOwner(self._frame, "ANCHOR_RIGHT")
+            GameTooltip:SetText(SF.LocaleText and SF.LocaleText("LOOT_GEAR_UPDATING", fallback) or fallback)
+            GameTooltip:Show()
+        end
 
         if ok then
             -- DATA_CHANGED event is automatically fired via Events.lua hook

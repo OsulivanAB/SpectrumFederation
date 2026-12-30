@@ -359,4 +359,26 @@ Reading it:
 - Live awards at 500 rows with a skewed clock went from about 110 ms to about
   14 ms.
 
+### After the review repairs
+
+The repairs to #521 were measured against the previous Stage 2 head
+(`621c4901`) on one machine in one sitting, equal and skewed clocks. Worst
+single unit in CPU ms, median of three runs. The 21,000-row cells show equal /
+skewed clocks.
+
+| Scenario | 4,000 previous | 4,000 repaired | 21,000 previous | 21,000 repaired |
+| --- | --- | --- | --- | --- |
+| login | 31 | 30 | 177 / 174 | 172 / 165 |
+| live awards x5 | 7.9 | 8.0 | 57 / 47 | 44 / 45 |
+| first-time import | 4.0 | 6.0 | 26 / 26 | 27 / 25 |
+| import + live | 22 | 24 | 95 / 101 | 97 / 96 |
+| catch-up into profile | 7.9 | 8.6 | 39 / 34 | 35 / 38 |
+| BiS backfill | 7.2 | 7.9 | 29 / 26 | 27 / 28 |
+
+The 4,000 cells use equal clocks and predate the last change, which only removes
+a second history scan from a rebuild. No scenario is consistently slower: the
+differences are inside the spread between runs. A member now sends the join
+status when a first import is released, which was skipped before and is part of
+that import's work.
+
 No Retail measurements have been recorded yet.

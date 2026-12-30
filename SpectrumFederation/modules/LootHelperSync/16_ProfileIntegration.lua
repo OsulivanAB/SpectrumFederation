@@ -1904,15 +1904,32 @@ function Sync:MergeLogsInSlices(profileId, logTables, opts, stillValid, done)
 
     local function merge()
         local rows = ParseRows(profile, logTables, opts)
-        for first = 1, #rows, self.MERGE_CHUNK do
+        -- Admin and relationship rows go first and together, so later steps are
+        -- checked against the authority this whole batch leaves, not a state
+        -- part way through it.
+        local control, rest = {}, {}
+        for i = 1, #rows do
+            local list = SF.LootDerivation.IsControlType(rows[i]:GetEventType()) and control or rest
+            list[#list + 1] = rows[i]
+            Jobs.Step()
+        end
+        local parts = {}
+        if #control > 0 then
+            parts[1] = control
+        end
+        for first = 1, #rest, self.MERGE_CHUNK do
+            local part = {}
+            for i = first, math.min(first + self.MERGE_CHUNK - 1, #rest) do
+                part[#part + 1] = rest[i]
+            end
+            parts[#parts + 1] = part
+        end
+        for index = 1, #parts do
             Jobs.Step()
             if self:FindLocalProfileById(profileId) ~= profile or (stillValid and not stillValid()) then
                 return false
             end
-            local part = {}
-            for i = first, math.min(first + self.MERGE_CHUNK - 1, #rows) do
-                part[#part + 1] = rows[i]
-            end
+            local part = parts[index]
             local _, details = Jobs.Atomic(profile.MergeLogTables, profile, part,
                 { parsed = part, allowReplaceExisting = opts.allowReplaceExisting })
             totals.inserted = totals.inserted + details.inserted
@@ -1952,16 +1969,53 @@ function Sync:MergeLogsInSlices(profileId, logTables, opts, stillValid, done)
     Jobs.Post("merge:" .. profileId, merge, finish, function() finish(false) end)
 end
 
+-- Function A check that a sender's admin authority still holds. One that has it
+-- when the data is accepted, or gains it from that data, must keep it.
+function Sync:_SenderAuthorityCheck(profileId, sender)
+    local held = self:IsSenderAuthorized(profileId, sender)
+    return function()
+        if self:IsSenderAuthorized(profileId, sender) then
+            held = true
+            return true
+        end
+        return not held
+    end
+end
+
+-- Function True while a snapshot of this stored profile is being merged.
+function Sync:IsProfileSnapshotMerging(profileId)
+    return self.snapshotMerging ~= nil and self.snapshotMerging[profileId] == true
+end
+
+local function RosterIds(profile)
+    local ids = {}
+    for _, member in ipairs(profile._members or {}) do
+        local id = (member.GetFullIdentifier and member:GetFullIdentifier()) or member.identifier
+        if id then
+            ids[id] = member
+        end
+    end
+    return ids
+end
+
 -- Function A large snapshot of a stored profile: rows merge over several
 -- frames, then the header is applied as one step.
 -- @param done function done(ok, inserted, err, playerKeptSelection)
-function Sync:ImportSnapshotInSlices(profile, snapshot, opts, done)
+-- @param stillValid function|nil false stops the merge and drops the header
+function Sync:ImportSnapshotInSlices(profile, snapshot, opts, done, stillValid)
     opts = CopyOptions(opts)
     opts.allowMainSwapFingerprintNormalize = true
     local profileId = profile:GetProfileId()
     local activeAtStart = SF.lootHelperDB and SF.lootHelperDB.activeProfileId
-    self:MergeLogsInSlices(profileId, snapshot.lootLogs, opts, nil, function(_, totals, complete)
-        if not complete then
+    local rosterAtStart = RosterIds(profile)
+    self.snapshotMerging = self.snapshotMerging or {}
+    self.snapshotMerging[profileId] = true
+    self:MergeLogsInSlices(profileId, snapshot.lootLogs, opts, stillValid, function(_, totals, complete)
+        self.snapshotMerging[profileId] = nil
+        if not complete or (stillValid and not stillValid()) then
+            if totals.inserted > 0 or totals.replaced > 0 then
+                self:RebuildProfile(profileId, "auth_logs")
+            end
             done(false, totals.inserted, "merge stopped")
             return
         end
@@ -1972,7 +2026,18 @@ function Sync:ImportSnapshotInSlices(profile, snapshot, opts, done)
         header.lootLogs = {}
         local headerOpts = CopyOptions(opts)
         headerOpts.parsed = {}
+        local rosterNow = RosterIds(profile)
         local ok, _, err = profile:ImportSnapshot(header, headerOpts)
+        if ok then
+            -- The header's roster predates members added while rows merged.
+            local imported = RosterIds(profile)
+            for id, member in pairs(rosterNow) do
+                if not rosterAtStart[id] and not imported[id] then
+                    profile._members[#profile._members + 1] = member
+                    profile._memberById = nil
+                end
+            end
+        end
         done(ok, totals.inserted, err, SF.lootHelperDB.activeProfileId == activeAtStart)
     end)
 end
@@ -1984,7 +2049,6 @@ function Sync:IsProfileImporting(profileId)
 end
 
 Sync.MAX_HELD_ROWS = 2000
-Sync.MAX_HELD_CAPTURES = 200
 
 function Sync:HoldLiveRow(sender, payload)
     local record = self.importing and self.importing[payload.profileId]
@@ -2000,7 +2064,7 @@ function Sync:HoldLiveRow(sender, payload)
 end
 
 -- Function Keep an RC award or bonus roll seen while its profile is importing.
--- Saved, so a reload before the import finishes does not lose it.
+-- Saved, and never dropped for room: only this client may have seen it.
 -- @param kind string "award" or "bonus"
 function Sync:HoldCapture(profileId, kind, canonical)
     if not self:IsProfileImporting(profileId) or not SF.lootHelperDB then
@@ -2014,42 +2078,112 @@ function Sync:HoldCapture(profileId, kind, canonical)
             return true
         end
     end
-    if #held >= self.MAX_HELD_CAPTURES then
-        return false
-    end
     held[#held + 1] = { kind = kind, canonical = canonical }
     return true
 end
 
--- Record the oldest held capture on the profile it was seen for, through the
--- normal writers and their permission checks. It stays saved until written.
--- @return boolean true when one was taken
-function Sync:ReplayNextHeldCapture(profileId)
+-- Function Try one held capture on the profile it was seen for, through the
+-- normal writers and their permission checks. It is removed only once history
+-- holds it, or it can never be recorded (filtered out, or invalid). A missing
+-- admin grant or roster member can still arrive, so those stay saved.
+-- @return boolean|nil true removed, false kept, nil when there is none at index
+function Sync:ReplayHeldCapture(profileId, index)
     local db = SF.lootHelperDB
     local held = db and db.heldCaptures and db.heldCaptures[profileId]
     local profile = held and self:FindLocalProfileById(profileId)
-    if not profile then
-        return false
+    local entry = profile and held[index]
+    if not entry then
+        return nil
     end
-    local entry = held[1]
-    if entry then
-        local write = entry.kind == "bonus" and profile.TryAddBonusRoll or profile.TryAddRCLootCouncilAward
-        local ok, err = write(profile, entry.canonical)
-        if not ok and SF.Debug then
-            SF.Debug:Info("SYNC", "Held %s %s not recorded (%s)", tostring(entry.kind),
-                tostring(entry.canonical.awardKey), tostring(err))
+    local awardKey = entry.canonical.awardKey
+    local write = entry.kind == "bonus" and profile.TryAddBonusRoll or profile.TryAddRCLootCouncilAward
+    local ok, err = write(profile, entry.canonical)
+    local stored = ok
+        or (profile._logIndex and awardKey and profile._logIndex[awardKey])
+        or (profile.GetRCAwardLogId and profile:GetRCAwardLogId(awardKey))
+    if stored or err == "filtered" or err == "invalid_award" then
+        table.remove(held, index)
+        if #held == 0 then
+            db.heldCaptures[profileId] = nil
         end
-        table.remove(held, 1)
+        return true
     end
-    if #held == 0 then
-        db.heldCaptures[profileId] = nil
+    if SF.Debug then
+        SF.Debug:Verbose("SYNC", "Held %s %s waits (%s)", tostring(entry.kind), tostring(awardKey), tostring(err))
     end
-    return entry ~= nil
+    return false
 end
 
--- Captures left by an import that a reload interrupted.
-function Sync:ReplayHeldCaptures(profileId)
-    while self:ReplayNextHeldCapture(profileId) do end
+-- Function Try the captures still waiting for a profile, a few per frame.
+function Sync:RetryHeldCaptures(profileId)
+    local db = SF.lootHelperDB
+    if not (db and db.heldCaptures and db.heldCaptures[profileId])
+        or self:IsProfileImporting(profileId) or not self:FindLocalProfileById(profileId)
+    then
+        return
+    end
+    local Jobs = SF.LootJobs
+    self._captureAgain = self._captureAgain or {}
+    self._captureRunning = self._captureRunning or {}
+    self._captureAgain[profileId] = true
+    if self._captureRunning[profileId] then
+        return
+    end
+    self._captureRunning[profileId] = true
+    local recorded = false
+    local function run()
+        while self._captureAgain[profileId] do
+            self._captureAgain[profileId] = nil
+            local index = 1
+            while true do
+                local removed = Jobs.Atomic(self.ReplayHeldCapture, self, profileId, index)
+                if removed == nil then break end
+                if removed then
+                    recorded = true
+                else
+                    index = index + 1
+                end
+                Jobs.Step()
+            end
+        end
+    end
+    local function finish()
+        self._captureRunning[profileId] = nil
+        -- Writes made inside a job do not notify on their own.
+        if recorded and SF.LootHelperEvents and SF.LootHelperEvents.NotifyDataChanged then
+            SF.LootHelperEvents:NotifyDataChanged("SYNC:CAPTURES", { profileId = profileId })
+        end
+    end
+    if Jobs.CanSlice() then
+        Jobs.Post("captures:" .. profileId, run, finish, function()
+            self._captureRunning[profileId] = nil
+        end)
+    else
+        Jobs.CallOut(run)
+        finish()
+    end
+end
+
+-- Function Retry waiting captures on the next frame, after a data change or at
+-- login. Never writes inside the call that reported the change.
+function Sync:ScheduleHeldCaptureRetry()
+    local db = SF.lootHelperDB
+    if self._captureRetryArmed or not (db and db.heldCaptures and next(db.heldCaptures))
+        or not (C_Timer and C_Timer.After)
+    then
+        return
+    end
+    self._captureRetryArmed = true
+    C_Timer.After(0, function()
+        self._captureRetryArmed = false
+        local ids = {}
+        for profileId in pairs((SF.lootHelperDB and SF.lootHelperDB.heldCaptures) or {}) do
+            ids[#ids + 1] = profileId
+        end
+        for i = 1, #ids do
+            self:RetryHeldCaptures(ids[i])
+        end
+    end)
 end
 
 -- Function Build and replay a new profile over several frames.
@@ -2057,7 +2191,9 @@ end
 -- @param snapshot table received snapshot
 -- @param opts table ImportSnapshot options
 -- @param done function done(ok, inserted, err, playerKeptSelection)
-function Sync:ImportProfileInSlices(profile, snapshot, opts, done)
+-- @param released function|nil called once held work is applied and the profile
+--   no longer counts as importing
+function Sync:ImportProfileInSlices(profile, snapshot, opts, done, released)
     local Jobs = SF.LootJobs
     local profileId = profile._profileId
     self.importing = self.importing or {}
@@ -2120,27 +2256,43 @@ function Sync:ImportProfileInSlices(profile, snapshot, opts, done)
         end
     end
 
-    -- Held captures, then held rows in arrival order, a few per frame. Rows
-    -- arriving meanwhile join the back of the queue.
+    -- Held rows in arrival order, then held captures, a few per frame. Work
+    -- arriving meanwhile joins the back of its queue.
     local function drain()
-        Jobs.Post("importrelease:" .. profileId, function()
-            while Jobs.Atomic(self.ReplayNextHeldCapture, self, profileId) do
-                Jobs.Step()
+        local function finished()
+            announce()
+            if released then
+                released()
             end
-            local i = 1
-            while i <= #record.rows do
-                local held = record.rows[i]
-                record.releasing = true
-                Jobs.Atomic(self.HandleNewLog, self, held.sender, held.payload)
-                record.releasing = false
-                i = i + 1
+        end
+        Jobs.Post("importrelease:" .. profileId, function()
+            local row, capture = 1, 1
+            while true do
+                if row <= #record.rows then
+                    local held = record.rows[row]
+                    row = row + 1
+                    record.releasing = true
+                    Jobs.Atomic(self.HandleNewLog, self, held.sender, held.payload)
+                    record.releasing = false
+                else
+                    -- Captures follow the rows, which can carry the roster or
+                    -- admin rows they need.
+                    local removed = Jobs.Atomic(self.ReplayHeldCapture, self, profileId, capture)
+                    if removed == nil then break end
+                    if not removed then
+                        capture = capture + 1
+                    end
+                end
                 Jobs.Step()
             end
             -- Nothing can arrive between the last check and this.
             self.importing[profileId] = nil
-        end, announce, function()
+        end, finished, function()
             record.releasing = false
             release()
+            if released then
+                released()
+            end
         end)
     end
 

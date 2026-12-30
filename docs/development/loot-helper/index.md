@@ -84,23 +84,37 @@ Totals, attendance, gear state and BiS assignments are derived from those rows.
   and publishes the whole result in one step, then applies rows written
   meanwhile. Login finishes a recalculation that a reload interrupted.
 - While updating, the last published totals stay visible. No automatic BiS
-  outcome is decided and gear overrides are refused. Admin, relationship and role
-  rows apply at once, so a revocation takes effect before the replay does.
+  outcome is decided, and gear overrides and manual slot toggles are refused.
+  Admin, relationship and role rows apply at once, so a revocation takes effect
+  before the replay does. A rebuild ends with the canonical admin replay, so a
+  grant tied to a link that does not apply stays off.
+- Automatic BiS outcomes follow history order. A new award waits behind a pending
+  or running backfill, the backfill pauses while the view is updating, and it
+  never moves past an award it could not decide.
 - `JobLane.lua` runs jobs about 2 ms per frame (1 ms in combat). A job pauses
   only at `Step` points. Use `Jobs.Atomic` around changes other code can see.
   Never pause inside `pcall`, a sort comparator or a secure hook; Lua 5.1 cannot
   resume there.
-- Large catch-up batches merge in steps of 100 rows, each a complete merge. A
-  sender who loses authority stops the remaining steps. Until the last step the
-  view counts as updating (`Derivation.IsUpdating`), though no replay is owed.
+- Large catch-up batches merge admin and relationship rows first, then the rest
+  in steps of 100 rows, each a complete merge. A sender who loses authority stops
+  the remaining steps, and a snapshot header is then not applied. One snapshot of
+  a profile merges at a time. Until the last step the view counts as updating
+  (`Derivation.IsUpdating`), though no replay is owed.
 - A profile received for the first time is built apart and stored whole. Live
   rows are held until then, and RC awards and bonus rolls seen meanwhile are
-  saved in `heldCaptures`. Both are then applied a few per frame, in arrival
-  order.
+  saved in `heldCaptures`. Rows are applied first, then captures, a few per
+  frame. The join status is sent when that finishes.
+- A held capture is removed only once history holds it, or it can never be
+  recorded (filtered by the profile's settings, or invalid). Without the admin
+  grant or roster member it needs, it stays saved and is tried again after a data
+  change and at login. There is no cap on held captures. A capture recorded late
+  is numbered after rows written in the meantime.
+- Held live rows are capped at 2,000. Catch-up requests whatever is beyond that.
 
 The sync summaries, the scan for undecided awards and the Loot Logs list of a
 large history are built the same way. Until its integrity windows are ready a
-client sends none, and peers treat that as no window information.
+client sends none, and peers treat that as no window information. A summary pass
+overtaken by a history change publishes nothing.
 
 ## Persistence and restoration
 
