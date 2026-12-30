@@ -15,6 +15,7 @@ local Page = {
 }
 local GetEventTypeLabel
 local DisplayAuthor
+local PersistedAuthor
 
 -- ==================================================================
 -- Helpers
@@ -36,9 +37,15 @@ end
 local function GetUniqueAuthors(logs)
 	local authorsSet = {}
 	for _, log in ipairs(logs) do
-		local author = DisplayAuthor(log)
-		if type(author) == "string" and author ~= "" then
-			authorsSet[author] = true
+		-- A BiS outcome is shown under its writer or under its source award's
+		-- author, and that award is listed for its own row. Only a writer that
+		-- is not listed yet needs the lookup.
+		local persisted = PersistedAuthor(log)
+		if not (persisted and authorsSet[persisted]) then
+			local author = DisplayAuthor(log)
+			if type(author) == "string" and author ~= "" then
+				authorsSet[author] = true
+			end
 		end
 	end
 	
@@ -51,25 +58,27 @@ local function GetUniqueAuthors(logs)
 	return options
 end
 
-local function CollectLogMemberIds(data)
-	local membersSet = {}
+local function AddMemberId(membersSet, id)
+	if type(id) == "string" and id ~= "" then
+		membersSet[id] = true
+	end
+end
+
+-- Adds the members named by one log's data to membersSet (or a new set).
+local function CollectLogMemberIds(data, membersSet)
+	membersSet = membersSet or {}
 	if type(data) ~= "table" then
 		return membersSet
 	end
-	local function add(id)
-		if type(id) == "string" and id ~= "" then
-			membersSet[id] = true
-		end
-	end
-	add(data.member)
-	add(data.memberA)
-	add(data.memberB)
-	add(data.sourceMember)
-	add(data.awardMember)
-	add(data.viewMember)
+	AddMemberId(membersSet, data.member)
+	AddMemberId(membersSet, data.memberA)
+	AddMemberId(membersSet, data.memberB)
+	AddMemberId(membersSet, data.sourceMember)
+	AddMemberId(membersSet, data.awardMember)
+	AddMemberId(membersSet, data.viewMember)
 	if type(data.identityMembers) == "table" then
 		for _, id in ipairs(data.identityMembers) do
-			add(id)
+			AddMemberId(membersSet, id)
 		end
 	end
 	return membersSet
@@ -82,10 +91,7 @@ local function GetUniqueMembers(logs)
 	local membersSet = {}
 	for _, log in ipairs(logs) do
 		if type(log.GetEventData) == "function" then
-			local data = log:GetEventData()
-			for member in pairs(CollectLogMemberIds(data)) do
-				membersSet[member] = true
-			end
+			CollectLogMemberIds(log:GetEventData(), membersSet)
 		end
 	end
 	
@@ -262,7 +268,7 @@ local function LogMatchesEventTypeFilter(eventType, selected)
 	return eventType == selected
 end
 
-local function PersistedAuthor(log)
+function PersistedAuthor(log)
 	if type(log) == "table" and type(log.GetAuthor) == "function" then
 		return log:GetAuthor()
 	end
@@ -561,6 +567,28 @@ local function BuildLogRow(log, ctx)
 	}
 end
 
+local function TimestampOf(log)
+	return type(log.GetTimestamp) == "function" and log:GetTimestamp() or 0
+end
+
+-- Newest first. The profile keeps its history in timestamp order, so this is
+-- usually one pass and a reversal rather than a sort.
+local function SortNewestFirst(logs)
+	for i = 2, #logs do
+		if TimestampOf(logs[i - 1]) > TimestampOf(logs[i]) then
+			table.sort(logs, function(a, b)
+				return TimestampOf(a) > TimestampOf(b)
+			end)
+			return
+		end
+	end
+	local low, high = 1, #logs
+	while low < high do
+		logs[low], logs[high] = logs[high], logs[low]
+		low, high = low + 1, high - 1
+	end
+end
+
 -- ==================================================================
 -- Page Definition
 -- ==================================================================
@@ -628,12 +656,7 @@ function Page:Build(panel)
 			end
 		end
 		
-		-- Sort by timestamp (newest first)
-		table.sort(filtered, function(a, b)
-			local aTime = type(a.GetTimestamp) == "function" and a:GetTimestamp() or 0
-			local bTime = type(b.GetTimestamp) == "function" and b:GetTimestamp() or 0
-			return aTime > bTime
-		end)
+		SortNewestFirst(filtered)
 		
 		return filtered
 	end
@@ -652,16 +675,64 @@ function Page:Build(panel)
 		}, "|")
 	end
 
-	local function BuildLogRows()
-		local rows = {}
-		local ctx = NewRowBuildContext()
-		for _, log in ipairs(GetFilteredLogs()) do
-			local row = BuildLogRow(log, ctx)
-			if row then
-				table.insert(rows, row)
+	-- Everything the filtered list is made from. Every log write bumps the
+	-- revision, and a replay or a live append changes the projection the hidden
+	-- rows are read from.
+	local function FilterInputs()
+		local profile = SF:GetActiveProfile()
+		local logs = GetAllLogs()
+		local projection = profile and profile._identityProjection
+		local ordered = projection and projection.orderedLogs
+		return {
+			logs,
+			#logs,
+			profile and profile._lootLogRevision or 0,
+			projection or false,
+			ordered and #ordered or 0,
+			panel.__sfSelectedEventType or false,
+			panel.__sfSelectedAuthor or false,
+			panel.__sfSelectedMember or false,
+		}
+	end
+
+	-- Opening the page and resizing it refresh the table several times; the
+	-- filtered list is kept until one of its inputs changes.
+	local lastInputs, lastFiltered
+	local function FilteredLogsForTable()
+		local inputs = FilterInputs()
+		if lastInputs then
+			local same = true
+			for i = 1, #inputs do
+				if inputs[i] ~= lastInputs[i] then
+					same = false
+					break
+				end
+			end
+			if same then
+				return lastFiltered
 			end
 		end
-		return rows
+		lastFiltered = GetFilteredLogs()
+		-- Read again: filtering can rebuild a stale projection.
+		lastInputs = FilterInputs()
+		return lastFiltered
+	end
+
+	-- The history is filtered and ordered up front, and a row is formatted the
+	-- first time it scrolls into view, so a long history is not formatted to
+	-- show one screen of it.
+	local function GetRowSource()
+		local logs = FilteredLogsForTable()
+		local ctx = NewRowBuildContext()
+		local built = {}
+		return #logs, function(index)
+			local row = built[index]
+			if not row and logs[index] then
+				row = BuildLogRow(logs[index], ctx)
+				built[index] = row
+			end
+			return row
+		end
 	end
 
 	local def = {
@@ -771,9 +842,7 @@ function Page:Build(panel)
 						},
 						emptyText = "No logs found matching the selected filters.\n\nCreate a profile and perform actions to see logs here.",
 						getScrollContextKey = ScrollContextKey,
-						getRows = function()
-							return BuildLogRows()
-						end,
+						getRowSource = GetRowSource,
 					},
 				},
 			},

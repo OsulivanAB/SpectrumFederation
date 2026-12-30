@@ -496,17 +496,6 @@ local function _GetIntegrityWindowSize()
     return size
 end
 
-local function _FingerprintRollup(rows)
-    local checksum = 5381
-    table.sort(rows)
-    for _, row in ipairs(rows) do
-        for i = 1, #row do
-            checksum = (checksum * 33 + row:byte(i)) % 2147483647
-        end
-    end
-    return checksum
-end
-
 -- ========================================================================
 -- Identity + Counters (FOUNDATION)
 -- ========================================================================
@@ -684,7 +673,7 @@ function LootProfile:ComputeAuthorWindowSummary(windowSize)
     for author, authorBuckets in pairs(buckets) do
         local rows = {}
         for _, bucket in pairs(authorBuckets) do
-            bucket.checksum = _FingerprintRollup(bucket._rows)
+            bucket.checksum = SF.LootLog.RowsChecksum(bucket._rows)
             bucket._rows = nil
             rows[#rows + 1] = bucket
         end
@@ -2625,7 +2614,7 @@ function LootProfile:_AutomaticBisDisplayWinners()
 	end
 	local projection = self._identityProjection
 	local ordered = projection and projection.orderedLogs
-	if type(ordered) == "table" and #ordered == #logs then
+	if type(ordered) == "table" and #ordered + (tonumber(projection.unprojected) or 0) == #logs then
 		local winners = winnersOf(projection)
 		if winners then
 			return winners
@@ -2653,7 +2642,11 @@ function LootProfile:HiddenLootLogIds()
 	local logs = self._lootLogs or {}
 	local Identity = SF.LootHelperIdentity
 	local LootLog = SF.LootLog
-	local ordered = (Identity and Identity.OrderLogs and Identity.OrderLogs(logs)) or logs
+	-- Causal order only picks the winner when replay has none to offer.
+	local ordered = logs
+	if not useReplayWinners and Identity and Identity.OrderLogs then
+		ordered = Identity.OrderLogs(logs)
+	end
 	-- Index every RC source first. Outcome timestamps can sort ahead of the
 	-- history timestamp, and source consistency still has to see that RC row.
 	for i = 1, #logs do
@@ -3241,11 +3234,13 @@ function LootProfile:_OrderUnprocessedAutomaticBisAwardKeys(keys, startIndex)
     end
 end
 
--- Writes at most one batch per call. A larger backlog continues on a short
--- timer so session start does not walk and broadcast every historical award
--- on the UI thread. Without a timer the rest of the backlog still finishes
--- in this call, bounded by the key list.
+-- Writes at most one batch per call, and ends the batch early once it has used
+-- its time budget. A larger backlog continues on a short timer so session start
+-- does not walk and broadcast every historical award on the UI thread. Without
+-- a timer the rest of the backlog still finishes in this call, bounded by the
+-- key list.
 LootProfile.AUTO_BIS_BACKFILL_BATCH = 25
+LootProfile.AUTO_BIS_BACKFILL_BUDGET_MS = 8
 
 function LootProfile:_AutomaticBisBackfillCanYield()
     return C_Timer ~= nil and type(C_Timer.NewTimer) == "function"
@@ -3311,12 +3306,15 @@ function LootProfile:_PumpAutomaticBisBackfill()
         local keys = job.keys or {}
         local covered = job.covered or {}
         -- A yielded batch must see outcomes that arrived while this client waited.
-        -- One index pass per turn, not one full-log scan per award.
+        -- At most one index pass per turn, not one full-log scan per award, and
+        -- none when no log changed since the previous turn ended.
         if job.index > 1 then
-            local fresh = self:_IndexSourceConsistentBisOutcomes()
-            for awardKey, present in pairs(fresh) do
-                if present then
-                    covered[awardKey] = true
+            if job.revision == nil or job.revision ~= self._lootLogRevision then
+                local fresh = self:_IndexSourceConsistentBisOutcomes()
+                for awardKey, present in pairs(fresh) do
+                    if present then
+                        covered[awardKey] = true
+                    end
                 end
             end
             -- A delayed award is appended at the end. Order that tail once,
@@ -3334,7 +3332,15 @@ function LootProfile:_PumpAutomaticBisBackfill()
         end
         local processed = 0
         local bonusLogs = {}
+        local started = self:_AutomaticBisBackfillCanYield() and type(debugprofilestop) == "function"
+            and debugprofilestop() or nil
+        local budget = tonumber(self.AUTO_BIS_BACKFILL_BUDGET_MS) or 8
         while job.index <= #keys and processed < batch do
+            -- Every turn makes progress. A turn with legacy bonus rows keeps its
+            -- batch: they are merged once per turn, and each merge replays history.
+            if started and processed > 0 and #bonusLogs == 0 and debugprofilestop() - started >= budget then
+                break
+            end
             local awardKey = keys[job.index]
             job.index = job.index + 1
             processed = processed + 1
@@ -3364,6 +3370,7 @@ function LootProfile:_PumpAutomaticBisBackfill()
         if #bonusLogs > 0 then
             self:_InsertLegacyBonusRollLogs(bonusLogs)
         end
+        job.revision = self._lootLogRevision
         if job.index > #keys then
             self._autoBisBackfill = nil
             break
@@ -3518,21 +3525,29 @@ function LootProfile:ReconcileMissingAutomaticBisOutcomes()
     local types = SF.LootLogEventTypes or {}
     local logs = self._lootLogs or {}
     local covered = self:_IndexSourceConsistentBisOutcomes()
-    local Identity = SF.LootHelperIdentity
-    local ordered = (Identity and Identity.OrderLogs and Identity.OrderLogs(logs)) or logs
     local keys = {}
     local queued = {}
-    for i = 1, #ordered do
-        local log = ordered[i]
-        local eventType = log.GetEventType and log:GetEventType() or log._eventType
-        local data = log.GetEventData and log:GetEventData() or log._data
-        local awardKey = type(data) == "table" and data.awardKey or nil
-        local isLegacyBonus = eventType == types.RC_LOOT_COUNCIL and type(data) == "table" and data.responseId == "BONUS_ROLL"
-        if eventType == types.RC_LOOT_COUNCIL and type(awardKey) == "string" and not queued[awardKey]
-            and (isLegacyBonus or not covered[awardKey]) then
-            queued[awardKey] = true
-            keys[#keys + 1] = awardKey
+    local function collect(rows)
+        for i = 1, #rows do
+            local log = rows[i]
+            local eventType = log.GetEventType and log:GetEventType() or log._eventType
+            local data = log.GetEventData and log:GetEventData() or log._data
+            local awardKey = type(data) == "table" and data.awardKey or nil
+            local isLegacyBonus = eventType == types.RC_LOOT_COUNCIL and type(data) == "table" and data.responseId == "BONUS_ROLL"
+            if eventType == types.RC_LOOT_COUNCIL and type(awardKey) == "string" and not queued[awardKey]
+                and (isLegacyBonus or not covered[awardKey]) then
+                queued[awardKey] = true
+                keys[#keys + 1] = awardKey
+            end
         end
+    end
+    collect(logs)
+    -- Causal ordering walks the whole history. It only matters between two or
+    -- more awards, and usually there are none.
+    local Identity = SF.LootHelperIdentity
+    if #keys > 1 and Identity and Identity.OrderLogs then
+        keys, queued = {}, {}
+        collect(Identity.OrderLogs(logs))
     end
     return self:ReconcileInsertedRCAwards(keys, { silent = true, covered = covered })
 end
@@ -4302,6 +4317,7 @@ function LootProfile:_InsertLog(lootLog, opts)
     if type(self._causalDependents) == "table" and Identity and Identity.NoteLogCausalDependents then
         Identity.NoteLogCausalDependents(self, lootLog)
     end
+    self:_NoteUnprojectedLog(eventType)
 
     -- Fan-out is only valid for an in-order append. An out-of-order insert is
     -- sorted back into history, and Attendance floors at zero, so a live delta
@@ -4335,6 +4351,19 @@ function LootProfile:_InsertLog(lootLog, opts)
     end
 
     return true
+end
+
+-- A row replay never reads (a bonus roll, say) leaves the cached projection
+-- current. Count it, so it is not mistaken for a row the projection missed.
+function LootProfile:_NoteUnprojectedLog(eventType)
+    local projection = self._identityProjection
+    local Identity = SF.LootHelperIdentity
+    if type(projection) ~= "table" or not (Identity and Identity.RequiresProfileRebuild) then
+        return
+    end
+    if not Identity.AffectsProjection(eventType) and not Identity.RequiresProfileRebuild(eventType) then
+        projection.unprojected = (tonumber(projection.unprojected) or 0) + 1
+    end
 end
 
 -- True when this profile already recorded an admin grant or removal for memberId.
@@ -5469,6 +5498,7 @@ function LootProfile:MergeLogTables(logTables, opts)
 
                 local eventType = log.GetEventType and log:GetEventType() or log._eventType
                 local data = log.GetEventData and log:GetEventData() or log._data
+                self:_NoteUnprojectedLog(eventType)
                 if eventType == (SF.LootLogEventTypes and SF.LootLogEventTypes.RC_LOOT_COUNCIL)
                     and type(data) == "table"
                     and type(data.awardKey) == "string"

@@ -254,32 +254,36 @@ end, "database load and rebuild")
 local member = Watch(w:Peer("M5-Garona"))
 Join(Give(member, SNAPSHOT), a.id)
 
--- The data work behind the first open of Loot Logs. Widgets are not included.
+-- The data work behind the first open of Loot Logs, through the page's own
+-- definition: the filter lists and the rows on screen. Widgets are not included.
+-- A page without a row source formats every row, as before issue #515.
 do
+    local ROWS_ON_SCREEN = 22
     local env, msf = member.env, member.SF
     msf.SettingsUI = {
-        pagesById = {}, pages = {}, DefinitionRenderer = {},
+        pagesById = {}, pages = {},
+        DefinitionRenderer = { Build = function(_, panel, def) panel.def = def end },
         RegisterPage = function(self, page) self.pagesById[page.id] = page end,
     }
     local chunk = assert(loadfile("SpectrumFederation/modules/UI/Settings/Pages/LootLogs.lua"))
     setfenv(chunk, env)
     chunk("SpectrumFederation", msf)
-    local view = msf.LootLogsView
-    -- The page copies and sorts every log, then builds a row for each with a
-    -- per-build class color cache.
-    local function Rows()
-        local profile = msf:GetActiveProfile()
-        local logs = {}
-        for i, log in ipairs(profile:GetLootLogs()) do logs[i] = log end
-        table.sort(logs, function(x, y) return x:GetTimestamp() > y:GetTimestamp() end)
-        local ctx, out = { profile = profile, classColors = {} }, {}
-        for _, log in ipairs(logs) do
-            out[#out + 1] = view.BuildRow(log, ctx)
+    local panel = {}
+    msf.SettingsUI.pagesById.lootLogs:Build(panel)
+    local items = panel.def.sections[1].items
+    local controls, logTable = items[1].items, items[2]
+    local function Open()
+        controls[2].options() -- authors
+        controls[3].options() -- members
+        if logTable.getRowSource then
+            local count, rowAt = logTable.getRowSource()
+            for index = 1, math.min(count, ROWS_ON_SCREEN) do rowAt(index) end
+        else
+            logTable.getRows()
         end
-        return out
     end
-    Measure("first UI data", function() Unit(Rows) end, "Loot Logs sort and row data; no widgets or filter lists")
-    Measure("repeat UI data", function() Unit(Rows) end)
+    Measure("first UI data", function() Unit(Open) end, "Loot Logs filter lists and table rows; no widgets")
+    Measure("repeat UI data", function() Unit(Open) end)
 end
 
 Measure("publish (first)", function()

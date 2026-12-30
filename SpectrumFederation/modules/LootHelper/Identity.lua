@@ -1560,14 +1560,20 @@ end
 
 function Identity.AttributedMemberIds(logs)
     local found = {}
+    -- A history repeats the same few names thousands of times.
+    local normalized = {}
     for i = 1, #(logs or {}) do
         local data = GetLogData(logs[i])
         if type(data) == "table" then
             local candidates = { data.member, data.memberA, data.memberB, data.sourceMember, data.awardMember, data.viewMember }
             for j = 1, #candidates do
-                local id = NormalizeId(candidates[j])
-                if id then
-                    found[id] = true
+                local raw = candidates[j]
+                if raw == nil or not normalized[raw] then
+                    local id = NormalizeId(raw)
+                    if id then
+                        found[id] = true
+                        normalized[raw] = true
+                    end
                 end
             end
         end

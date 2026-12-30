@@ -428,6 +428,16 @@ local typeDropdown = controls[1]
 local authorDropdown = controls[2]
 local logTable = def.sections[1].items[2]
 
+-- Every row the page would show, built through the table's row source.
+local function allRows(tableDef)
+    local count, rowAt = tableDef.getRowSource()
+    local rows = {}
+    for index = 1, count do
+        rows[index] = rowAt(index)
+    end
+    return rows
+end
+
 local function authorNames()
     local names = {}
     for _, option in ipairs(authorDropdown.options()) do
@@ -436,7 +446,7 @@ local function authorNames()
     return names
 end
 
-local rows = logTable.getRows()
+local rows = allRows(logTable)
 assertEq(#findRows(rows, "Not BiS"), 0, "NOT_BIS is absent from the visible log")
 assertEq(#findRows(rows, "BiS assigned"), 1, "ASSIGNED stays visible")
 assertEq(#findRows(rows, "BiS overflow"), 1, "OVERFLOW stays visible")
@@ -480,7 +490,7 @@ assertEq(plain(findRows(rows, "Bonus Trinket")[1].changeType), "Bonus Roll", "bo
 assertEq(plain(findRows(rows, "Sszorak's Ferocity")[1].changeType), "RC Loot Council", "non-BiS RC award stays visible as RC Loot Council")
 
 typeDropdown.set("RC_LOOT_COUNCIL")
-local rcRows = logTable.getRows()
+local rcRows = allRows(logTable)
 assertEq(#findRows(rcRows, "BiS assigned"), 1, "RC filter includes ASSIGNED")
 assertEq(#findRows(rcRows, "BiS overflow"), 1, "RC filter includes OVERFLOW")
 assertEq(#findRows(rcRows, "BiS unresolved"), 1, "RC filter includes UNRESOLVED")
@@ -492,16 +502,16 @@ assertEq(#findRows(rcRows, "Points Increased"), 0, "RC filter excludes point cha
 
 typeDropdown.set("BIS_OUTCOME")
 assertEq(typeDropdown.get(), "RC_LOOT_COUNCIL", "a stale BiS Outcome filter displays as RC Loot Council")
-assertEq(#findRows(logTable.getRows(), "Bonus Trinket"), 0, "stale BiS Outcome filter does not include bonus rolls")
-assertEq(#findRows(logTable.getRows(), "BiS assigned"), 1, "stale BiS Outcome filter still includes visible outcomes")
+assertEq(#findRows(allRows(logTable), "Bonus Trinket"), 0, "stale BiS Outcome filter does not include bonus rolls")
+assertEq(#findRows(allRows(logTable), "BiS assigned"), 1, "stale BiS Outcome filter still includes visible outcomes")
 
 typeDropdown.set(nil)
 authorDropdown.set(AWARDER)
-local awarderRows = logTable.getRows()
+local awarderRows = allRows(logTable)
 assertEq(#findRows(awarderRows, "BiS assigned"), 1, "author filter includes the BiS row under the RC awarder")
 assertEq(#findRows(awarderRows, "Points Increased"), 0, "author filter excludes the Spectrum writer point change")
 authorDropdown.set(WRITER)
-local writerRows = logTable.getRows()
+local writerRows = allRows(logTable)
 assertEq(#findRows(writerRows, "BiS assigned"), 0, "author filter does not match the hidden persisted BiS writer")
 assertEq(#findRows(writerRows, "Points Increased"), 1, "author filter still matches the stored writer of other rows")
 

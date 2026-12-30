@@ -557,6 +557,16 @@ end
 
 local function textOfFirstCellMatches(rowsFrames, value) end
 
+-- Every row the page would show, built through the table's row source.
+local function allRows(tableDef)
+    local count, rowAt = tableDef.getRowSource()
+    local rows = {}
+    for index = 1, count do
+        rows[index] = rowAt(index)
+    end
+    return rows
+end
+
 -- Open the real page definition through the real AddLogTable control.
 local function openPage(profile)
     setActive(profile)
@@ -576,13 +586,13 @@ local function openPage(profile)
     local controls = def.sections[1].items[1].items
     local logTableDef = def.sections[1].items[2]
     local getRowsCalls = 0
-    local innerGetRows = logTableDef.getRows
+    local innerGetRowSource = logTableDef.getRowSource
     local opened = os.clock()
     local wrapped = {}
     for k, v in pairs(logTableDef) do wrapped[k] = v end
-    wrapped.getRows = function()
+    wrapped.getRowSource = function()
         getRowsCalls = getRowsCalls + 1
-        return innerGetRows()
+        return innerGetRowSource()
     end
     SF.SettingsUI.Controls:AddLogTable(section, wrapped)
     local row = findLogTableRow(section)
@@ -666,9 +676,9 @@ for _, size in ipairs({ 1000, 10000 }) do
     local openSeconds = os.clock() - opened0
     local row = ctx.row
 
-    -- Row equivalence for the full history through the page's own getRows.
+    -- Row equivalence for the full history through the page's own row source.
     resetLookup()
-    local pageRows = ctx.def.getRows()
+    local pageRows = allRows(ctx.def)
     local buildCalls, buildDistinct = lookup.calls, distinctCount()
     assertTrue(rowsEqual(pageRows, expectedAll), size .. ": page rows equal reference rows (all " .. size .. ")")
     assertTrue(buildCalls <= buildDistinct, size .. ": member lookups per build (" .. buildCalls .. ") are bounded by distinct names (" .. buildDistinct .. ")")
@@ -697,12 +707,12 @@ for _, size in ipairs({ 1000, 10000 }) do
     local expectedType = referenceRows(profile, stateFilters(ctx))
     assertEq(ctx.row.__sfLogTableGetVerticalScroll(), 0, size .. ": filter change resets scroll")
     checkWindow(ctx, profile, size .. " type filter", expectedType)
-    assertTrue(rowsEqual(ctx.def.getRows(), expectedType), size .. ": filtered page rows equal reference (" .. #expectedType .. ")")
+    assertTrue(rowsEqual(allRows(ctx.def), expectedType), size .. ": filtered page rows equal reference (" .. #expectedType .. ")")
 
     applyFilter(ctx, authorDropdown, "Ursully-Garona")
     local expectedAuthor = referenceRows(profile, stateFilters(ctx))
     checkWindow(ctx, profile, size .. " type+author filter", expectedAuthor)
-    assertTrue(rowsEqual(ctx.def.getRows(), expectedAuthor), size .. ": type+author rows equal reference (" .. #expectedAuthor .. ")")
+    assertTrue(rowsEqual(allRows(ctx.def), expectedAuthor), size .. ": type+author rows equal reference (" .. #expectedAuthor .. ")")
 
     -- Pick a member that actually appears in the type+author results.
     local pickedMember
@@ -715,7 +725,7 @@ for _, size in ipairs({ 1000, 10000 }) do
     applyFilter(ctx, memberDropdown, pickedMember)
     local expectedMember = referenceRows(profile, stateFilters(ctx))
     checkWindow(ctx, profile, size .. " type+author+member filter", expectedMember)
-    assertTrue(#expectedMember > 0 and rowsEqual(ctx.def.getRows(), expectedMember), size .. ": three-filter rows equal reference (" .. #expectedMember .. ")")
+    assertTrue(#expectedMember > 0 and rowsEqual(allRows(ctx.def), expectedMember), size .. ": three-filter rows equal reference (" .. #expectedMember .. ")")
 
     clearButton.onClick()
     checkWindow(ctx, profile, size .. " cleared", expectedAll)
@@ -792,18 +802,18 @@ do
     local expectedB = referenceRows(second, {})
     assertEq(ctx.row.__sfLogTableGetVerticalScroll(), 0, "profile change resets scroll")
     checkWindow(ctx, second, "profile B shown", expectedB)
-    assertTrue(rowsEqual(ctx.def.getRows(), expectedB), "profile B rows equal reference")
+    assertTrue(rowsEqual(allRows(ctx.def), expectedB), "profile B rows equal reference")
     setActive(first)
     ctx.row.__sfLogTableRefresh()
     checkWindow(ctx, first, "profile A restored", expectedA)
 
     -- A member's class change between builds is picked up (memo is per build, never retained).
     local member = first:GetMemberByID(memberNames[1])
-    local before = ctx.def.getRows()
+    local before = allRows(ctx.def)
     local colored = before[1]
     local original = member.class
     member.class = (original == "MAGE") and "ROGUE" or "MAGE"
-    local after = ctx.def.getRows()
+    local after = allRows(ctx.def)
     local changed = false
     for i = 1, #after do
         if after[i].member ~= before[i].member or after[i].author ~= before[i].author then changed = true break end
@@ -829,6 +839,69 @@ do
         ctx.row.__sfLogTableSetVerticalScroll(0)
     end
     assertEq(REGION_COUNT, before, "30 refresh/scroll cycles create no further regions")
+end
+
+-- Issue #515: rows are formatted as they come into view, and the filtered list
+-- is reused until something it was made from changes.
+do
+    newDb()
+    local profile = makeProfile("First open", 3000, 0)
+    local previousFormat = SF.FormatTimestampForUser
+    local formatted = 0
+    SF.FormatTimestampForUser = function(self, timestamp)
+        formatted = formatted + 1
+        return previousFormat and previousFormat(self, timestamp) or tostring(timestamp)
+    end
+    local hiddenScans = 0
+    local realHidden = SF.LootProfile.HiddenLootLogIds
+    profile.HiddenLootLogIds = function(...)
+        hiddenScans = hiddenScans + 1
+        return realHidden(...)
+    end
+
+    local ctx = openPage(profile)
+    local total = #profile:GetLootLogs()
+    assertTrue(formatted > 0 and formatted <= 3 * ctx.row.__sfLogTableRowCount(),
+        "opening formats the rows on screen, not the history (" .. formatted .. " of " .. total .. ")")
+    assertEq(hiddenScans, 1, "opening filters the history once")
+
+    hiddenScans, formatted = 0, 0
+    ctx.row.__sfLogTableRefresh()
+    ctx.scroll:SetSize(860, 26 * STRIDE)
+    ctx.scroll:SetSize(860, VIEWPORT_ROWS * STRIDE)
+    assertEq(hiddenScans, 0, "refreshing and resizing reuse the filtered list")
+
+    formatted = 0
+    ctx.row.__sfLogTableSetVerticalScroll(1500 * STRIDE)
+    assertTrue(formatted > 0 and formatted <= ctx.row.__sfLogTableRowCount(),
+        "scrolling formats only the rows that came into view (" .. formatted .. ")")
+    checkWindow(ctx, profile, "after scrolling", referenceRows(profile, {}))
+
+    local added = SF.LootLog.new(SF.LootLogEventTypes.POINT_CHANGE,
+        { member = memberNames[1], change = "INCREMENT" },
+        { profile = profile, author = authorNames[1], timestamp = 1800000000, counter = 90001,
+            skipPermission = true })
+    hiddenScans = 0
+    profile._lootLogs[#profile._lootLogs + 1] = added
+    profile:_NoteLootLogMutation()
+    ctx.row.__sfLogTableSetVerticalScroll(0)
+    ctx.row.__sfLogTableRefresh()
+    assertEq(hiddenScans, 1, "a new log is filtered again")
+    checkWindow(ctx, profile, "after a new log", referenceRows(profile, {}))
+
+    hiddenScans = 0
+    applyFilter(ctx, ctx.controls[1], "POINT_CHANGE")
+    assertEq(hiddenScans, 1, "a filter change is filtered again")
+    checkWindow(ctx, profile, "filtered", referenceRows(profile, stateFilters(ctx)))
+
+    -- The same list in any stored order is shown newest first.
+    profile._lootLogs[1], profile._lootLogs[#profile._lootLogs] = profile._lootLogs[#profile._lootLogs], profile._lootLogs[1]
+    profile:_NoteLootLogMutation()
+    applyFilter(ctx, ctx.controls[1], nil)
+    local rows = allRows(ctx.def)
+    local expected = referenceRows(profile, {})
+    assertTrue(rowsEqual(rows, expected), "a history out of timestamp order is still shown newest first")
+    SF.FormatTimestampForUser = previousFormat
 end
 
 io.stdout:write("\nLoot Logs open at synthetic sizes (member lookups per row build; frames; getRows per resize)\n")

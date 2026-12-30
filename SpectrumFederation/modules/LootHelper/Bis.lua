@@ -1121,8 +1121,27 @@ function Bis.ProjectComponent(state, memberIds, opts)
         return owner and componentSet[owner] == true
     end
 
+    -- With an index (one BuildMemberSlotMap pass), only this component's rows
+    -- are visited. The filters below apply either way, and everything built
+    -- from them is sorted afterwards, so visit order does not matter.
+    local awards, assignments = state.awards, state.assignments
+    local index = type(opts) == "table" and opts.index or nil
+    if index then
+        awards, assignments = {}, {}
+        for memberId in pairs(componentSet) do
+            local owned = index.awards[memberId]
+            for i = 1, owned and #owned or 0 do
+                awards[#awards + 1] = owned[i]
+            end
+            owned = index.assignments[memberId]
+            for i = 1, owned and #owned or 0 do
+                assignments[#assignments + 1] = owned[i]
+            end
+        end
+    end
+
     if not slotsOnly then
-        for _, award in pairs(state.awards) do
+        for _, award in pairs(awards) do
             if ownerInComponent(award.member) and not award.reversed then
                 pool[#pool + 1] = award
             end
@@ -1134,7 +1153,7 @@ function Bis.ProjectComponent(state, memberIds, opts)
 
     local grouped = {}
     local groupOrder = {}
-    for _, asg in pairs(state.assignments) do
+    for _, asg in pairs(assignments) do
         if asg.active and ownerInComponent(asg.awardOwner) then
             local include = true
             if asg.legacyOriginLogId then
@@ -2038,18 +2057,43 @@ function Bis.ApplyLog(state, log, ctx)
     end
 end
 
+-- Awards by member and assignments by award owner. Built for one slot map and
+-- thrown away, so it cannot go stale.
+local function IndexByMember(state)
+    local index = { awards = {}, assignments = {} }
+    local function add(bucket, key, value)
+        if key then
+            local list = bucket[key]
+            if not list then
+                list = {}
+                bucket[key] = list
+            end
+            list[#list + 1] = value
+        end
+    end
+    for _, award in pairs(state.awards) do
+        add(index.awards, award.member, award)
+    end
+    for _, asg in pairs(state.assignments) do
+        add(index.assignments, asg.awardOwner, asg)
+    end
+    return index
+end
+
 function Bis.BuildMemberSlotMap(state, identityOf)
     local slotsByMember = {}
     local poolByMember = {}
     local processed = {}
     identityOf = identityOf or {}
+    -- Without it, every identity rescans every award and assignment.
+    local options = { index = IndexByMember(state) }
     local function projectFor(memberId)
         local group = identityOf[memberId] or { memberId }
         local key = ScopeKey(group)
         if processed[key] then
             return processed[key]
         end
-        local view = Bis.ProjectComponent(state, group)
+        local view = Bis.ProjectComponent(state, group, options)
         processed[key] = view
         return view
     end

@@ -3797,8 +3797,11 @@ function Controls:AddLogTable(section, opts)
 		-- When virtualize is set, only a bounded pool of row frames is created and
 		-- rebound to the visible scroll window. Full-history access remains via scroll.
 		local virtualize = opts.virtualize and true or false
+		-- A virtualized table may supply getRowSource() -> count, rowAt(index)
+		-- in place of getRows, so only rows that come into view are built.
+		local getRowSource = virtualize and type(opts.getRowSource) == "function" and opts.getRowSource or nil
 		local stride = rowHeight + rowSpacing
-		local cachedDataRows = {}
+		local cachedCount, cachedRowAt = 0, nil
 		local cachedEnabled = true
 		local lastAvailableWidth = 0
 		-- Scroll identity for campaign/dataset/filter changes (#453).
@@ -4104,8 +4107,7 @@ function Controls:AddLogTable(section, opts)
 		end
 
 		local function RenderVirtualWindow(availableWidth)
-			local dataRows = cachedDataRows
-			local total = #dataRows
+			local total = cachedCount
 			local visibleHeight = math.max(1, (scroll:GetHeight() or 0) - 2)
 			local contentHeight = (total > 0) and (total * stride - rowSpacing) or 1
 			local scrollOffset = SyncScrollOffset(contentHeight, false)
@@ -4140,7 +4142,7 @@ function Controls:AddLogTable(section, opts)
 				dataRow:ClearAllPoints()
 				dataRow:SetPoint("TOPLEFT", content, "TOPLEFT", 0, -yOffset)
 				dataRow:SetPoint("TOPRIGHT", content, "TOPRIGHT", 0, -yOffset)
-				BindRow(dataRow, dataRows[dataIndex], cachedEnabled, availableWidth)
+				BindRow(dataRow, cachedRowAt(dataIndex), cachedEnabled, availableWidth)
 			end
 			for index = poolIndex + 1, #rows do
 				HideDataRow(rows[index])
@@ -4171,13 +4173,22 @@ function Controls:AddLogTable(section, opts)
 			row.__sfLogTableRefreshing = true
 			local ok, err = pcall(function()
 			local _, enabled = self:_ApplyRowState(row, section, opts, {scroll})
-			local dataRows = getRows() or {}
-			cachedDataRows = dataRows
+			local dataRows, total
+			if getRowSource then
+				total, cachedRowAt = getRowSource()
+				total = tonumber(total) or 0
+			else
+				dataRows = getRows() or {}
+				total = #dataRows
+				cachedRowAt = function(index)
+					return dataRows[index]
+				end
+			end
+			cachedCount = total
 			cachedEnabled = enabled and true or false
 
 			local contentHeight
 			if virtualize then
-				local total = #dataRows
 				contentHeight = (total > 0) and (total * stride - rowSpacing) or 1
 				content:SetHeight(math.max(1, contentHeight))
 			else
@@ -4200,7 +4211,7 @@ function Controls:AddLogTable(section, opts)
 			-- Campaign/dataset/filter identity changes reset scroll; shrinking
 			-- results only clamp. Unchanged-context refreshes keep the offset.
 			local ctxKey = ResolveScrollContextKey()
-			local forceReset = (#dataRows == 0)
+			local forceReset = (total == 0)
 			if ctxKey ~= nil then
 				if lastScrollContextKey ~= nil and ctxKey ~= lastScrollContextKey then
 					forceReset = true
@@ -4210,7 +4221,7 @@ function Controls:AddLogTable(section, opts)
 			SyncScrollOffset(contentHeight, forceReset)
 
 			emptyText:SetText(ResolveEmptyText())
-			emptyText:SetShown(#dataRows == 0)
+			emptyText:SetShown(total == 0)
 
 			local function ApplyScrollAndColumns()
 				local visibleHeight = math.max(1, (scroll:GetHeight() or 0) - 2)
