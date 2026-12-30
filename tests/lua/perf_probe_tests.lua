@@ -268,7 +268,7 @@ do
     local perFrame = Find(lines, "PERF addon time per frame")
     check(perFrame and perFrame:find("max=9.0") and perFrame:find("n=2 "),
         "addon time is summed per frame: " .. tostring(perFrame))
-    check(Find(lines, "PERF frame after page:slow:build: n=2 "), "the frame after a UI action is recorded")
+    equal(Find(lines, "PERF frame after"), nil, "a page built outside a click is not a response")
     check(Find(lines, "PERF worst 1: page:slow:build 9.0"), "the worst single units are listed")
     check(Find(lines, "PERF unit recv:other"), "an unknown message type does not make its own label")
     local named = false
@@ -278,6 +278,191 @@ do
         end
     end
     check(not named, "the report names no character")
+end
+
+-- A hook installed over a wrapper keeps that wrapper underneath ---------------
+
+do
+    local _, a = World()
+    LoadInto(a, PROBE)
+    local Probe = a.SF.PerfProbe
+    local clock = Clocked(a)
+    local page = { Build = function(_, ms) clock.ms = clock.ms + ms end }
+    a.SF.SettingsUI = { pagesById = { hooked = page } }
+    -- What hooksecurefunc does: replace the method with one that calls it.
+    local function Hook()
+        local under = page.Build
+        page.Build = function(...) under(...) end
+    end
+
+    for _ = 1, 2 do
+        Probe:Start()
+        Hook()
+        Probe:Stop()
+    end
+    page:Build(3)
+    Probe:Start()
+    page:Build(5)
+    local unit = Find(Probe:Report(), "PERF unit page:hooked:build")
+    check(unit and unit:find("n=1 ") and unit:find("total=5.0"),
+        "after restarting, a hooked call is counted once: " .. tostring(unit))
+    Probe:Stop()
+end
+
+-- The loot window is shown and hidden by more than the toggle -----------------
+
+do
+    local _, a = World()
+    a.SF.LootHelperWindow = a.SF.LootHelperWindow or {}
+    LoadInto(a, "SpectrumFederation/modules/UI/LootHelper/Controller.lua")
+    local window = a.SF.LootHelperWindow.Controller
+    -- Only the widgets are stubbed; showing, hiding and closing are production.
+    window.GetFrame = function() return {} end
+    window.ShouldBeVisible = function() return true end
+    window.IsWindowShown = function(self) return self.shown end
+    window._ApplyFrameVisibility = function(self, shown) self.shown = shown end
+    window.shown = true
+    LoadInto(a, PROBE)
+    local Probe = a.SF.PerfProbe
+    Clocked(a)
+    Probe:Start()
+    local sampler = Sampler(a)
+    local function Frame() sampler.scripts.OnUpdate(sampler, 0.016) end
+    Frame()
+
+    window:OnCloseClicked() -- the X button
+    Frame()
+    window:ShowWindow("Slash:/sf loot") -- /sf loot and the Settings button
+    Frame()
+    window:ToggleWindow()
+    Frame()
+    window:ToggleWindow()
+    Frame()
+
+    local lines = Probe:Report()
+    check(Find(lines, "PERF frame after ui:lootWindowHide: n=2 "), "every way of hiding the window is sampled")
+    check(Find(lines, "PERF frame after ui:lootWindowShow: n=2 "), "every way of showing it is sampled")
+    equal(Find(lines, "lootWindowToggle"), nil, "a toggle is not counted a second time")
+    Probe:Stop()
+end
+
+-- Settings navigation: first and repeat visits, and automatic refreshes ------
+
+do
+    local w, a = World()
+    local UI = "SpectrumFederation/modules/UI/Settings/"
+    local create = a.env.CreateFrame
+    a.env.CreateFrame = function(...)
+        local frame = create(...)
+        frame.SetAllPoints = frame.SetAllPoints or function() end
+        frame.Raise = frame.Raise or function() end
+        return frame
+    end
+    a.SF.SettingsUI = nil
+    LoadInto(a, UI .. "NavigationModel.lua")
+    LoadInto(a, UI .. "Registry.lua")
+    local refreshed = 0
+    for _, id in ipairs({ "lootHelper", "debugging" }) do
+        a.SF.SettingsUI:RegisterPage({
+            id = id, name = id,
+            Build = function() end,
+            Refresh = function() refreshed = refreshed + 1 end,
+        })
+    end
+    LoadInto(a, UI .. "StandaloneWindow.lua")
+    local window = a.SF.SettingsWindow
+    -- Only the chrome is stubbed; selection, panels and refreshes are production.
+    for _, name in ipairs({
+        "ApplyPreferredWindowMin", "UpdateContentChrome", "UpdateNavButtonStates",
+        "UpdateImpersonationBanner", "RefreshEnablementIfNeeded", "RestoreNormalFrameStrata",
+    }) do
+        window[name] = function() end
+    end
+    window.frame, window.contentHost = a.env.CreateFrame(), a.env.CreateFrame()
+    local first = a.SF.SettingsUI.pagesById.lootHelper.categoryId
+    local second = a.SF.SettingsUI.pagesById.debugging.categoryId
+
+    LoadInto(a, PROBE)
+    local Probe = a.SF.PerfProbe
+    Clocked(a)
+    Probe:Start()
+    local sampler = Sampler(a)
+    local function Frame() sampler.scripts.OnUpdate(sampler, 0.016) end
+    local function Samples()
+        local count = 0
+        for _, line in ipairs(Probe:Report()) do
+            count = count + (tonumber(line:match("^PERF frame after .-: n=(%d+) ")) or 0)
+        end
+        return count
+    end
+    Frame()
+
+    window:SelectCategory(first) -- the sidebar
+    Frame()
+    window:SelectCategory(second)
+    Frame()
+    window:SelectCategory(first)
+    Frame()
+    local lines = Probe:Report()
+    check(Find(lines, "PERF frame after ui:settingsSelectCategory lootHelper first: n=1 "),
+        "a first visit from the sidebar is sampled")
+    check(Find(lines, "PERF frame after ui:settingsSelectCategory lootHelper repeat: n=1 "),
+        "so is a repeat visit")
+    equal(Samples(), 3, "one sample for each click")
+
+    local before = refreshed
+    window:OnImpersonationChanged()
+    Frame()
+    window:RevalidateSelection()
+    window:RefreshCurrentPage()
+    Frame()
+    check(refreshed > before, "the pages did refresh")
+    equal(Samples(), 3, "an automatic refresh is not a response")
+    check(Find(Probe:Report(), "PERF unit page:lootHelper:refresh"), "but its cost is still measured")
+
+    window:Toggle()
+    Frame()
+    window:Toggle()
+    Frame()
+    window:ShowPage("debugging")
+    Frame()
+    window:SelectTab("debugging")
+    Frame()
+    lines = Probe:Report()
+    check(Find(lines, "PERF frame after ui:settingsToggle close: n=1 "), "closing is told apart")
+    check(Find(lines, "PERF frame after ui:settingsToggle lootHelper repeat: n=1 "), "from reopening")
+    check(Find(lines, "PERF frame after ui:settingsShowPage debugging repeat: n=1 "), "a link to a page is sampled")
+    check(Find(lines, "PERF frame after ui:settingsSelectTab debugging repeat: n=1 "), "and a tab click")
+    equal(Samples(), 7, "nested calls are not sampled twice")
+    Probe:Stop()
+    equal(#w.errors, 0, "no errors")
+end
+
+-- Clearing the figures during a pull ------------------------------------------
+
+do
+    local _, a = World()
+    LoadInto(a, PROBE)
+    local Probe = a.SF.PerfProbe
+    Clocked(a)
+    Probe:Start()
+    local sampler = Sampler(a)
+    local function Frame() sampler.scripts.OnUpdate(sampler, 0.016) end
+    sampler.scripts.OnEvent(sampler, "ENCOUNTER_START")
+    Probe:Command("reset")
+    Frame()
+    Frame()
+    check(Find(Probe:Report(), "PERF frame time %[encounter%]: n=2 "), "a reset keeps the pull that is running")
+    check(Find(Probe:Report(), "1 encounter%(s%)"), "and counts it")
+    sampler.scripts.OnEvent(sampler, "ENCOUNTER_END")
+    Probe:Stop()
+    sampler.scripts.OnEvent = nil
+    Probe:Start()
+    sampler = Sampler(a)
+    Frame()
+    Frame()
+    equal(Find(Probe:Report(), "frame time %[encounter%]"), nil, "a later start does not inherit it")
+    Probe:Stop()
 end
 
 -- The slash command ----------------------------------------------------------

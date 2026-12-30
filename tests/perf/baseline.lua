@@ -35,11 +35,14 @@ end
 -- Measurement ----------------------------------------------------------------
 
 local bucket
+local nesting = 0 -- a unit inside a unit is the same stretch of work
 
 local function Unit(fn, ...)
+    nesting = nesting + 1
     local started = os.clock()
     fn(...)
-    if bucket then bucket[#bucket + 1] = (os.clock() - started) * 1000 end
+    nesting = nesting - 1
+    if bucket and nesting == 0 then bucket[#bucket + 1] = (os.clock() - started) * 1000 end
 end
 
 local function Watch(peer)
@@ -56,6 +59,20 @@ local function Watch(peer)
         peer.Sync[name] = function(...) Unit(original, ...) end
     end
     return peer
+end
+
+-- Scenarios time a watched handler from outside as well. One delivery must
+-- still be one unit, or its time is counted twice.
+do
+    local none = function() end
+    local fake = Watch({
+        env = { C_Timer = { After = none, NewTimer = none, NewTicker = none } },
+        Sync = { OnControlMessage = none, OnBulkMessage = none },
+    })
+    bucket = {}
+    Unit(fake.Sync.OnBulkMessage, fake.Sync)
+    assert(#bucket == 1, "one delivery was recorded " .. #bucket .. " times")
+    bucket = nil
 end
 
 local function Quantile(sorted, q)

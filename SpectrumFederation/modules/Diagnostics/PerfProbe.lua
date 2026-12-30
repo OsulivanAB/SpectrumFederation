@@ -35,6 +35,8 @@ local missing = {}
 local depth = 0
 local frameAddonMs = 0
 local responseFor = nil
+local builtPage = false -- a settings page was built during the current action
+local session = nil -- shared by the wrappers of one Start, dead after Stop
 local sampler
 
 local function Clock()
@@ -123,31 +125,47 @@ local function Reset()
     depth, frameAddonMs, responseFor = 0, 0, nil
 end
 
-local function Finish(label, started, ui, ...)
+-- `respond` marks a user action, whose next frame is sampled: true to name the
+-- sample after the unit, or a function that names it from where the action led.
+local function Finish(own, label, started, respond, ...)
     local ms = Clock() - started
     if depth > 0 then depth = depth - 1 end
     -- A clock another addon reset can read backwards.
-    if Probe.active and ms >= 0 then
+    if own.on and ms >= 0 then
         Add(StatIn(data.units, label, UNIT_MARKS), ms)
         if depth == 0 then
             frameAddonMs = frameAddonMs + ms
             NoteWorst(label, ms)
-            if ui then responseFor = label end
+            if respond then
+                responseFor = type(respond) == "function" and respond(label) or label
+            end
         end
     end
     return ...
 end
 
-local function Wrap(label, original, ui)
+-- A hook installed over a wrapper keeps it alive after Stop. It checks its own
+-- session, not whether the probe is on, so a later Start cannot revive it.
+local function Wrap(own, target, original)
+    local label, respond = target.label, target.respond
     return function(...)
-        if not Probe.active or Probe.quiet then
+        if not own.on or Probe.quiet then
             return original(...)
         end
         local name = type(label) == "function" and label(...) or label
+        if respond and depth == 0 then builtPage = false end
+        if target.builds then builtPage = true end
         depth = depth + 1
         local started = Clock()
-        return Finish(name, started, ui, original(...))
+        return Finish(own, name, started, respond, original(...))
     end
+end
+
+-- A settings click: the page it led to, and whether that page had to be built.
+local function NavigationResponse(label)
+    local window = SF.SettingsWindow
+    if not (window.frame and window.frame:IsShown()) then return label .. " close" end
+    return string.format("%s %s %s", label, tostring(window.currentPageId), builtPage and "first" or "repeat")
 end
 
 local function MessageLabel(prefix, position)
@@ -161,11 +179,14 @@ local function MessageLabel(prefix, position)
     end
 end
 
--- { owner, function name, label, is a UI action }
+-- { owner, function name, label, user action response, builds a settings page }
 local function Targets()
     local list = {}
-    local function add(owner, ownerName, name, label, ui)
-        list[#list + 1] = { owner = owner, ownerName = ownerName, name = name, label = label, ui = ui }
+    local function add(owner, ownerName, name, label, respond, builds)
+        list[#list + 1] = {
+            owner = owner, ownerName = ownerName, name = name,
+            label = label, respond = respond, builds = builds,
+        }
     end
 
     add(SF, "SF", "InitializeLootHelperDatabase", "login:database")
@@ -195,13 +216,25 @@ local function Targets()
     end
 
     local settings = SF.SettingsWindow
-    add(settings, "SettingsWindow", "Toggle", "ui:settingsToggle", true)
-    add(settings, "SettingsWindow", "ShowPage", "ui:settingsShowPage", true)
+    -- The ways a player moves around the settings window. Refreshes the addon
+    -- runs on its own do not come through these.
+    local navigation = {
+        { "Toggle", "ui:settingsToggle" },
+        { "ShowPage", "ui:settingsShowPage" },
+        { "SelectCategory", "ui:settingsSelectCategory" },
+        { "SelectTab", "ui:settingsSelectTab" },
+        { "ActivateSearchEnter", "ui:settingsSearchEnter" },
+    }
+    for i = 1, #navigation do
+        add(settings, "SettingsWindow", navigation[i][1], navigation[i][2], NavigationResponse)
+    end
+    -- Every show and hide goes through these two, the toggle included.
     local window = SF.LootHelperWindow and SF.LootHelperWindow.Controller
-    add(window, "LootWindow", "ToggleWindow", "ui:lootWindowToggle", true)
+    add(window, "LootWindow", "ShowWindow", "ui:lootWindowShow", true)
+    add(window, "LootWindow", "HideWindow", "ui:lootWindowHide", true)
     add(window, "LootWindow", "RefreshRoster", "ui:lootWindowRefresh")
     for id, page in pairs(SF.SettingsUI and SF.SettingsUI.pagesById or {}) do
-        add(page, "page " .. id, "Build", "page:" .. id .. ":build", true)
+        add(page, "page " .. id, "Build", "page:" .. id .. ":build", nil, true)
         if page.Refresh then
             add(page, "page " .. id, "Refresh", "page:" .. id .. ":refresh")
         end
@@ -211,11 +244,12 @@ end
 
 local function Install()
     missing = {}
+    session = { on = true }
     for _, target in ipairs(Targets()) do
         local owner = target.owner
         local original = owner and owner[target.name]
         if type(original) == "function" then
-            local wrapper = Wrap(target.label, original, target.ui)
+            local wrapper = Wrap(session, target, original)
             installed[#installed + 1] = {
                 owner = owner, name = target.name, original = original, wrapper = wrapper,
                 -- A method found through a metatable is shadowed, then removed.
@@ -229,9 +263,10 @@ local function Install()
 end
 
 local function Uninstall()
+    if session then session.on = false end
     for i = #installed, 1, -1 do
         local entry = installed[i]
-        -- Leave a later replacement alone; the wrapper left under it is inert.
+        -- Leave a later replacement alone; the wrapper left under it is dead.
         if rawget(entry.owner, entry.name) == entry.wrapper then
             entry.owner[entry.name] = entry.own
         end
@@ -415,7 +450,10 @@ function Probe:Command(args)
         if not self:Stop() then Emit("PERF already off") end
     elseif args == "reset" then
         if data then
+            -- A pull that is running when the figures are cleared goes on.
+            local pull = self.active and data.encounter
             Reset()
+            if pull then data.encounter, data.encounters = true, 1 end
             data.endedAt = not self.active and data.startedAt or nil
         end
         Emit("PERF data cleared")

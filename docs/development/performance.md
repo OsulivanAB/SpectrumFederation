@@ -25,7 +25,7 @@ profile names, and prints nothing to chat.
 
 | Command | Does |
 | --- | --- |
-| `/sf perf start` | Clears earlier data and starts measuring |
+| `/sf perf start` | Clears earlier data and starts measuring. Does nothing while already on |
 | `/sf perf stop` | Stops and restores the original functions |
 | `/sf perf report` | Writes the report to the debug log and opens the Debugging page |
 | `/sf perf reset` | Clears the data |
@@ -47,14 +47,15 @@ log keeps 500 entries.
 
 ### Scenarios
 
-Run `/sf perf start` before each one and `/sf perf report` after it, so figures
-do not mix. Record the report and what you felt.
+For each one run `/sf perf start`, do it, then `/sf perf report` and
+`/sf perf stop`. Without the stop the next start does not clear the figures and
+the two scenarios mix. Record the report and what you felt.
 
 | Scenario | How | Read |
 | --- | --- | --- |
 | Login or reload | `/sf perf login`, then `/reload` | `login:database`, worst units |
-| First and second Loot Logs open | Open Settings, then Loot Logs, close, open again | `frame after ui:...`, `page:...:build` and `:refresh` |
-| Loot window | Toggle it open and closed several times | `ui:lootWindowToggle` |
+| First and repeat Loot Logs visit | Open Settings, click Loot Logs, click another category, click Loot Logs again | `frame after ui:settingsSelectCategory ... first` and `... repeat`, `page:...:build` and `:refresh` |
+| Loot window | Close it with X or the Settings button, reopen it with `/sf loot` or the button, several times | `ui:lootWindowHide`, `ui:lootWindowShow` |
 | Start a session | As coordinator, with the raid grouped | `sync:StartSession`, `sync:BuildProfileSnapshot`, `codec:encode` |
 | Joiner without the profile | A second client joins while you play | On the joiner: `recv:PROFILE_SNAPSHOT`, `codec:decode` |
 | Idle in raid, 5 minutes | Stand still, out of combat | `recv:SES_HEARTBEAT`, `sync:BroadcastSessionHeartbeat` |
@@ -80,7 +81,12 @@ Also note, for each run:
   itself the addon's: compare with `PERF worst` and with a run where the addon is
   disabled.
 - `PERF frame after ...` is the frame following a UI action, an approximation of
-  how long the click took to show.
+  how long the click took to show. Settings actions also name the page reached:
+  `first` when that click built it, `repeat` when it already existed, `close`
+  when the window closed. Refreshes the addon runs by itself are timed as units
+  but have no such line.
+- If an addon error is raised inside a measured call, the per-frame, worst and
+  frame-after figures can miss other calls in that frame. Repeat the scenario.
 - A minimized or background client is frame capped. Do not record from one.
 
 ## The synthetic baseline
@@ -107,6 +113,7 @@ a real count is available.
 
 Each line reports the units of one scenario: a direct call, a timer callback or a delivered addon message. `worst` is the longest
 single unit and is the figure that relates to a hitch. `total` is the CPU spent.
+A unit that runs inside another is counted once, as part of the outer one.
 
 Not included: `C_EncodingUtil` encoding and decoding, item data, widgets,
 consumables, the RC Loot Council child addon, the engine and garbage collection
@@ -115,8 +122,8 @@ behaviour of the client.
 ## Recorded baseline
 
 Synthetic, not Retail: CPU milliseconds in plain Lua 5.1 on a shared 4-core
-Linux container, one run per cell. `beta` is `e5a4eeae` (1.5.29), run with this
-harness. Frame times and input response need the Retail probe.
+Linux container, median of three runs per cell. `beta` is `e5a4eeae` (1.5.29),
+run with this harness. Frame times and input response need the Retail probe.
 
 Each cell is the **worst single unit (total)**.
 
@@ -124,41 +131,41 @@ Equal writer clocks:
 
 | Scenario | 500 rows | 4,000 rows | 17,000 rows | 21,000 rows |
 | --- | --- | --- | --- | --- |
-| login | 5.2 (5.2) | 33 (33) | 162 (162) | 195 (195) |
-| first UI data | 11 (11) | 71 (71) | 322 (322) | 425 (424) |
-| repeat UI data | 11 (11) | 76 (76) | 317 (317) | 425 (425) |
-| publish (first) | 0.8 (0.8) | 5.9 (5.9) | 32 (32) | 41 (42) |
-| publish (repeat) | 0.6 (1.6) | 5.2 (13) | 30 (76) | 37 (95) |
-| heartbeat (first) | 2.9 (4.3) | 22 (34) | 115 (185) | 147 (236) |
-| heartbeat (next 3) | 3.0 (9.5) | 22 (74) | 121 (387) | 142 (471) |
-| live awards x5 | 6.8 (74) | 32 (345) | 194 (2001) | 277 (2636) |
-| first-time import | 114 (228) | 835 (1671) | 3874 (7748) | 4724 (9448) |
-| import + live | 118 (337) | 848 (2503) | 3756 (11335) | 4864 (14707) |
-| catch-up into profile | 110 (221) | 812 (1624) | 3704 (7409) | 5098 (10197) |
-| BiS backfill | 101 (182) | 408 (860) | 2523 (4627) | 3289 (6027) |
+| login | 5.5 (5.5) | 34 (34) | 157 (157) | 205 (205) |
+| first UI data | 11 (11) | 80 (80) | 333 (333) | 412 (412) |
+| repeat UI data | 10 (10) | 75 (75) | 329 (329) | 400 (400) |
+| publish (first) | 0.8 (0.8) | 6.8 (6.8) | 34 (34) | 42 (42) |
+| publish (repeat) | 0.6 (1.8) | 5.7 (14) | 30 (77) | 37 (95) |
+| heartbeat (first) | 3.0 (4.6) | 23 (40) | 117 (186) | 148 (235) |
+| heartbeat (next 3) | 3.1 (9.9) | 23 (78) | 117 (384) | 149 (485) |
+| live awards x5 | 7.4 (79) | 35 (364) | 206 (2043) | 284 (2703) |
+| first-time import | 122 (122) | 870 (870) | 4006 (4006) | 4919 (4919) |
+| import + live | 122 (228) | 886 (1753) | 3869 (8160) | 4806 (9990) |
+| catch-up into profile | 118 (118) | 873 (874) | 3760 (3760) | 4805 (4805) |
+| BiS backfill | 107 (192) | 458 (962) | 2921 (5068) | 3258 (5922) |
 
 One writer's clock an hour ahead:
 
 | Scenario | 500 rows | 4,000 rows | 21,000 rows |
 | --- | --- | --- | --- |
-| login | 5.2 (5.2) | 33 (33) | 327 (326) |
-| first UI data | 11 (11) | 69 (69) | 433 (433) |
-| repeat UI data | 11 (11) | 71 (71) | 426 (426) |
-| publish (first) | 0.7 (0.7) | 5.5 (5.5) | 43 (43) |
-| publish (repeat) | 0.6 (1.5) | 4.8 (12) | 42 (115) |
-| heartbeat (first) | 3.2 (4.8) | 22 (34) | 229 (330) |
-| heartbeat (next 3) | 3.2 (10) | 23 (75) | 150 (502) |
-| live awards x5 | 86 (969) | 34 (351) | 294 (2794) |
-| first-time import | 119 (239) | 821 (1643) | 4974 (9948) |
-| import + live | 117 (338) | 800 (2431) | 5270 (16402) |
-| catch-up into profile | 114 (228) | 806 (1612) | 5219 (10439) |
-| BiS backfill | 1141 (1221) | 411 (876) | 3416 (6371) |
+| login | 5.4 (5.4) | 35 (35) | 202 (202) |
+| first UI data | 12 (12) | 75 (75) | 412 (412) |
+| repeat UI data | 11 (11) | 73 (73) | 403 (403) |
+| publish (first) | 0.8 (0.8) | 7.2 (7.2) | 43 (43) |
+| publish (repeat) | 0.6 (1.7) | 6.0 (15) | 39 (99) |
+| heartbeat (first) | 3.0 (4.7) | 23 (37) | 148 (242) |
+| heartbeat (next 3) | 3.0 (9.7) | 23 (76) | 152 (496) |
+| live awards x5 | 86 (1011) | 34 (357) | 361 (3803) |
+| first-time import | 123 (123) | 869 (869) | 5234 (5235) |
+| import + live | 121 (228) | 881 (1759) | 4890 (9960) |
+| catch-up into profile | 115 (115) | 875 (875) | 4751 (4751) |
+| BiS backfill | 1201 (1290) | 436 (928) | 3275 (5986) |
 
 Most single units grow with the stored history. A few cells depend heavily on
 clock skew at 500 rows (live awards, BiS backfill).
 
-Long units are noisy on a shared machine: repeats of the same work have differed
-by up to about 1.7 times. Repeat a measurement before reading a difference as
-real.
+Long units are noisy on a shared machine: single runs of the same cell have
+differed by up to 1.7 times. Repeat a measurement before reading a difference
+as real.
 
 No Retail measurements have been recorded yet.
