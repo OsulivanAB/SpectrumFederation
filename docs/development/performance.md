@@ -122,8 +122,9 @@ behaviour of the client.
 ## Recorded baseline
 
 Synthetic, not Retail: CPU milliseconds in plain Lua 5.1 on a shared 4-core
-Linux container, median of three runs per cell. `beta` is `e5a4eeae` (1.5.29),
-run with this harness. Frame times and input response need the Retail probe.
+Linux container. Each figure is the median of three runs. The code measured is
+that of `beta` at `e5a4eeae` (1.5.29): adding the probe did not change the paths
+the harness runs. Frame times and input response need the Retail probe.
 
 Each cell is the **worst single unit (total)**.
 
