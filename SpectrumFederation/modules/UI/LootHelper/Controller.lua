@@ -449,7 +449,7 @@ local function ViewStatusText(profile)
     local key, fallback
     if sessionProfileId and Sync.IsProfileImporting and Sync:IsProfileImporting(sessionProfileId) then
         key, fallback = "LOOT_PROFILE_RECEIVING", "Receiving profile"
-    elseif profile and SF.LootDerivation and SF.LootDerivation.IsStale(profile) then
+    elseif profile and SF.LootDerivation and SF.LootDerivation.IsUpdating(profile) then
         key, fallback = "LOOT_VIEW_UPDATING", "Updating"
     else
         return nil

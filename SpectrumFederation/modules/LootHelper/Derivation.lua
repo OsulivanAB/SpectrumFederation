@@ -23,6 +23,8 @@ Derivation.MAX_TAIL_ROWS = 50
 local Jobs = SF.LootJobs
 
 local runtime = setmetatable({}, { __mode = "k" })
+-- Profiles with a batch of rows part way through merging.
+local intake = setmetatable({}, { __mode = "k" })
 local publishListeners = {}
 
 local MemberId
@@ -81,6 +83,40 @@ end
 
 function Derivation.IsStale(profile)
     return type(profile) == "table" and profile._derivedStale == true
+end
+
+-- Function A batch merges over several frames. Until EndIntake the view lacks
+-- rows already received, so it is updating.
+function Derivation.BeginIntake(profile)
+    local record = intake[profile] or { count = 0, outcomes = {} }
+    record.count = record.count + 1
+    intake[profile] = record
+end
+
+function Derivation.EndIntake(profile)
+    local record = intake[profile]
+    if not record then
+        return
+    end
+    record.count = record.count - 1
+    if record.count > 0 then
+        return
+    end
+    intake[profile] = nil
+    local keys = {}
+    for key in pairs(record.outcomes) do
+        keys[#keys + 1] = key
+    end
+    if #keys > 0 then
+        table.sort(keys)
+        profile:WriteDeferredBisOutcomes(keys)
+    end
+end
+
+-- Function True while what is shown, or what would be decided from it, can lack
+-- history the client already has.
+function Derivation.IsUpdating(profile)
+    return Derivation.IsStale(profile) or (profile ~= nil and intake[profile] ~= nil)
 end
 
 -- The relationships and admin grants as of the latest rows, whether or not the
@@ -386,6 +422,11 @@ end
 -- Function Decide an award's automatic BiS result once the view is current.
 -- Permissions are checked again then.
 function Derivation.DeferOutcome(profile, awardKey)
+    local record = intake[profile]
+    if record then
+        record.outcomes[awardKey] = true
+        return
+    end
     local st = State(profile)
     if not st.outcomes then
         st.outcomes = {}

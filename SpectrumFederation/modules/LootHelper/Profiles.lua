@@ -1541,7 +1541,7 @@ function LootProfile:PlaceGearOverrideAward(memberId, slot, awardRef)
     if type(slot) ~= "string" or type(awardRef) ~= "table" then
         return false, "Select loot for an equipment slot."
     end
-    if SF.LootDerivation.IsStale(self) then
+    if SF.LootDerivation.IsUpdating(self) then
         return false, GearUpdatingText()
     end
     local result = self:GetIdentityProjection()
@@ -1601,7 +1601,7 @@ function LootProfile:SetOpportunityConsumedUnknown(memberId, slot, consumed)
     if not CurrentUserHasEffectiveLocalAdmin(self) then
         return false, "You must be an admin to change Gear Override."
     end
-    if SF.LootDerivation.IsStale(self) then
+    if SF.LootDerivation.IsUpdating(self) then
         return false, GearUpdatingText()
     end
     local member = self:getMemberByID(memberId)
@@ -2867,13 +2867,13 @@ function LootProfile:_AutomaticBisDisplayWinners()
 	local Derivation = SF.LootDerivation
 	local projection = self._identityProjection
 	if not projection then
-		return winnersOf(self:GetIdentityProjection()), Derivation.IsStale(self)
+		return winnersOf(self:GetIdentityProjection()), Derivation.IsUpdating(self)
 	end
 	if not self:IsIdentityViewCurrent() and not Derivation.IsStale(self) then
 		Derivation.MarkStale(self)
 		projection = self._identityProjection
 	end
-	return winnersOf(projection), Derivation.IsStale(self)
+	return winnersOf(projection), Derivation.IsUpdating(self)
 end
 
 function LootProfile:HiddenLootLogIds()
@@ -3136,7 +3136,7 @@ end
 function LootProfile:EvaluateRCBisConflict(opts)
     opts = type(opts) == "table" and opts or {}
     -- Occupancy from an unfinished view would decide from incomplete history.
-    if SF.LootDerivation.IsStale(self) then
+    if SF.LootDerivation.IsUpdating(self) then
         return nil, "updating"
     end
     local Bis = SF.LootHelperBis
@@ -3453,7 +3453,7 @@ function LootProfile:_MaybeWriteAutomaticBisOutcome(rcLog, opts)
     if not canonical then
         return false, "invalid_award"
     end
-    if SF.LootDerivation.IsStale(self) then
+    if SF.LootDerivation.IsUpdating(self) then
         SF.LootDerivation.DeferOutcome(self, canonical.awardKey)
         return false, "updating"
     end
@@ -4186,7 +4186,7 @@ function LootProfile:ApplyBisOverride(action, opts)
         and action ~= actions.REPLACE and action ~= actions.ASSOCIATE_LEGACY then
         return false, "Invalid Gear Override action."
     end
-    if SF.LootDerivation.IsStale(self) then
+    if SF.LootDerivation.IsUpdating(self) then
         return false, GearUpdatingText()
     end
     local eventType = SF.LootLogEventTypes.BIS_OVERRIDE

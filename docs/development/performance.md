@@ -68,8 +68,9 @@ the two scenarios mix. Record the report and what you felt.
 
 A large history is replayed, merged, imported, scanned for undecided awards and
 listed in Loot Logs over several frames, about 2 ms of each (1 ms in combat or an
-encounter). Until a recalculation publishes, the loot window title shows
-**Updating** and keeps the last complete totals. While a profile arrives for the
+encounter). Until a large merge finishes and a recalculation publishes, the loot
+window title shows **Updating**. Gear overrides are refused and no automatic BiS
+outcome is decided meanwhile. While a profile arrives for the
 first time it shows **Receiving profile**.
 
 `PERF background job worst slice` is the longest single frame's share of a job.

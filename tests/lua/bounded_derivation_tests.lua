@@ -396,6 +396,16 @@ do
         merges = merges + 1
         return originalMerge(...)
     end
+    local steps, marked = 0, 0
+    local held = b:Profile()
+    local mergeTables = held.MergeLogTables
+    held.MergeLogTables = function(self, ...)
+        if b.SF.LootJobs.InJob() then -- a step of a chunked merge
+            steps = steps + 1
+            if b.SF.LootDerivation.IsUpdating(self) then marked = marked + 1 end
+        end
+        return mergeTables(self, ...)
+    end
     a.Sync:BroadcastSessionHeartbeat()
     for i = 1, 600 do
         world:Run(1)
@@ -412,6 +422,9 @@ do
     end
     equal(missing, 0, "catch-up delivers every row")
     check(merges > 0, "catch-up merged a large batch in slices (" .. merges .. ")")
+    check(steps > 1 and marked == steps, "every step of a chunked merge is marked updating")
+    held.MergeLogTables = nil
+    equal(b.SF.LootDerivation.IsUpdating(held), false, "and the mark is gone afterwards")
     local ordered = true
     local rows = b:Profile()._lootLogs
     for i = 2, #rows do
@@ -516,6 +529,27 @@ do
     _, count = peer:OutcomeFor(key)
     equal(count, 1, "the outcome is written once the view is current")
     CheckMatchesReference(peer, "award during recalculation")
+    equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+end
+
+-- Part way through a chunked merge the view has not all received rows either.
+do
+    local world, peer, profile = Seeded()
+    peer.SF.LootDerivation.BeginIntake(profile)
+    local ok, err = profile:ApplyBisOverride(peer.SF.LootLogBisOverrideActions.CLEAR, {
+        member = MEMBERS[1], slot = "Back",
+    })
+    check(not ok and tostring(err):find("updating", 1, true) ~= nil,
+        "gear override is refused during a merge: " .. tostring(err))
+    local added, addErr, key = Award(world, peer, MEMBERS[3], 30005)
+    check(added, "an award during a merge is stored: " .. tostring(addErr))
+    local _, count = peer:OutcomeFor(key)
+    equal(count, 0, "no outcome is decided during a merge")
+    peer.SF.LootDerivation.EndIntake(profile)
+    Settle(world, peer)
+    _, count = peer:OutcomeFor(key)
+    equal(count, 1, "the outcome is written when the merge ends")
+    CheckMatchesReference(peer, "award during a merge")
     equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
 end
 

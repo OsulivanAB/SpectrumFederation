@@ -91,7 +91,8 @@ Totals, attendance, gear state and BiS assignments are derived from those rows.
   Never pause inside `pcall`, a sort comparator or a secure hook; Lua 5.1 cannot
   resume there.
 - Large catch-up batches merge in steps of 100 rows, each a complete merge. A
-  sender who loses authority stops the remaining steps.
+  sender who loses authority stops the remaining steps. Until the last step the
+  view counts as updating (`Derivation.IsUpdating`), though no replay is owed.
 - A profile received for the first time is built apart and stored whole. Live
   rows are held until then, and RC awards and bonus rolls seen meanwhile are
   saved in `heldCaptures`. Both are then applied a few per frame, in arrival

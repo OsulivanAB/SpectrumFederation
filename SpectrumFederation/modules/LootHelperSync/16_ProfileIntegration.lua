@@ -1930,16 +1930,25 @@ function Sync:MergeLogsInSlices(profileId, logTables, opts, stillValid, done)
         return true
     end
 
+    local function announce(reason)
+        if SF.LootHelperEvents and SF.LootHelperEvents.NotifyDataChanged then
+            SF.LootHelperEvents:NotifyDataChanged(reason, { profileId = profileId })
+        end
+    end
+
     local function finish(complete)
+        SF.LootJobs.CallOut(SF.LootDerivation.EndIntake, profile)
         if totals.inserted > 0 or totals.replaced > 0 then
             self:_AfterMergedRows(profile, totals.insertedRcAwardKeys)
-            if SF.LootHelperEvents and SF.LootHelperEvents.NotifyDataChanged then
-                SF.LootHelperEvents:NotifyDataChanged("SYNC:MERGE", { profileId = profileId })
-            end
         end
+        announce("SYNC:MERGE")
         done(totals.inserted > 0, totals, complete)
     end
 
+    -- Between steps the view holds only part of the batch: shown as updating,
+    -- and no BiS result or gear correction is decided from it.
+    SF.LootDerivation.BeginIntake(profile)
+    announce("SYNC:MERGING")
     Jobs.Post("merge:" .. profileId, merge, finish, function() finish(false) end)
 end
 
