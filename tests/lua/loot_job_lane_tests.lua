@@ -2222,6 +2222,79 @@ do
     NoErrors(w, "two captures")
 end
 
+-- A capture waits under the profile it will be written to, also one that is
+-- already installed, so a later change to that profile cannot pass it.
+do
+    local w, a, b, jobs = Raid()
+    local first = a.profileId
+    a:CreateProfile("Second", MEMBERS, { JOINER, CONTROL })
+    History(w, a, 8)
+    local second = a.profileId
+    b:ImportFrom(a)
+    b.profileId, a.profileId = first, first
+    local _, Remote = Capture(w, b, COORD)
+    StartJoin(w, a)
+    assert(jobs.HasJob("profile:" .. first), "importing")
+    -- Something already waiting makes the announcements queue.
+    w.now = w.now + 1
+    assert(a:Profile():getMemberByID(WINNER):IncrementPoints({ profile = a:Profile() }))
+    w:Run(2)
+    assert(a.Sync:EndSession("test", true))
+    w:Run(3)
+    a.profileId = second
+    assert(a.Sync:StartSession(second))
+    w:Run(3)
+    local history = b:History("1700000712-1", WINNER, 10984)
+    equal(Remote(H.Copy(history)), "held", "destination: held")
+
+    local frames = 0
+    while b.Sync.state.profileId ~= second or not b.Sync.state.active do
+        Frame(w, b)
+        frames = frames + 1
+        assert(frames < 100000, "destination: the new session is applied")
+    end
+    local key = Key(b, COORD, history)
+    equal(AwardRows(b, second)[key], nil, "destination: the capture is not written yet")
+    -- The session stops recording between the announcement and the write.
+    w.now = w.now + 1
+    assert(a:Profile():SetRCLootCouncilRecordAwards(false))
+    w:Run(2)
+    Drain(w, b)
+    w:Run(15)
+    Drain(w, b)
+    check(not b.SF.lootHelperDB.profiles[second]:GetRCLootCouncilIntegrationConfig().recordAwards,
+        "destination: the change arrived")
+    equal(AwardRows(b, second)[key], 1, "destination: the earlier award is recorded")
+    NoErrors(w, "destination")
+end
+
+-- Only an answer to a log request can be applied, so only that waits.
+do
+    local w, a, b, jobs = Raid()
+    StartJoin(w, a)
+    local state = b.Sync.state
+    local asked
+    for id, request in pairs(state.requests) do
+        if request.kind == "NEED_PROFILE" then asked = id end
+    end
+    check(asked, "log response: the profile was asked for")
+    local function Logs(requestId)
+        return { sessionId = state.sessionId, profileId = state.profileId, requestId = requestId,
+            author = a.id, fromCounter = 1, toCounter = 1, logs = {} }
+    end
+    check(not jobs.HasWaiting(), "log response: nothing is waiting yet")
+    b.Sync:OnBulkMessage(a.id, "AUTH_LOGS", Logs(asked), "WHISPER")
+    check(not jobs.HasWaiting(), "log response: one answering the profile request does not wait")
+    assert(b.Sync:RegisterRequest("log-request", "NEED_LOGS", a.id,
+        { sessionId = state.sessionId, profileId = state.profileId, author = a.id, fromCounter = 1, toCounter = 1 }))
+    b.Sync:OnBulkMessage(a.id, "AUTH_LOGS", Logs("log-request"), "WHISPER")
+    check(jobs.HasWaiting(), "log response: one answering a log request waits")
+    state.requests["log-request"] = nil
+    Drain(w, b)
+    check(b:Profile() ~= nil, "log response: the profile is imported")
+    NoErrors(w, "log response")
+end
+
 -- A capture is not written before what arrived ahead of it, even while earlier
 -- ones are still being written.
 do

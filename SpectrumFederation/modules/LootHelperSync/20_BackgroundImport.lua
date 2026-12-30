@@ -472,7 +472,9 @@ function Sync:HoldSessionCapture(key, write)
     end
     local capture = { key = key, profileId = profileId, store = store, write = write }
     captures[#captures + 1] = capture
-    jobs.Later(jobs.TailKey() or JobKey(profileId), function()
+    -- Filed under the profile it will be written to, so a later change to that
+    -- profile waits behind it. Its place in the lane is the same either way.
+    jobs.Later(JobKey(profileId), function()
         capture.due = true
         self:_WriteNextCapture(profileId)
     end)
@@ -542,7 +544,13 @@ function Sync:_MayWaitForProfile(sender, msgType, payload, authority)
             and true or false
     end
     if msgType == MSG.AUTH_LOGS then
-        return request ~= nil and type(payload.logs) == "table" and trusted and true or false
+        -- Only an answer to a log request can be applied; the handler rejects
+        -- the rest, so they must not take a place among what waits.
+        local kind = request and request.kind
+        return (kind == "NEED_LOGS" or kind == "LOG_REQ" or kind == "ADMIN_LOG_REQ")
+            and type(payload.logs) == "table" and type(payload.author) == "string" and payload.author ~= ""
+            and type(payload.fromCounter) == "number" and type(payload.toCounter) == "number"
+            and trusted and true or false
     end
     return false
 end
