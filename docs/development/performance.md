@@ -115,6 +115,59 @@ behaviour of the client.
 
 ## Recorded baseline
 
-SYNTHETIC_RESULTS
+Synthetic, not Retail: CPU milliseconds in plain Lua 5.1 on a shared 4-core
+Linux container, one run per cell. `beta` is `e5a4eeae` (1.5.29), run with this
+harness. Frame times and input response need the Retail probe.
+
+Each cell is the **worst single unit (total)**.
+
+Equal writer clocks:
+
+| Scenario | 500 rows | 4,000 rows | 17,000 rows | 21,000 rows |
+| --- | --- | --- | --- | --- |
+| login | 5.2 (5.2) | 33 (33) | 162 (162) | 195 (195) |
+| first UI data | 11 (11) | 71 (71) | 322 (322) | 425 (424) |
+| repeat UI data | 11 (11) | 76 (76) | 317 (317) | 425 (425) |
+| publish (first) | 0.8 (0.8) | 5.9 (5.9) | 32 (32) | 41 (42) |
+| publish (repeat) | 0.6 (1.6) | 5.2 (13) | 30 (76) | 37 (95) |
+| heartbeat (first) | 2.9 (4.3) | 22 (34) | 115 (185) | 147 (236) |
+| heartbeat (next 3) | 3.0 (9.5) | 22 (74) | 121 (387) | 142 (471) |
+| live awards x5 | 6.8 (74) | 32 (345) | 194 (2001) | 277 (2636) |
+| first-time import | 114 (228) | 835 (1671) | 3874 (7748) | 4724 (9448) |
+| import + live | 118 (337) | 848 (2503) | 3756 (11335) | 4864 (14707) |
+| catch-up into profile | 110 (221) | 812 (1624) | 3704 (7409) | 5098 (10197) |
+| BiS backfill | 101 (182) | 408 (860) | 2523 (4627) | 3289 (6027) |
+
+One writer's clock an hour ahead:
+
+| Scenario | 500 rows | 4,000 rows | 21,000 rows |
+| --- | --- | --- | --- |
+| login | 5.2 (5.2) | 33 (33) | 327 (326) |
+| first UI data | 11 (11) | 69 (69) | 433 (433) |
+| repeat UI data | 11 (11) | 71 (71) | 426 (426) |
+| publish (first) | 0.7 (0.7) | 5.5 (5.5) | 43 (43) |
+| publish (repeat) | 0.6 (1.5) | 4.8 (12) | 42 (115) |
+| heartbeat (first) | 3.2 (4.8) | 22 (34) | 229 (330) |
+| heartbeat (next 3) | 3.2 (10) | 23 (75) | 150 (502) |
+| live awards x5 | 86 (969) | 34 (351) | 294 (2794) |
+| first-time import | 119 (239) | 821 (1643) | 4974 (9948) |
+| import + live | 117 (338) | 800 (2431) | 5270 (16402) |
+| catch-up into profile | 114 (228) | 806 (1612) | 5219 (10439) |
+| BiS backfill | 1141 (1221) | 411 (876) | 3416 (6371) |
+
+Most single units grow with the stored history. A few cells depend heavily on
+clock skew at 500 rows (live awards, BiS backfill).
+
+With the import slicing of PR #513 (**worst / p95 unit (total)**, equal clocks).
+The other scenarios match `beta` within run-to-run noise:
+
+| Scenario | 500 rows | 4,000 rows | 17,000 rows | 21,000 rows |
+| --- | --- | --- | --- | --- |
+| first-time import | 2.8 / 2.2 (129) | 8.5 / 2.2 (956) | 42 / 2.2 (4309) | 53 / 2.2 (5368) |
+| import + live | 58 / 3.1 (244) | 491 / 2.2 (1774) | 2279 / 2.2 (8400) | 3025 / 2.2 (10418) |
+
+Run-to-run noise is large for long units. Three runs of catch-up at 21,000 skewed
+rows gave 4.7 to 7.8 s for one tree. Repeat a measurement before reading a
+difference below about 1.5 times as real.
 
 No Retail measurements have been recorded yet.
