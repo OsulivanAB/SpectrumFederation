@@ -361,4 +361,31 @@ do
     check(calls < 250, "a repeated name is normalized once (" .. calls .. " calls for 600 names)")
 end
 
+do
+    local _, a = World()
+    local Identity = a.SF.LootHelperIdentity
+    local rows = {
+        -- Valid: full names, a name without a realm, and repeats of both.
+        { _data = { member = WINNER, memberA = MEMBER, memberB = "Carol-Realm",
+            sourceMember = "Dave", awardMember = WINNER, viewMember = "Dave" } },
+        -- Invalid values are ignored; the valid name beside them is kept.
+        { _data = { member = 42, memberA = true, memberB = false,
+            sourceMember = {}, awardMember = "", viewMember = "Erin-Realm" } },
+        { _data = {} },
+        { _data = "not a table" },
+        {},
+    }
+    local expected = { WINNER, MEMBER, "Carol-Realm", a.SF.NameUtil.NormalizeNameRealm("Dave"), "Erin-Realm" }
+    table.sort(expected)
+
+    local ids = Identity.AttributedMemberIds(rows)
+    equal(table.concat(ids, ","), table.concat(expected, ","), "valid names, normalized, once each, in order")
+
+    local reversed = {}
+    for i = #rows, 1, -1 do reversed[#reversed + 1] = rows[i] end
+    equal(table.concat(Identity.AttributedMemberIds(reversed), ","), table.concat(expected, ","),
+        "the result does not depend on row order")
+    equal(#Identity.AttributedMemberIds(nil), 0, "no history gives no names")
+end
+
 finish()

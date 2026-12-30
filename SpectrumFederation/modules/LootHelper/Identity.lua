@@ -1568,7 +1568,9 @@ function Identity.AttributedMemberIds(logs)
             local candidates = { data.member, data.memberA, data.memberB, data.sourceMember, data.awardMember, data.viewMember }
             for j = 1, #candidates do
                 local raw = candidates[j]
-                if raw == nil or not normalized[raw] then
+                -- Member metadata can be any type; only a string is a name, and
+                -- only a string is used as a key.
+                if type(raw) == "string" and not normalized[raw] then
                     local id = NormalizeId(raw)
                     if id then
                         found[id] = true
