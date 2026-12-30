@@ -11,39 +11,18 @@ local Sync = SF.LootHelperSync
 -- @param payload table Decoded message payload
 -- @return nil
 function Sync:HandleSessionStart(sender, payload)
-    if type(payload) ~= "table" then return end
-    if type(payload.sessionId) ~= "string" then return end
-    if type(payload.profileId) ~= "string" then return end
-    if type(payload.coordinator) ~= "string" then return end
-    if type(payload.coordEpoch) ~= "number" then return end
-
     -- Anti-spoof: sender should match claimed coordinator for session announcements
-    if not self:_SamePlayer(sender, payload.coordinator) then
+    if not self:_AuthoritySenderOk(self.MSG.SES_START, sender, payload) then
         return
     end
     if self._RevokedRouteBlocksIncomingSession and self:_RevokedRouteBlocksIncomingSession(payload) then
         return
     end
 
-    local incomingEpoch = payload.coordEpoch
-    local incomingCoord = payload.coordinator
-
-    -- If we're already in a session:
-    -- - If sessionId differs, only accept strictly-newer epoch (or tie-breaker)
-    -- - If sessionId is the same, accept only if NOT older (prevents old coordinator from 'winning' later)
-    if self.state.active and self.state.sessionId then
-        local cmp = self:_CompareEpoch(incomingEpoch, incomingCoord)
-        if not cmp then return end
-
-        if payload.sessionId ~= self.state.sessionId then
-            if cmp ~= 1 then
-                return
-            end
-        else
-            if cmp == -1 then
-                return
-            end
-        end
+    -- A different session needs a strictly newer epoch (or tie-breaker); the
+    -- same session must not be older.
+    if not self:_AuthorityEpochOk(self.MSG.SES_START, sender, payload, self.state) then
+        return
     end
 
     -- Same-profile history that ends in removal rejects the new session id
@@ -198,24 +177,9 @@ end
 -- @param payload table Decoded message payload
 -- @return nil
 function Sync:HandleSessionEnd(sender, payload)
-    if type(payload) ~= "table" then return end
-    if type(payload.sessionId) ~= "string" or payload.sessionId == "" then return end
-
-    -- Only relevant if we are currently in that session
-    if not self.state.active or type(self.state.sessionId) ~= "string" then return end
-    if payload.sessionId ~= self.state.sessionId then return end
-
-    -- Require coordinator identity and anti-spoof
-    if type(payload.coordinator) ~= "string" or payload.coordinator == "" then return end
-    if not self:_SamePlayer(sender, payload.coordinator) then
-        return
-    end
-
-    -- Require epoch for gating
-    if type(payload.coordEpoch) ~= "number" then return end
-    if not self:IsControlMessageAllowed(payload, sender) then
-        return        
-    end
+    -- Require coordinator identity, anti-spoof, this session and its epoch
+    if not self:_AuthoritySenderOk(self.MSG.SES_END, sender, payload) then return end
+    if not self:_AuthorityEpochOk(self.MSG.SES_END, sender, payload, self.state) then return end
     if self._IgnoreRevokedCoordinatorControl
         and not (self._OwnerlessRevokedCoordinatorEnd and self:_OwnerlessRevokedCoordinatorEnd(sender, payload.coordinator))
         and self:_IgnoreRevokedCoordinatorControl(sender, payload.coordinator)
@@ -226,6 +190,12 @@ function Sync:HandleSessionEnd(sender, payload)
     local reason = payload.reason
 
     self:_ResetSessionState("remote_end:" .. tostring(reason or "unknown"))
+    -- Anything this coordinator sent for the session before ending it is stale.
+    self.state.ended = {
+        sessionId = payload.sessionId,
+        coordinator = payload.coordinator,
+        coordEpoch = payload.coordEpoch,
+    }
 
     if SF.PrintInfo then
         SF:PrintInfo(("Loot Helper session ended by coordinator (%s)."):format(tostring(reason or "no reason given")))
@@ -360,6 +330,11 @@ function Sync:RequestProfileSnapshot(reason, opts)
     if not self.state.sessionId then return false end
     if type(self.state.profileId) ~= "string" or self.state.profileId == "" then return false end
     opts = type(opts) == "table" and opts or {}
+
+    -- A snapshot is here and still being built.
+    if self.IsProfileImportPending and self:IsProfileImportPending(self.state.profileId) then
+        return true
+    end
 
     -- Lightweight dedupe: don't spam profile requests for same session
     if self.state._profileReqInFlight == self.state.sessionId then
@@ -680,6 +655,9 @@ function Sync:SendJoinStatus()
 
     local profile = self:FindLocalProfileById(profileId)
     if not profile then
+        -- The import sends this status again when it publishes the profile.
+        if self.IsProfileImportPending and self:IsProfileImportPending(profileId) then return end
+
         -- Bootstrap from helpers (preferred) or coordinator (fallback)
         self:RequestProfileSnapshot("join-status")
 

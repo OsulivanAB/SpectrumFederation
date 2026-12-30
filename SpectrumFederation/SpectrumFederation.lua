@@ -27,6 +27,11 @@ EventFrame:SetScript("OnEvent", function(self, event, ...)
             SF.Debug:Info("ADDON", "SpectrumFederation addon loaded")
         end
 
+        -- A developer asked to measure this login (/sf perf login).
+        if SF.PerfProbe then
+            SF.PerfProbe:StartIfRequested()
+        end
+
         -- Initialize Loot Helper Database
         if SF.InitializeLootHelperDatabase then
             SF:InitializeLootHelperDatabase()
@@ -101,6 +106,10 @@ EventFrame:SetScript("OnEvent", function(self, event, ...)
                     SF:PrintError("Unknown debug command. Use: on, off, show, clear")
                 end
             end, "Debug logging controls (on/off/show/clear)")
+
+            if SF.PerfProbe then
+                SF.PerfProbe:RegisterCommand()
+            end
         else
             if SF.Debug then SF.Debug:Warn("SLASH", "InitializeSlashCommands function not found") end
         end

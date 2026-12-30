@@ -920,6 +920,9 @@ L["TRADE_ASSISTANT_ERR_INSUFFICIENT"] = "SF Trade failed."
 L["TRADE_ASSISTANT_QUEUED"] = "SF Trade: Added %dx %s to the trade list."
 L["TRADE_ASSISTANT_SLASH_DESC"] = "Queue items to trade to raid members"
 
+-- Loot window while a new raid profile is still being imported
+L["LOOT_PROFILE_RECEIVING"] = "Receiving the raid's loot profile..."
+
 -- Resolve a locale key with an English fallback when the table is incomplete.
 function ns.LocaleText(key, default)
 	local value = L[key]

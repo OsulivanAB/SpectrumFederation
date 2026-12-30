@@ -35,6 +35,12 @@ local function HasActiveProfile()
     return db.activeProfileId ~= nil and db.profiles and db.profiles[db.activeProfileId] ~= nil
 end
 
+-- The window shows that it is coming; there is nothing to act on yet.
+local function IsReceivingSessionProfile()
+    local sync = SF.LootHelperSync
+    return sync and sync.IsReceivingSessionProfile and sync:IsReceivingSessionProfile() and true or false
+end
+
 local function IsSessionActive()
     return SF.LootHelperSync and SF.LootHelperSync.IsSessionActive and SF.LootHelperSync:IsSessionActive()
 end
@@ -64,8 +70,8 @@ function Controller:ShouldBeVisible()
         return false, "disabled"
     end
 
-    -- Rule 2: must have active profile
-    if not HasActiveProfile() then
+    -- Rule 2: must have an active profile, or the session's on its way
+    if not HasActiveProfile() and not IsReceivingSessionProfile() then
         return false, "no_active_profile"
     end
 
@@ -683,6 +689,10 @@ function Controller:_BindLootHelperEvents()
     if not E or not E.Register then return end
 
     E:Register("DATA_CHANGED", function(owner, eventName, reason, payload)
+        -- A first profile being received changes whether the window may show.
+        if type(reason) == "string" and reason:find("^SYNC:IMPORT_") then
+            owner:EvaluateVisibility(reason)
+        end
         owner:RequestRefresh("DATA_CHANGED:" .. tostring(reason))
         
         -- Also refresh equipment window if visible

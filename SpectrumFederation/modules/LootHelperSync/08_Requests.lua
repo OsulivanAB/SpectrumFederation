@@ -276,6 +276,8 @@ function Sync:_SendRequestAttempt(req)
     if self._EnforceGroupedSessionActive and not self:_EnforceGroupedSessionActive("RequestAttempt") then
         return
     end
+    -- The answer arrived and is still being imported; do not ask again.
+    if req.answerImporting then return end
     if self.UpdatePeersFromRoster then
         self:UpdatePeersFromRoster()
     end

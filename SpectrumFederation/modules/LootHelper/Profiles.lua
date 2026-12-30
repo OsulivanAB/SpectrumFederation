@@ -7,6 +7,19 @@ local addonName, SF = ...
 -- Loot Profile
 -- ============================================================================
 
+-- Long loops check lane.running so a background import can pause between items.
+-- Outside a job that costs one table read per item. JobLane.lua loads first.
+local lane = SF.LootJobs or {}
+
+local function SortRows(list, less)
+    -- Not tail calls: the caller stays on the stack for error traces.
+    if lane.running then
+        lane.Sort(list, less)
+    else
+        table.sort(list, less)
+    end
+end
+
 local LootProfile = {}
 LootProfile.__index = LootProfile
 
@@ -600,7 +613,7 @@ end
 
 function LootProfile:_RefreshLogPositionIndex()
     self._logPositionIndex = {}
-    for i, log in ipairs(self._lootLogs or {}) do
+    for i, log in ipairs(self._lootLogs or {}) do if lane.running then lane.Step() end
         local id = log.GetID and log:GetID() or log._id
         if type(id) == "string" and id ~= "" then
             self._logPositionIndex[id] = i
@@ -637,7 +650,7 @@ function LootProfile:ComputeAuthorWindowSummary(windowSize)
     end
 
     local buckets = {}
-    for _, log in ipairs(self._lootLogs or {}) do
+    for _, log in ipairs(self._lootLogs or {}) do if lane.running then lane.Step() end
         local author = log.GetAuthor and log:GetAuthor() or log._author
         local counter = log.GetCounter and log:GetCounter() or log._counter
         local id = log.GetID and log:GetID() or log._id
@@ -683,7 +696,7 @@ function LootProfile:ComputeAuthorWindowSummary(windowSize)
     local summary = {}
     for author, authorBuckets in pairs(buckets) do
         local rows = {}
-        for _, bucket in pairs(authorBuckets) do
+        for _, bucket in pairs(authorBuckets) do if lane.running then lane.Step() end
             bucket.checksum = _FingerprintRollup(bucket._rows)
             bucket._rows = nil
             rows[#rows + 1] = bucket
@@ -900,7 +913,7 @@ function LootProfile:RebuildLogIndex(opts)
         lineage = SF.LootHelperIdentity.BuildMainSwapLineage(self._lootLogs)
     end
     if lineage and #lineage > 0 and SF.LootLog and SF.LootLog.TryNormalizeMainSwapStaleFingerprint then
-        for _, log in ipairs(self._lootLogs or {}) do
+        for _, log in ipairs(self._lootLogs or {}) do if lane.running then lane.Step() end
             SF.LootLog.TryNormalizeMainSwapStaleFingerprint(log, lineage)
         end
     end
@@ -917,7 +930,7 @@ function LootProfile:RebuildLogIndex(opts)
             local skip = opts and opts.reuseVerifiedFingerprintScan
                 and self._orphanFingerprintScanSignature == signature
             if not skip then
-                for _, log in ipairs(self._lootLogs or {}) do
+                for _, log in ipairs(self._lootLogs or {}) do if lane.running then lane.Step() end
                     SF.LootLog.TryNormalizeOrphanRewriteStaleFingerprint(log, candidates)
                 end
                 self._orphanFingerprintScanSignature = signature
@@ -927,7 +940,7 @@ function LootProfile:RebuildLogIndex(opts)
         end
     end
 
-    for i, log in ipairs(self._lootLogs or {}) do
+    for i, log in ipairs(self._lootLogs or {}) do if lane.running then lane.Step() end
         local id = log.GetID and log:GetID() or log._id
         if type(id) == "string" and id ~= "" then
             self._logIndex[id] = true
@@ -2993,14 +3006,14 @@ function LootProfile:_InsertLegacyBonusRollLogs(logs)
         return 0
     end
     if #logs == 1 then
-        local inserted = self:AddLootLog(logs[1], { skipPermission = true, skipBroadcast = true })
+        local inserted = self:_Unhooked("AddLootLog")(self, logs[1], { skipPermission = true, skipBroadcast = true })
         return inserted and 1 or 0
     end
     -- Historical bonus ids sort before the RC rows they replace. One merge
     -- sorts and reindexes once instead of once per row.
     local tables = {}
     local seen = {}
-    for i = 1, #logs do
+    for i = 1, #logs do if lane.running then lane.Step() end
         local row = logs[i]
         local id = row and row.GetID and row:GetID() or nil
         if row and row.ToTable and type(id) == "string" and not seen[id] then
@@ -3012,10 +3025,10 @@ function LootProfile:_InsertLegacyBonusRollLogs(logs)
         return 0
     end
     if #tables == 1 then
-        local inserted = self:AddLootLog(logs[1], { skipPermission = true, skipBroadcast = true })
+        local inserted = self:_Unhooked("AddLootLog")(self, logs[1], { skipPermission = true, skipBroadcast = true })
         return inserted and 1 or 0
     end
-    local inserted = self:MergeLogTables(tables)
+    local inserted = self:_Unhooked("MergeLogTables")(self, tables)
     if type(inserted) ~= "number" then
         return 0
     end
@@ -3076,7 +3089,7 @@ function LootProfile:NormalizePersistedLegacyBonusRolls()
     local types = SF.LootLogEventTypes or {}
     local logs = self._lootLogs or {}
     local rcLogs = {}
-    for i = 1, #logs do
+    for i = 1, #logs do if lane.running then lane.Step() end
         local log = logs[i]
         local eventType = log.GetEventType and log:GetEventType() or log._eventType
         local data = log.GetEventData and log:GetEventData() or log._data
@@ -4311,7 +4324,7 @@ function LootProfile:_InsertLog(lootLog, opts)
         self._logPositionIndex = self._logPositionIndex or {}
         self._logPositionIndex[id] = #self._lootLogs
     else
-        table.sort(self._lootLogs, function(a, b)
+        SortRows(self._lootLogs, function(a, b)
             return self:_CompareLogs(a, b)
         end)
         self:_RefreshLogPositionIndex()
@@ -5020,7 +5033,7 @@ function LootProfile.ValidateSnapshot(snapshot)
     if not ok then return false, ("Invalid meta in snapshot: %s"):format(err) end
 
     if type(snapshot.adminUsers) ~= "table" then return false, "Invalid or missing adminUsers" end
-    for i, admin in ipairs(snapshot.adminUsers) do
+    for i, admin in ipairs(snapshot.adminUsers) do if lane.running then lane.Step() end
         if type(admin) ~= "string" or admin == "" then
             return false, ("snapshot.adminUsers[%d] is invalid"):format(i)
         end
@@ -5193,7 +5206,7 @@ function LootProfile:ImportSnapshot(snapshot, opts)
     -- Import members (if provided in snapshot)
     if type(snapshot.members) == "table" then
         self._members = {}
-        for _, memberData in ipairs(snapshot.members) do
+        for _, memberData in ipairs(snapshot.members) do if lane.running then lane.Step() end
             if type(memberData) == "table" then
                 local m = nil
                 if SF.Member and type(SF.Member.FromTable) == "function" then
@@ -5212,7 +5225,7 @@ function LootProfile:ImportSnapshot(snapshot, opts)
 
 	self._raidCheckEquipmentSnapshots = {}
 	if type(snapshot.equipmentSnapshots) == "table" then
-		for memberId, equipmentSnapshot in pairs(snapshot.equipmentSnapshots) do
+		for memberId, equipmentSnapshot in pairs(snapshot.equipmentSnapshots) do if lane.running then lane.Step() end
 			local snapshotCopy = CopyRaidCheckEquipmentSnapshot(equipmentSnapshot)
 			if type(memberId) == "string" and memberId ~= "" and snapshotCopy then
 				snapshotCopy.preparedSlotsByConfig = {}
@@ -5373,7 +5386,7 @@ function LootProfile:ImportSnapshot(snapshot, opts)
 		opts = CopyTableShallow(opts)
 		opts.allowMainSwapFingerprintNormalize = true
 	end
-	local inserted = self:MergeLogTables(snapshot.lootLogs, opts)
+	local inserted = self:_Unhooked("MergeLogTables")(self, snapshot.lootLogs, opts)
 	if self.NormalizePersistedLegacyBonusRolls then
 		self:NormalizePersistedLegacyBonusRolls()
 	end
@@ -5397,10 +5410,10 @@ function LootProfile:MergeLogTables(logTables, opts)
     end
     if opts.allowMainSwapFingerprintNormalize and SF.LootHelperIdentity then
         local lineageSource = {}
-        for _, log in ipairs(self._lootLogs or {}) do
+        for _, log in ipairs(self._lootLogs or {}) do if lane.running then lane.Step() end
             lineageSource[#lineageSource + 1] = log
         end
-        for _, t in ipairs(logTables) do
+        for _, t in ipairs(logTables) do if lane.running then lane.Step() end
             lineageSource[#lineageSource + 1] = t
         end
         if SF.LootHelperIdentity.BuildMainSwapLineage
@@ -5436,7 +5449,7 @@ function LootProfile:MergeLogTables(logTables, opts)
     -- index so the next in-order fan-out rebuilds it once from the result.
     self._causalDependents = nil
 
-    for _, t in ipairs(logTables) do
+    for _, t in ipairs(logTables) do if lane.running then lane.Step() end
         local log, err = SF.LootLog.FromTable(t, opts)
         if log then
             local id = log:GetID()
@@ -5509,7 +5522,7 @@ function LootProfile:MergeLogTables(logTables, opts)
     end
 
     if dirtySort then
-        table.sort(self._lootLogs, function(a, b) return self:_CompareLogs(a, b) end)
+        SortRows(self._lootLogs, function(a, b) return self:_CompareLogs(a, b) end)
         self:_RefreshLogPositionIndex()
         self:_MarkIntegritySummaryDirty()
         self:_NoteLootLogMutation()
@@ -5583,6 +5596,23 @@ end
 -- ========================================================================
 -- Export to Namespace
 -- ========================================================================
+-- Events.lua and Impersonation.lua wrap these with hooksecurefunc later. That
+-- wrapper is a C frame a background import cannot pause through, so a job calls
+-- the originals and reports the change itself when it publishes.
+LootProfile._originals = {
+    AddLootLog = LootProfile.AddLootLog,
+    ImportSnapshot = LootProfile.ImportSnapshot,
+    MergeLogTables = LootProfile.MergeLogTables,
+}
+
+function LootProfile:_Unhooked(name)
+    local jobs = SF.LootJobs
+    if jobs and jobs.InJob() then
+        return LootProfile._originals[name]
+    end
+    return self[name]
+end
+
 SF.LootProfile = LootProfile
 SF.LootModes = {
 	POINT_BASED = LOOT_MODE_POINT_BASED,

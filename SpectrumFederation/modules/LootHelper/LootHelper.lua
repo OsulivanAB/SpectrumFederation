@@ -357,10 +357,17 @@ function SF:TableSize(t)
     return count
 end
 
+-- Count a selection the player made, so work that finishes later can tell
+-- that the choice changed. Kept in memory only.
+function SF:NoteProfileSelection()
+    self.profileSelectionSerial = (self.profileSelectionSerial or 0) + 1
+end
+
 -- Set the active loot profile by profileId (canonical method)
 -- @param profileId (string) - Stable ID of the profile to set as active
+-- @param automatic (boolean|nil) - true when sync selects it, not the player
 -- @return (boolean) - true if set successfully, false otherwise
-function SF:SetActiveProfileById(profileId)
+function SF:SetActiveProfileById(profileId, automatic)
     if type(profileId) ~= "string" or profileId == "" then
         if SF.Debug then
             SF.Debug:Warn("DATABASE", "SetActiveProfileById called with invalid profileId: %s", tostring(profileId))
@@ -396,6 +403,9 @@ function SF:SetActiveProfileById(profileId)
     -- TODO: We should probably update code to only use one or the other
     SF.lootHelperDB.activeProfileId = profileId
     SF.lootHelperDB.activeProfile = profile
+    if not automatic then
+        SF:NoteProfileSelection()
+    end
 
     if SF.Debug then
         SF.Debug:Info("DATABASE", "Set loot profile '%s' (ID: %s) as active", 
@@ -422,6 +432,7 @@ function SF:ClearActiveProfile()
     -- Clear both fields
     SF.lootHelperDB.activeProfileId = nil
     SF.lootHelperDB.activeProfile = nil
+    SF:NoteProfileSelection()
 
     if SF.ConsumablesRuntime and SF.ConsumablesRuntime.OnProfileChanged then
         SF.ConsumablesRuntime:OnProfileChanged(nil)

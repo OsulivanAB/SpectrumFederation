@@ -2,6 +2,20 @@ local addonName, SF = ...
 SF.LootHelperSync = SF.LootHelperSync or {}
 local Sync = SF.LootHelperSync
 
+-- Long loops check lane.running so a background import can pause between items.
+-- Outside a job that costs one table read per item. JobLane.lua loads first.
+local lane = SF.LootJobs or {}
+
+local function SortRows(list, less)
+    -- Not tail calls: the caller stays on the stack for error traces.
+    if lane.running then
+        lane.Sort(list, less)
+    else
+        table.sort(list, less)
+    end
+end
+
+
 local function _NormalizeMemberId(id)
     if type(id) ~= "string" or id == "" then return nil end
     if SF.NameUtil and SF.NameUtil.NormalizeNameRealm then
@@ -1933,6 +1947,19 @@ function Sync:RebuildProfile(profileId, reason)
 		return false, "profile not found"
 	end
 
+    self:_RebuildProfileData(profile, reason)
+    self:_AfterProfileRebuild(profileId, reason)
+    return true, nil
+end
+
+-- Function Recompute a profile's derived state from its own logs. Touches only
+-- the profile, so it can run on one that is not stored yet.
+-- @param profile table
+-- @param reason string|nil
+-- @return nil
+function Sync:_RebuildProfileData(profile, reason)
+    local profileId = profile.GetProfileId and profile:GetProfileId() or profile._profileId
+
 	if profile._EnsureRaidCheckConfig then
 		profile:_EnsureRaidCheckConfig()
 	end
@@ -1954,7 +1981,7 @@ function Sync:RebuildProfile(profileId, reason)
 
     -- 1) Ensure deterministic log order (MergeLogTables already sorts, but safe to re-sort)
     if type(profile._lootLogs) == "table" and type(profile._CompareLogs) == "function" then
-        table.sort(profile._lootLogs, function(a, b)
+        SortRows(profile._lootLogs, function(a, b)
             return profile:_CompareLogs(a, b)
         end)
     end
@@ -2022,7 +2049,7 @@ function Sync:RebuildProfile(profileId, reason)
         return existingMembers[norm]
     end
 
-    for _, log in ipairs(logs) do
+    for _, log in ipairs(logs) do if lane.running then lane.Step() end
         local eventType = (log.GetEventType and log:GetEventType()) or log._eventType
         local data = (log.GetEventData and log:GetEventData()) or log._data
 
@@ -2158,13 +2185,21 @@ function Sync:RebuildProfile(profileId, reason)
             tostring(profileId), rebuildReason, #profile._members, #profile._adminUsers, createdMembers,
             summary.count, summary.sum, summary.checksum)
     end
+end
+
+-- Function Publish a rebuilt, stored profile to the UI and the session.
+-- @param profileId string
+-- @param reason string|nil
+-- @return nil
+function Sync:_AfterProfileRebuild(profileId, reason)
+    local rebuildReason = tostring(reason or "unknown")
 
     -- 4) If profile is active, refresh cached/UI state (if your core uses this)
     if SF and SF.lootHelperDB and SF.lootHelperDB.activeProfileId == profileId
         and type(SF.SetActiveProfileById) == "function"
     then
         pcall(function()
-            SF:SetActiveProfileById(profileId)
+            SF:SetActiveProfileById(profileId, true)
         end)
     end
 
@@ -2184,8 +2219,6 @@ function Sync:RebuildProfile(profileId, reason)
     if self.ReconcileSessionAuthorization then
         self:ReconcileSessionAuthorization(profileId, "rebuild:" .. rebuildReason)
     end
-
-    return true, nil
 end
 
 function Sync:_SortedAdminStatusNames()

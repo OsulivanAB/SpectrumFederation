@@ -895,6 +895,16 @@ end
 -- @param reason string|nil Human-readable reason for reset.
 -- @return nil
 function Sync:_ResetSessionState(reason)
+    -- Local ends, leaves and restarts apply what was accepted first. Messages
+    -- from others that change the session wait in the same queue instead.
+    if SF.LootJobs then
+        SF.LootJobs.FinishWaiting()
+        -- A local end or leave replaces changes from others still queued.
+        if self._DiscardQueuedAuthority and not SF.LootJobs.IsReplaying() then
+            self:_DiscardQueuedAuthority()
+        end
+    end
+
     local earlyPrep = SF.RaidEquipment and SF.RaidEquipment.EarlyPreparation
     if earlyPrep and earlyPrep.OnSessionReset then
         earlyPrep:OnSessionReset(reason)
@@ -1059,6 +1069,10 @@ function Sync:_ResetSessionState(reason)
     end
 
     self:_ClearPersistedSessionState(reason or "ResetSessionState")
+    -- A profile still being received is no longer the session's.
+    if self._profileImports and next(self._profileImports) then
+        self:_NotifyImportState()
+    end
 end
 
 -- Function End the active session (optional broadcast).

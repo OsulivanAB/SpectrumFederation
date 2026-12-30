@@ -73,12 +73,12 @@ Every mode ends with the delivery and validation rules in
 
 ## Design stance
 
-Priorities, in order: (1) player-facing correctness and crash/freeze
-prevention; (2) authoritative state, authorization/trust, sync,
-persistence, compatibility, and installed-user data; (3) runtime
-performance and bounded work; (4) maintainability and reuse of existing
-architecture; (5) reviewer/implementation cost and minimal churn;
-(6) cosmetic polish. Inspect before prescribing; prefer the smallest
+Correctness, authorization, and data integrity are non-negotiable
+constraints. Within them, in order: (1) gameplay performance and
+responsiveness (root `AGENTS.md`, Quality Priorities); (2) compatibility
+and installed-user data; (3) maintainability and reuse of existing
+architecture; (4) reviewer/implementation cost and minimal churn;
+(5) cosmetic polish. Inspect before prescribing; prefer the smallest
 coherent solution over the fewest changed lines; extend existing mechanisms
 rather than adding parallel systems; do not add unrelated cleanup, new
 always-on background work, or new third-party libraries unless asked.

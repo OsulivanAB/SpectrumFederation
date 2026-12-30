@@ -350,6 +350,9 @@ end
 -- @return nil
 function Sync:_HeartbeatMonitorTick()
     if not self:_ShouldRunHeartbeatMonitor() then return end
+    -- Messages accepted from the coordinator still wait for an import. A
+    -- takeover now would reject them; the next tick after they apply can run.
+    if SF.LootJobs and SF.LootJobs.HasWaiting() then return end
 
     self.state.heartbeat = self.state.heartbeat or {}
     local hb = self.state.heartbeat
@@ -424,6 +427,10 @@ function Sync:_HeartbeatMonitorTick()
         if self.state.sessionId ~= sid or self.state.profileId ~= pid then return end
         if not self:_SamePlayer(self.state.coordinator, expectedCoord) then return end
         if self.state.coordEpoch ~= expectedEpoch then return end
+        if SF.LootJobs and SF.LootJobs.HasWaiting() then
+            hb.lastTakeoverRound = nil -- try again this round
+            return
+        end
 
         -- Abort if we saw coordinator activity since we decided
         local hb2 = self.state.heartbeat or {}
