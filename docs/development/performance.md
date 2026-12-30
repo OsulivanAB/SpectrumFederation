@@ -173,4 +173,69 @@ Long units are noisy on a shared machine: single runs of the same cell have
 differed by up to 1.7 times. Repeat a measurement before reading a difference
 as real.
 
+## Stage 1 before and after
+
+Synthetic, not Retail, and measured the same way as the baseline above:
+median of three runs, CPU milliseconds, each cell the **worst single unit
+(total)**. *Before* is the Stage 0 code at `2455972506`, *after* is the Stage 1
+branch (#515). Both ran with the current harness, whose Loot Logs scenario
+drives the page's own definition and so includes work the older UI figures
+above left out. Do not compare these cells with the table above.
+
+Equal writer clocks:
+
+| Scenario | 500 before | 500 after | 4,000 before | 4,000 after | 17,000 before | 17,000 after | 21,000 before | 21,000 after |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| login | 5.8 (5.8) | 7.2 (7.2) | 57 (57) | 29 (29) | 245 (245) | 142 (142) | 216 (216) | 265 (265) |
+| first UI data | 47 (46) | 12 (12) | 358 (358) | 65 (65) | 1117 (1117) | 332 (332) | 1432 (1432) | 396 (396) |
+| repeat UI data | 44 (44) | 4.8 (4.8) | 364 (364) | 13 (13) | 1130 (1130) | 40 (40) | 1547 (1547) | 49 (49) |
+| publish (first) | 2.0 (2.0) | 1.2 (1.2) | 16 (16) | 7.1 (7.1) | 55 (55) | 27 (27) | 69 (69) | 49 (48) |
+| publish (repeat) | 1.2 (3.0) | 1.1 (3.0) | 12 (29) | 10 (26) | 33 (80) | 32 (78) | 41 (98) | 54 (145) |
+| heartbeat (first) | 4.9 (7.6) | 3.5 (5.9) | 43 (68) | 20 (39) | 131 (211) | 108 (190) | 161 (263) | 183 (312) |
+| heartbeat (next 3) | 5.0 (16) | 2.9 (10) | 44 (143) | 26 (89) | 145 (431) | 96 (317) | 174 (563) | 169 (548) |
+| live awards x5 | 13 (110) | 10 (79) | 70 (646) | 41 (262) | 338 (2986) | 136 (774) | 587 (5476) | 151 (871) |
+| first-time import | 187 (187) | 169 (169) | 1411 (1411) | 1266 (1266) | 3951 (3951) | 4589 (4589) | 5806 (5806) | 5630 (5630) |
+| import + live | 190 (353) | 188 (339) | 1405 (2632) | 1273 (2511) | 5935 (12040) | 4487 (9585) | 7074 (14901) | 6117 (12218) |
+| catch-up into profile | 214 (214) | 162 (162) | 1409 (1409) | 850 (850) | 5613 (5614) | 4763 (4763) | 7343 (7343) | 4506 (4506) |
+| BiS backfill | 168 (302) | 102 (254) | 787 (1466) | 439 (813) | 3738 (7130) | 2223 (4306) | 4259 (7776) | 3314 (6137) |
+
+One writer's clock an hour ahead:
+
+| Scenario | 500 before | 500 after | 4,000 before | 4,000 after | 21,000 before | 21,000 after |
+| --- | --- | --- | --- | --- | --- | --- |
+| login | 5.9 (5.9) | 5.3 (5.3) | 39 (38) | 42 (42) | 204 (204) | 178 (178) |
+| first UI data | 29 (29) | 8.1 (8.1) | 281 (281) | 75 (75) | 1266 (1266) | 366 (366) |
+| repeat UI data | 29 (29) | 2.4 (2.4) | 291 (291) | 16 (16) | 1345 (1345) | 66 (66) |
+| publish (first) | 1.3 (1.3) | 0.9 (0.9) | 14 (14) | 10 (10) | 67 (68) | 33 (33) |
+| publish (repeat) | 0.7 (1.7) | 0.6 (1.6) | 11 (26) | 9.2 (22) | 43 (113) | 40 (112) |
+| heartbeat (first) | 3.1 (4.9) | 2.1 (3.5) | 35 (59) | 22 (40) | 199 (308) | 135 (229) |
+| heartbeat (next 3) | 3.0 (9.8) | 1.8 (6.4) | 32 (106) | 22 (77) | 158 (521) | 159 (476) |
+| live awards x5 | 98 (1108) | 126 (1207) | 52 (517) | 43 (241) | 446 (3940) | 184 (1049) |
+| first-time import | 122 (122) | 111 (111) | 1277 (1277) | 958 (958) | 5082 (5083) | 6358 (6358) |
+| import + live | 133 (246) | 116 (217) | 1130 (2485) | 883 (1746) | 5967 (13280) | 6900 (13836) |
+| catch-up into profile | 131 (131) | 115 (115) | 975 (975) | 798 (798) | 6043 (6043) | 6751 (6751) |
+| BiS backfill | 1308 (1430) | 132 (1487) | 486 (1029) | 433 (801) | 5001 (9246) | 2738 (4656) |
+
+Reading it:
+
+- The clear gains are the first and repeat Loot Logs data work, live awards
+  from 4,000 rows, and BiS backfill.
+- Import and catch-up still replay the whole history in one unit (#516). This
+  stage did not set out to change them, and at 21,000 rows their runs fall into
+  two groups about 2 s apart. Skewed-clock cells that looked worse after
+  (import, import + live and catch-up at 21,000 rows, live awards at 500) were
+  rerun in the opposite order and did not show a consistent difference: eight
+  repeated imports per side took 4.7-6.7 s before and 4.5-7.2 s after.
+- Other small reversals, such as login and repeat publish at 21,000 rows, are
+  within the run-to-run spread.
+- At 500 rows with a skewed clock a live award still costs about 100 ms, before
+  and after.
+- At 4,000 rows the BiS backfill worst unit is not the deferred batch but the
+  other client's catch-up merge.
+
+Still on the UI thread in one piece: the replay after catch-up merges,
+out-of-order rows and imports, and the causal sort in the first backfill turn
+when two or more awards are undecided. A large history is therefore still far
+above the working targets.
+
 No Retail measurements have been recorded yet.
