@@ -381,4 +381,13 @@ differences are inside the spread between runs. A member now sends the join
 status when a first import is released, which was skipped before and is part of
 that import's work.
 
+A second set of repairs (BiS coverage, saved captures and held live rows) was
+measured against `66c7991a` the same way. At 4,000 rows no scenario is
+consistently slower. At 21,000 rows with equal clocks, import + live read higher
+(median of seven runs: 96 ms before, 107 ms after; skewed clocks, three runs: 94
+and 102). With the collector paused the same unit was 34 ms before and 38 ms
+after (four runs), while live awards, a path these repairs do not change,
+differed by 10 ms. The difference is not attributed to the change, and these
+runs cannot rule out a small one.
+
 No Retail measurements have been recorded yet.

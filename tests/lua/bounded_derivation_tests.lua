@@ -1065,4 +1065,220 @@ do
     equal(HeldCount(member, owner.profileId), 1, "behind the ones already held")
 end
 
+-- 6. Coverage, held-work ownership and held-row admission ---------------------
+
+local function StoredRow(profile, eventType, awardKey)
+    for _, row in ipairs(profile._lootLogs) do
+        if row:GetEventType() == eventType and row:GetEventData().awardKey == awardKey then
+            return Wire(row:ToTable())
+        end
+    end
+    error("no " .. eventType .. " row for " .. tostring(awardKey))
+end
+
+local function RemoveAward(world, peer, profile, awardKey)
+    for i = #profile._lootLogs, 1, -1 do
+        local data = profile._lootLogs[i]:GetEventData()
+        if data and data.awardKey == awardKey then
+            table.remove(profile._lootLogs, i)
+        end
+    end
+    profile._rcAwardIndex = {}
+    for _, row in ipairs(profile._lootLogs) do
+        if row:GetEventType() == "RC_LOOT_COUNCIL" then
+            profile._rcAwardIndex[row:GetEventData().awardKey] = row:GetID()
+        end
+    end
+    profile:RebuildLogIndex()
+    peer.SF.LootDerivation.MarkStale(profile)
+    peer.SF.LootDerivation.Request(profile)
+    Settle(world, peer)
+end
+
+-- Stored outcomes arriving while the scan is paused count: on their own, beside
+-- a live award, and for an award queued behind the scan.
+for _, case in ipairs({ "alone", "live", "queued" }) do
+    local label = "outcome imported during the scan (" .. case .. ")"
+    local world, peer, profile = Coordinator()
+    local _, _, first = Award(world, peer, MEMBERS[3], 1001)
+    local _, _, second
+    if case == "queued" then
+        _, _, second = Award(world, peer, MEMBERS[3], 1002)
+    end
+    Drain(world, peer)
+    local rows = { StoredRow(profile, "BIS_OUTCOME", first) }
+    if case == "queued" then
+        -- The newer award is history this client does not have yet.
+        rows[2] = StoredRow(profile, "RC_LOOT_COUNCIL", second)
+        rows[3] = StoredRow(profile, "BIS_OUTCOME", second)
+        RemoveAward(world, peer, profile, second)
+    end
+    StripOutcomes(world, peer, profile)
+    peer.SF.LootProfile.AUTO_BIS_SLICE_ROWS = 2
+    FakeClock(peer, 0.9)
+    profile:ReconcileMissingAutomaticBisOutcomes()
+    check(not peer.SF.LootJobs.IsIdle(), label .. ": the scan is paused")
+    if case == "live" then
+        _, _, second = Award(world, peer, MEMBERS[3], 1002)
+    end
+    profile:MergeLogTables(rows, { allowUnknownEventType = true })
+    Drain(world, peer)
+    if second then
+        CheckOrderedOutcomes(peer, first, second, label)
+    else
+        local outcome, count = peer:OutcomeFor(first)
+        equal(count, 1, label .. ": the award has one outcome")
+        equal(outcome, olderOutcome, label .. ": the original one")
+    end
+    CheckMatchesReference(peer, label)
+    equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+end
+
+-- A scan dropped with its session does not stand in for the next one.
+do
+    local world, peer, profile = Coordinator()
+    local _, _, first = Award(world, peer, MEMBERS[3], 1001)
+    Drain(world, peer)
+    StripOutcomes(world, peer, profile)
+    peer.SF.LootProfile.AUTO_BIS_SLICE_ROWS = 2
+    FakeClock(peer, 0.9)
+    profile:ReconcileMissingAutomaticBisOutcomes()
+    profile:ClearTransientAutomaticBisBackfill()
+    profile:ReconcileMissingAutomaticBisOutcomes()
+    Drain(world, peer)
+    local _, count = peer:OutcomeFor(first)
+    equal(count, 1, "the replacement scan decides the award")
+    equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+end
+
+local function SaveCapture(peer, profileId, world)
+    local canonical = Capture(peer, math.floor(world.now) .. "-9", "Bravo-Garona", "Charlie-Garona")
+    peer.Sync.importing = { [profileId] = { rows = {} } }
+    check(peer.Sync:HoldCapture(profileId, "award", canonical), "a capture is saved")
+    peer.Sync.importing[profileId] = nil
+    return canonical.awardKey
+end
+
+-- Deleting a profile discards its saved captures, and only its own.
+do
+    local world, owner, member = Member()
+    local profileId = owner.profileId
+    local key = SaveCapture(member, profileId, world)
+    SaveCapture(member, "p_other", world)
+    check(member.SF:DeleteLootHelperProfile(profileId), "the profile is deleted")
+    equal(HeldCount(member, profileId), 0, "its saved captures go with it")
+    equal(HeldCount(member, "p_other"), 1, "another profile's stay")
+    owner:Profile():AddAdminMemberId("Bravo-Garona", { skipPermission = true, skipBroadcast = true })
+    owner.Sync:RebuildProfile(profileId, "test")
+    member:ImportFrom(owner) -- rejoins, now able to record
+    member.Sync:RetryHeldCaptures(profileId)
+    Drain(world, member)
+    check(member:Profile():GetRCAwardLogId(key) == nil, "rejoining does not replay them")
+    equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+end
+
+-- A deferred deletion discards them when it completes, not before.
+do
+    local world, owner, member = Member()
+    local profileId = owner.profileId
+    local runtimeFile = assert(loadfile("SpectrumFederation/modules/LootHelper/ConsumablesRuntime.lua"))
+    setfenv(runtimeFile, member.env)
+    runtimeFile("SpectrumFederation", member.SF)
+    local pending = true
+    member.SF.ConsumablesRuntime.ProfileOperationPending = function() return pending end
+    SaveCapture(member, profileId, world)
+    check(member.SF:DeleteLootHelperProfile(profileId), "the deletion is accepted")
+    equal(HeldCount(member, profileId), 1, "nothing is discarded while it is deferred")
+    pending = false
+    member.SF.ConsumablesRuntime:CompleteDeferredProfileDeletes()
+    check(member:Profile() == nil, "the deletion completes")
+    equal(HeldCount(member, profileId), 0, "and discards the saved captures")
+    equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+end
+
+-- A profile not stored yet keeps its captures: a first import interrupted by a
+-- reload, then completed.
+do
+    local world, owner, member = Member()
+    local profileId = owner.profileId
+    member.SF.lootHelperDB.profiles[profileId] = nil
+    local key = SaveCapture(member, profileId, world)
+    member.Sync.importing = nil
+    member.Sync:RetryHeldCaptures(profileId)
+    Drain(world, member)
+    equal(HeldCount(member, profileId), 1, "provisional absence keeps the capture")
+    local grant = owner.SF.LootLog.new(owner.SF.LootLogEventTypes.ADMIN_ADDED, { member = "Bravo-Garona" },
+        { profile = owner:Profile(), skipPermission = true })
+    owner:Profile():AddLootLog(grant, { skipPermission = true, skipBroadcast = true })
+    owner.Sync:RebuildProfile(profileId, "test")
+    member:ImportFrom(owner)
+    member.Sync:RetryHeldCaptures(profileId)
+    Drain(world, member)
+    check(member:Profile():GetRCAwardLogId(key) ~= nil, "it is recorded after the import")
+    equal(HeldCount(member, profileId), 0, "and no longer held")
+    equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+end
+
+-- Live rows held during a first import are valid rows from senders who can be
+-- accepted, kept in their ordinary form.
+do
+    local world = H.NewWorld()
+    local a, b = world:Peer(OWNER), world:Peer("Bravo-Garona")
+    a:CreateProfile("Join", MEMBERS, { ADMIN })
+    local profileId = a.profileId
+    b.profileId = profileId
+    b.Sync.state.active, b.Sync.state.sessionId = true, "s1"
+    b.Sync.state.profileId, b.Sync.state.coordinator = profileId, OWNER
+    FakeClock(b, 0.9)
+    local snapshot = Wire(a:Profile():ExportSnapshot())
+    local profile = assert(b.Sync:CreateProfileFromMeta(snapshot.meta))
+    local done = false
+    b.Sync:ImportProfileInSlices(profile, snapshot, { allowUnknownEventType = true },
+        function(ok)
+            done = ok
+            b.SF.lootHelperDB.profiles[profileId] = profile
+        end)
+    check(b.Sync:IsProfileImporting(profileId), "the import spans frames")
+    local record = b.Sync.importing[profileId]
+
+    local function Row(eventType, data)
+        world.now = world.now + 1
+        local row = a.SF.LootLog.new(eventType, data, { profile = a:Profile(), skipPermission = true })
+        a:Profile():AddLootLog(row, { skipPermission = true, skipBroadcast = true })
+        return Wire(row:ToTable())
+    end
+    local types = a.SF.LootLogEventTypes
+    local function PointRow()
+        local data = a.SF.LootLog.GetEventDataTemplate(types.POINT_CHANGE)
+        data.member, data.change, data.amount = MEMBERS[2], a.SF.LootLogPointChangeTypes.INCREMENT, 1
+        return Row(types.POINT_CHANGE, data)
+    end
+    local function Deliver(sender, log)
+        b.Sync:HandleNewLog(sender, { sessionId = "s1", profileId = profileId, log = log, note = "x" })
+        return #record.rows
+    end
+
+    local first = PointRow()
+    equal(Deliver(OWNER, first), 1, "the coordinator's row is held")
+    local held = record.rows[1].payload
+    check(held.note == nil and held.log ~= first and held.log._id == first._id,
+        "only the row is kept, rebuilt in its ordinary form")
+    equal(Deliver(ADMIN, PointRow()), 2, "an admin of the incoming profile is held")
+    equal(Deliver("Bravo-Garona", PointRow()), 2, "a member's row is not held")
+    local incomplete = PointRow()
+    incomplete._timestamp = nil
+    equal(Deliver(OWNER, incomplete), 2, "an incomplete row is not held")
+    equal(Deliver(OWNER, Row(types.ADMIN_ADDED, { member = "Charlie-Garona" })), 3, "a grant is held")
+    local fromGrantee = PointRow()
+    equal(Deliver("Charlie-Garona", fromGrantee), 4, "then the new admin's row is held")
+    b.Sync.MAX_HELD_ROWS = 4
+    equal(Deliver(OWNER, PointRow()), 4, "the buffer stays bounded")
+
+    Drain(world, b)
+    check(done and not b.Sync:IsProfileImporting(profileId), "the import lands and releases")
+    check(b:Profile()._logIndex[first._id], "a held row is applied")
+    check(b:Profile()._logIndex[fromGrantee._id], "including one that needed the held grant")
+    equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+end
+
 finish()

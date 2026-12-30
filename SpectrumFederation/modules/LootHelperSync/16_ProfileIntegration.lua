@@ -2050,15 +2050,63 @@ end
 
 Sync.MAX_HELD_ROWS = 2000
 
+-- Who the import's admins are, from the snapshot it is being built from.
+local function SnapshotAdmins(snapshot)
+    local admins = {}
+    for _, admin in ipairs(snapshot.adminUsers or {}) do
+        admins[#admins + 1] = admin
+    end
+    admins[#admins + 1] = snapshot.meta and snapshot.meta._owner or nil
+    return admins
+end
+
+-- A sender worth holding a row for: on the session's trusted route, an admin of
+-- the incoming profile, or granted by a row already held. This only decides what
+-- is kept; applying it runs the ordinary checks against the stored profile.
+function Sync:_CanHoldRowFrom(record, sender)
+    if self:IsTrustedDataSender(sender) then
+        return true
+    end
+    for _, admin in ipairs(record.admins) do
+        if self:_SamePlayer(admin, sender) then
+            return true
+        end
+    end
+    return false
+end
+
+-- Function Keep a live row that arrived while its profile is being imported.
+-- Only a valid row from a sender who can be accepted is kept, and only the row.
+-- Anything not kept is left to the ordinary catch-up.
+-- @return boolean true when the message needs no further handling
 function Sync:HoldLiveRow(sender, payload)
     local record = self.importing and self.importing[payload.profileId]
     -- While a held row is being applied it must reach the stored profile.
     if not record or record.releasing then
         return false
     end
-    -- Past the bound, the ordinary catch-up requests whatever is missing.
-    if #record.rows < self.MAX_HELD_ROWS then
-        record.rows[#record.rows + 1] = { sender = sender, payload = payload }
+    if record.discarded or #record.rows >= self.MAX_HELD_ROWS or not self:_CanHoldRowFrom(record, sender) then
+        return true
+    end
+    local types = SF.LootLogEventTypes or {}
+    local eventType = payload.log._eventType
+    local relationship = eventType == types.CHARACTER_LINK or eventType == types.CHARACTER_UNLINK
+    local row = SF.LootLog.FromTable(payload.log, {
+        allowUnknownEventType = not relationship,
+        requireFingerprint = relationship,
+    })
+    if not row then
+        return true
+    end
+    record.rows[#record.rows + 1] = {
+        sender = sender,
+        payload = { sessionId = payload.sessionId, profileId = payload.profileId, log = row:ToTable() },
+    }
+    local data = row:GetEventData()
+    if eventType == types.ADMIN_ADDED
+        or (eventType == types.ROLE_CHANGE and SF.MemberRoles and data.newRole == SF.MemberRoles.ADMIN)
+    then
+        record.admins[#record.admins + 1] = data.member
     end
     return true
 end
@@ -2068,6 +2116,9 @@ end
 -- @param kind string "award" or "bonus"
 function Sync:HoldCapture(profileId, kind, canonical)
     if not self:IsProfileImporting(profileId) or not SF.lootHelperDB then
+        return false
+    end
+    if self.importing[profileId].discarded then
         return false
     end
     SF.lootHelperDB.heldCaptures = SF.lootHelperDB.heldCaptures or {}
@@ -2197,7 +2248,11 @@ function Sync:ImportProfileInSlices(profile, snapshot, opts, done, released)
     local Jobs = SF.LootJobs
     local profileId = profile._profileId
     self.importing = self.importing or {}
-    local record = { rows = {}, activeAtStart = SF.lootHelperDB and SF.lootHelperDB.activeProfileId }
+    local record = {
+        rows = {},
+        admins = SnapshotAdmins(snapshot),
+        activeAtStart = SF.lootHelperDB and SF.lootHelperDB.activeProfileId,
+    }
     self.importing[profileId] = record
     profile._detached = true
     opts = CopyOptions(opts)
@@ -2267,7 +2322,8 @@ function Sync:ImportProfileInSlices(profile, snapshot, opts, done, released)
         end
         Jobs.Post("importrelease:" .. profileId, function()
             local row, capture = 1, 1
-            while true do
+            -- A profile deleted meanwhile takes no more held work.
+            while not record.discarded do
                 if row <= #record.rows then
                     local held = record.rows[row]
                     row = row + 1

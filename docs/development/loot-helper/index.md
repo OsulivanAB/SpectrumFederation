@@ -109,12 +109,21 @@ Totals, attendance, gear state and BiS assignments are derived from those rows.
   grant or roster member it needs, it stays saved and is tried again after a data
   change and at login. There is no cap on held captures. A capture recorded late
   is numbered after rows written in the meantime.
-- Held live rows are capped at 2,000. Catch-up requests whatever is beyond that.
+- Saved captures belong to their profile. They are discarded when its deletion
+  completes (a deferred deletion only then), not because the profile is not
+  stored yet.
+- A live row is held only if it is a valid row from the session's coordinator or
+  a helper, or from an admin of the incoming profile (including one granted by an
+  earlier held row). Only the row is kept, and it passes the ordinary checks
+  again when applied. Held rows are capped at 2,000. Catch-up requests whatever
+  is not held.
 
 The sync summaries, the scan for undecided awards and the Loot Logs list of a
 large history are built the same way. Until its integrity windows are ready a
 client sends none, and peers treat that as no window information. A summary pass
-overtaken by a history change publishes nothing.
+overtaken by a history change publishes nothing. A BiS outcome that reaches
+history while the award scan runs counts for that scan, so the award is not
+decided twice.
 
 ## Persistence and restoration
 

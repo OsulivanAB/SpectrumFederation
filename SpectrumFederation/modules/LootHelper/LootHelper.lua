@@ -634,6 +634,20 @@ function SF:DuplicateLootHelperProfile(newName)
 	return true
 end
 
+-- Function Forget what is kept outside a profile for it, once its deletion is
+-- final: captures saved during its import, and rows an import still holds.
+function SF:DiscardHeldProfileWork(profileId)
+	local db = self.lootHelperDB
+	if db and db.heldCaptures then
+		db.heldCaptures[profileId] = nil
+	end
+	local sync = self.LootHelperSync
+	local record = sync and sync.importing and sync.importing[profileId]
+	if record then
+		record.discarded = true
+	end
+end
+
 -- Delete a loot helper profile by ID
 -- @param profileId (string) - Profile ID to delete
 -- @return (boolean, string|nil) - Success status and optional error message
@@ -671,6 +685,7 @@ function SF:DeleteLootHelperProfile(profileId)
 
 	local profileName = profile:GetProfileName()
 	db.profiles[profileId] = nil
+	self:DiscardHeldProfileWork(profileId)
 
 	if SF.Debug then
 		SF.Debug:Info("DATABASE", "Deleted profile: %s (ID: %s)", profileName or "Unknown", profileId)
@@ -836,6 +851,7 @@ function SF:ResetAllLootHelperSettings()
 		profileCount = profileCount + 1
 	end
 
+	db.heldCaptures = nil
 	db.profiles = {}
 	db.activeProfileId = nil
 	db.activeProfile = nil

@@ -3842,7 +3842,7 @@ function LootProfile:ReconcileInsertedRCAwards(awardKeys, opts)
         covered = covered or {},
         indexed = indexed,
         -- Keys the index cannot answer for; each is checked against history.
-        unchecked = {},
+        unchecked = opts.unchecked or {},
         opts = opts,
         index = 1,
         wrote = 0,
@@ -3896,27 +3896,32 @@ function LootProfile:_AppendMissingAwardsToAutomaticBisBackfill(scanned)
     end
 end
 
--- An outcome that reaches history during a backfill answers for its award. One
--- that does not match its award here is checked against history instead.
+-- An outcome that reaches history during a backfill, or during the scan that will
+-- create one, answers for its award. One that does not match its award here is
+-- checked against history instead.
 function LootProfile:_NoteRowForAutomaticBisBackfill(log)
-    local job = self._autoBisBackfill
-    if not job then
+    local job, scan = self._autoBisBackfill, self._autoBisScan
+    if not job and not scan then
         return
     end
     local eventType = log.GetEventType and log:GetEventType() or log._eventType
     local data = log.GetEventData and log:GetEventData() or log._data
-    if eventType == (SF.LootLogEventTypes and SF.LootLogEventTypes.BIS_OUTCOME)
-        and type(data) == "table" and type(data.awardKey) == "string"
+    if eventType ~= (SF.LootLogEventTypes and SF.LootLogEventTypes.BIS_OUTCOME)
+        or type(data) ~= "table" or type(data.awardKey) ~= "string"
     then
-        local Bis = SF.LootHelperBis
-        local rcLog = self:_RCLogForAutomaticBisAwardKey(data.awardKey)
-        if rcLog and Bis and Bis.IsOutcomeSourceConsistent and Bis.IsOutcomeSourceConsistent(data, rcLog) then
-            job.covered = job.covered or {}
-            job.covered[data.awardKey] = true
-        else
-            job.unchecked = job.unchecked or {}
-            job.unchecked[data.awardKey] = true
-        end
+        return
+    end
+    local Bis = SF.LootHelperBis
+    local rcLog = self:_RCLogForAutomaticBisAwardKey(data.awardKey)
+    local set = rcLog and Bis and Bis.IsOutcomeSourceConsistent and Bis.IsOutcomeSourceConsistent(data, rcLog)
+        and "covered" or "unchecked"
+    if job then
+        job[set] = job[set] or {}
+        job[set][data.awardKey] = true
+    end
+    if scan then
+        scan[set] = scan[set] or {}
+        scan[set][data.awardKey] = true
     end
 end
 
@@ -3940,13 +3945,15 @@ function LootProfile:ReconcileMissingAutomaticBisOutcomes()
         return self:_StartMissingAutomaticBisBackfill(self:_ScanMissingAutomaticBisOutcomes(logs))
     end
     local key = "bisscan:" .. tostring(self._profileId)
-    if Jobs.HasJob(key) then
+    -- Only the scan that still holds the record counts; a replaced or cleared one
+    -- is discarded when it finishes.
+    if self._autoBisScan and self._autoBisScan.posted and Jobs.HasJob(key) then
         return 0
     end
     local Sync = SF.LootHelperSync
     local sessionId = Sync and Sync.state and Sync.state.sessionId
     -- Live awards wait behind the scan from now on.
-    local pending = { sessionId = sessionId, keys = {}, seen = {} }
+    local pending = { sessionId = sessionId, keys = {}, seen = {}, posted = true }
     self._autoBisScan = pending
     local function release()
         if self._autoBisScan == pending then
@@ -3962,8 +3969,18 @@ function LootProfile:ReconcileMissingAutomaticBisOutcomes()
         end
         return self:_ScanMissingAutomaticBisOutcomes(rows)
     end, function(scan)
+        -- A later reconcile or a session end replaces the record; what this scan
+        -- read is then out of date.
+        local current = self._autoBisScan == pending
         release()
-        if self:IsActiveSessionCoordinator() and Sync and Sync.state and Sync.state.sessionId == sessionId then
+        if current and self:IsActiveSessionCoordinator()
+            and Sync and Sync.state and Sync.state.sessionId == sessionId
+        then
+            -- Outcomes that arrived during the scan outrank what its copy showed.
+            for awardKey in pairs(pending.covered or {}) do
+                scan.covered[awardKey] = true
+            end
+            scan.unchecked = pending.unchecked
             local queued = {}
             for i = 1, #scan.keys do
                 queued[scan.keys[i]] = true
@@ -4006,6 +4023,10 @@ function LootProfile:_StartMissingAutomaticBisBackfill(scan)
     local covered, keys = scan.covered, scan.keys
     if self._autoBisBackfill then
         self:_AppendMissingAwardsToAutomaticBisBackfill(covered)
+        local job = self._autoBisBackfill
+        for awardKey in pairs(scan.unchecked or {}) do
+            job.unchecked[awardKey] = true
+        end
         return self:_PumpAutomaticBisBackfill()
     end
     -- Causal order only matters between two or more awards, and usually there
@@ -4042,7 +4063,8 @@ function LootProfile:_StartMissingAutomaticBisBackfill(scan)
         end
         keys = sorted
     end
-    return self:ReconcileInsertedRCAwards(keys, { silent = true, covered = covered, scanned = true })
+    return self:ReconcileInsertedRCAwards(keys,
+        { silent = true, covered = covered, unchecked = scan.unchecked, scanned = true })
 end
 
 function LootProfile:ApplyRCAutoBisOutcome(rcLog, canonical, opts)
@@ -6345,7 +6367,7 @@ function LootProfile:MergeLogTables(logTables, opts)
         end
     end
 
-    if self._autoBisBackfill then
+    if self._autoBisBackfill or self._autoBisScan then
         for i = 1, #newRows do
             self:_NoteRowForAutomaticBisBackfill(newRows[i])
         end
