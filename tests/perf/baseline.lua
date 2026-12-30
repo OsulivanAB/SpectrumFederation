@@ -106,13 +106,17 @@ local function Make(eventType, data, author, c, when)
     }), eventType)
 end
 
--- One real award supplies the shape of an outcome's data.
-assert(a:Award("Alpha-Garona", "M5-Garona", a:History((at - 5) .. "-0", "M5-Garona", 19001)))
-local template
-for _, log in ipairs(profile._lootLogs) do
-    if log:GetEventType() == "BIS_OUTCOME" then template = log:ToTable()._data end
+-- One real award of each item kind supplies the shape of an outcome's data.
+for n, itemId in ipairs({ 19001, 30001, 40001 }) do
+    assert(a:Award("Alpha-Garona", "M5-Garona", a:History((at - 5) .. "-" .. n, "M5-Garona", itemId)))
 end
-assert(template, "no outcome to copy")
+local templates = {}
+for _, log in ipairs(profile._lootLogs) do
+    if log:GetEventType() == "BIS_OUTCOME" then
+        local data = log:ToTable()._data
+        templates[data.equipLoc] = data
+    end
+end
 for k, v in pairs(profile._authorCounters) do counter[k] = v end
 for i = 1, 4 do
     counter[members[i]] = (counter[members[i]] or 0) + 1
@@ -140,11 +144,16 @@ while #rows < ROWS do
         local source = Make("RC_LOOT_COUNCIL", eventData, "Alpha-Garona", 0, at + t)
         rows[#rows + 1] = source:ToTable()
         counter[author] = counter[author] + 1
+        local template = assert(templates[eventData.equipLoc], "no outcome to copy")
         local outcome = H.Copy(template)
         outcome.awardKey, outcome.sourceLogId, outcome.awardMember = eventData.awardKey, source:GetID(), who
         outcome.assignmentScopeMembers = { who }
+        outcome.itemString, outcome.itemLink = eventData.itemString, eventData.itemLink
         profile._authorCounters = counter
         outcome.preOpAuthorMax = Identity.SnapshotPreOpAuthorMax(profile)
+        -- An outcome the addon would not accept makes login and backfill
+        -- measure a history that no client has.
+        assert(SF.LootHelperBis.IsOutcomeSourceConsistent(outcome, source), "outcome does not match its award")
         rows[#rows + 1] = Make("BIS_OUTCOME", outcome, author, counter[author], at + t + skew):ToTable()
     end
 end
