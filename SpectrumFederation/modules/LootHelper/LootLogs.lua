@@ -212,12 +212,26 @@ local function GenerateLogID(author, counter)
     return ("%s:%d"):format(author, counter)
 end
 
-local function _FingerprintAppend(checksum, text)
-    text = tostring(text or "")
-    for i = 1, #text do
-        checksum = (checksum * 33 + text:byte(i)) % FINGERPRINT_MODULO
+local byte = string.byte
+
+-- checksum = (checksum * 33 + byte) % modulo over every byte, four bytes per
+-- step (33^4, 33^3, 33^2). The value is the same as the byte-by-byte loop, and
+-- the largest intermediate stays below 2^53, so it is exact in doubles.
+local function RollChecksum(checksum, text)
+    local length = #text
+    local whole = length - length % 4
+    for i = 1, whole, 4 do
+        local a, b, c, d = byte(text, i, i + 3)
+        checksum = (checksum * 1185921 + a * 35937 + b * 1089 + c * 33 + d) % FINGERPRINT_MODULO
+    end
+    for i = whole + 1, length do
+        checksum = (checksum * 33 + byte(text, i)) % FINGERPRINT_MODULO
     end
     return checksum
+end
+
+local function _FingerprintAppend(checksum, text)
+    return RollChecksum(checksum, tostring(text or ""))
 end
 
 local function _FingerprintValue(checksum, value)
@@ -264,6 +278,55 @@ end
 
 local LootLog = {}
 LootLog.__index = LootLog
+
+-- Integrity windows are re-checked on every heartbeat, and most of them have
+-- not changed. A window checksum depends only on its rows, so it is remembered
+-- under the rows themselves and needs no invalidation: a changed row is a
+-- different key. Two generations bound the memory.
+local ROW_MEMO_GENERATION_BYTES = 2 * 1024 * 1024
+local rowMemo, previousRowMemo, rowMemoBytes = {}, {}, 0
+
+-- A key is every row's length, then every row. The header holds only digits and
+-- commas, so two different row sequences never share a key, whatever the rows
+-- contain. Length texts are kept so a key formats no numbers after first use.
+local lengthText = setmetatable({}, {
+    __index = function(texts, length)
+        texts[length] = tostring(length)
+        return texts[length]
+    end,
+})
+local keyLengths = {}
+
+local function RowsKey(rows)
+    local count = #rows
+    for i = 1, count do
+        keyLengths[i] = lengthText[#rows[i]]
+    end
+    return table.concat(keyLengths, ",", 1, count) .. ":" .. table.concat(rows)
+end
+
+-- Checksum of the rows in sorted order. May leave `rows` in any order.
+function LootLog.RowsChecksum(rows)
+    local key = RowsKey(rows)
+    local checksum = rowMemo[key]
+    if checksum then
+        return checksum
+    end
+    checksum = previousRowMemo[key]
+    if not checksum then
+        table.sort(rows)
+        checksum = 5381
+        for i = 1, #rows do
+            checksum = RollChecksum(checksum, rows[i])
+        end
+    end
+    if rowMemoBytes >= ROW_MEMO_GENERATION_BYTES then
+        previousRowMemo, rowMemo, rowMemoBytes = rowMemo, {}, 0
+    end
+    rowMemo[key] = checksum
+    rowMemoBytes = rowMemoBytes + #key
+    return checksum
+end
 
 function LootLog.IsSequentialCounter(counter)
     return type(counter) == "number" and counter >= 1 and counter == math.floor(counter)

@@ -218,6 +218,7 @@ their focused suite without re-listing the whole repository map.
 - Mouse Tracer constants or trail engine: also run `python -m pytest tests/test_mouse_tracer.py`
 - TradeSkillMaster adapter: also run `python -m pytest tests/test_tsm_integration.py`
 - Performance probe or synthetic baseline harness: also run `python -m pytest tests/test_perf_probe.py`
+- Live Loot Helper hot paths (BiS slot map, integrity checksums, contiguity scans, deferred backfill turns, Loot Logs hidden rows): also run `python -m pytest tests/test_live_hotpaths.py`
 - Loot Helper window minimize/positioning: also run `python -m pytest tests/test_loot_helper_window.py`
 - Sync protocol NACK/warning throttling: also run `python -m pytest tests/test_sync_protocol.py`
 - RC Loot Council Integration child addon: also run `python -m pytest tests/test_rc_loot_council_integration.py`

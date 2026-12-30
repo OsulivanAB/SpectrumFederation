@@ -984,6 +984,21 @@ function Sync:_LogAuthorMatches(a, b)
     return AuthorsMatch(a, b)
 end
 
+-- The contiguity scans run for every live log over the whole history, and a
+-- history has only a handful of authors: resolve each spelling once per scan.
+local function AuthorKeyCache()
+    local keys = {}
+    return function(author)
+        local key = keys[author]
+        if not key then
+            local Identity = SF.LootHelperIdentity
+            key = Identity and Identity.CanonicalAuthorKey and Identity.CanonicalAuthorKey(author) or author
+            keys[author] = key
+        end
+        return key
+    end
+end
+
 local function CollapseAuthorCounterMap(map)
     local byKey = {}
     local Identity = SF.LootHelperIdentity
@@ -1063,14 +1078,7 @@ function Sync:_AuthorMatchesRepairRequest(logAuthor, requestedAuthor, exactAutho
 end
 
 local function ExactRangeFingerprintRollup(rows)
-    local checksum = 5381
-    table.sort(rows)
-    for _, row in ipairs(rows) do
-        for i = 1, #row do
-            checksum = (checksum * 33 + row:byte(i)) % 2147483647
-        end
-    end
-    return checksum
+    return SF.LootLog.RowsChecksum(rows)
 end
 
 -- Call-local lookup for one integrity pass. ComputeWindowMismatchRequests
@@ -2840,10 +2848,16 @@ function Sync:_ComputeContigCounter(profileId, author)
     if not profile then return 0 end
 
     local seen = {}
+    local matches = {}
 
     for _, log in ipairs(self:_GetProfileLootLogs(profile)) do
         local a = (log and log.GetAuthor and log:GetAuthor()) or (log and log._author)
-        if AuthorsMatch(a, author) then
+        local matched = a ~= nil and matches[a]
+        if a ~= nil and matched == nil then
+            matched = AuthorsMatch(a, author) and true or false
+            matches[a] = matched
+        end
+        if matched then
             local c = (log and log.GetCounter and log:GetCounter()) or (log and log._counter)
             c = tonumber(c)
             if c then
@@ -2883,6 +2897,7 @@ function Sync:ComputeContigAuthorMax(profileId)
 
     local seenByAuthor = {}
     local aliasesByKey = {}
+    local authorKey = AuthorKeyCache()
 
     for _, log in ipairs(self:_GetProfileLootLogs(profile)) do
         local a = (log and log.GetAuthor and log:GetAuthor()) or (log and log._author)
@@ -2891,11 +2906,7 @@ function Sync:ComputeContigAuthorMax(profileId)
 
         if type(a) == "string" and a ~= "" and c and c >= 1 then
             c = math.floor(c)
-            local key = a
-            local Identity = SF.LootHelperIdentity
-            if Identity and Identity.CanonicalAuthorKey then
-                key = Identity.CanonicalAuthorKey(a) or a
-            end
+            local key = authorKey(a)
             local set = seenByAuthor[key]
             if not set then
                 set = {}
