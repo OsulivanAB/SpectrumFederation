@@ -28,9 +28,7 @@ requirement. Repo-wide framing: root `AGENTS.md`.
 
 ## Client Stability (Highest Runtime Priority)
 
-Preventing World of Warcraft client crashes, freezes, severe UI hangs, runaway execution, and long-session performance degradation is one of the highest priorities whenever reviewing, auditing, designing, or modifying SpectrumFederation.
-
-This is an engineering requirement, not a generic reminder to “consider performance.” It does not replace inspect-before-assuming, architecture-first changes, compatibility, functionality preservation, performance awareness, appropriate testing, or minimal targeted edits.
+Gameplay performance and responsiveness are the number one priority. The rule is **Quality Priorities** in the root `AGENTS.md`; this section is how to meet it.
 
 Addon Lua executes primarily on the game’s UI thread. A problem does **not** need to be literally infinite to be dangerous. For example:
 
@@ -146,6 +144,11 @@ Support performance findings and optimizations with a clear mechanism,
 proportionate cost analysis, or focused measurement. Consider work per event,
 event frequency, roster/history size, allocation growth, and idle behavior.
 Distinguish measured results from estimates.
+
+A credible player-noticeable impact is a demonstrated need; a measurable cost
+alone is not. Report worst single units and frame timing, not only averages or
+totals. Measure with the opt-in `/sf perf` probe and `tests/perf/baseline.lua`
+(`docs/development/performance.md`).
 
 An obvious runaway path does not require a benchmark before being fixed.
 Ordinary repeated work is not automatically a demonstrated freeze. Use batching,

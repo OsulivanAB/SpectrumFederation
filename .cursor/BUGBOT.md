@@ -2,6 +2,7 @@
 
 Review this repository as a World of Warcraft Retail addon where client
 stability and bounded execution are first-class correctness requirements.
+Gameplay performance and responsiveness are the number one priority (root `AGENTS.md`, Quality Priorities).
 
 Bugbot is an owner-selected review checkpoint, not a repair agent or automatic
 continuation signal. Run only when explicitly requested through Bugbot's

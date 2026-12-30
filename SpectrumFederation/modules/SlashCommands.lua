@@ -23,7 +23,8 @@ function SF:RegisterSlashCommand(command, handler, description, options)
     SF.SlashCommands[command:lower()] = {
         handler = handler,
         description = description or "No description available.",
-        preserveArgs = options and options.preserveArgs == true or false
+        preserveArgs = options and options.preserveArgs == true or false,
+        hidden = options and options.hidden == true or false
     }
     
     if SF.Debug then SF.Debug:Info("SLASH", "Registered command: /sf %s", command:lower()) end
@@ -40,7 +41,8 @@ local function ShowHelp()
     -- Sort commands alphabetically
     local sortedCommands = {}
     for cmd in pairs(SF.SlashCommands) do
-        if cmd ~= "help" then  -- Don't duplicate help
+        -- Don't duplicate help, and leave developer commands out.
+        if cmd ~= "help" and not SF.SlashCommands[cmd].hidden then
             table.insert(sortedCommands, cmd)
         end
     end

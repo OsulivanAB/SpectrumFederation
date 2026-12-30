@@ -109,3 +109,11 @@ These commands inspect state; they do not enable or disable the tracker. Use WoW
 ## Unknown commands
 
 An unknown top-level command prints an error and points to `/sf help`. Command execution is protected so a handler error is reported instead of stopping the entire slash-command dispatcher.
+
+## Developer
+
+`/sf help` does not list these.
+
+| Command | Result |
+| --- | --- |
+| `/sf perf start`, `stop`, `report`, `reset`, `login` | Opt-in performance measurement. Off unless started. See [Performance measurement](../development/performance.md). |

@@ -442,6 +442,8 @@ Not every theoretical hostile-input hardening opportunity belongs in the current
 
 ## Performance
 
+Gameplay performance and responsiveness are the number one priority (root `AGENTS.md`, Quality Priorities).
+
 The addon may run for long play sessions. Treat frequently executed code as performance-sensitive.
 
 Scrutinize:
