@@ -33,7 +33,7 @@ applyTo: "SpectrumFederation/**/*.lua,SpectrumFederation_CursedSurgeTracker/**/*
 
 ## Client Stability
 
-Preventing World of Warcraft client crashes, freezes, severe UI hangs, runaway execution, and long-session performance degradation is one of the highest priorities when reviewing, auditing, designing, or modifying addon runtime code. This is an engineering requirement, not a generic reminder to consider performance.
+Gameplay performance and responsiveness are the number one priority (root `AGENTS.md`, Quality Priorities). That includes preventing client crashes, freezes, severe UI hangs, runaway execution, and long-session degradation when reviewing, auditing, designing, or modifying addon runtime code.
 
 Addon Lua runs primarily on the game's UI thread. Work does not need to be literally infinite to freeze the client.
 

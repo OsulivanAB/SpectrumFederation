@@ -21,7 +21,7 @@ alwaysApply: false
 
 ## Client Stability
 
-Preventing World of Warcraft client crashes, freezes, severe UI hangs, runaway execution, and long-session performance degradation is one of the highest priorities when reviewing, auditing, designing, or modifying this addon. This is an engineering requirement, not a generic reminder to consider performance.
+Gameplay performance and responsiveness are the number one priority (root `AGENTS.md`, Quality Priorities). That includes preventing client crashes, freezes, severe UI hangs, runaway execution, and long-session degradation when reviewing, auditing, designing, or modifying this addon.
 
 Addon Lua runs primarily on the game's UI thread. Work does not need to be literally infinite to freeze the client. Actively consider unbounded loops, callback recursion/re-entrancy, layout/`OnSizeChanged` feedback, `OnShow`/`OnHide` feedback, event→mutation→same-event loops, high-frequency `OnUpdate`, leftover or self-scheduling timers/tickers, duplicate listeners after repeated page opens, addon-message storms, queues that never drain, inspect retry storms, high-frequency full rebuilds, growing frame/texture/animation allocations, large synchronous SavedVariables work, expensive login/reload work, and `pcall` that hides unexpected errors.
 

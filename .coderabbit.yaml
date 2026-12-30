@@ -99,6 +99,9 @@ reviews:
         external processes, or standard-library facilities unavailable to WoW
         addons.
 
+        Gameplay performance and responsiveness are the number one priority
+        (root AGENTS.md, Quality Priorities).
+
         Treat client freezes, UI stalls, runaway execution, repeated callbacks,
         message storms, and long-session resource growth as major correctness
         concerns.
