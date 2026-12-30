@@ -39,6 +39,8 @@ function strsplit(delim, text)
     return left, right
 end
 
+local JOB_LANE = "SpectrumFederation/modules/LootHelper/JobLane.lua"
+
 local MODULES = {
     "SpectrumFederation/modules/NameUtil.lua",
     "SpectrumFederation/modules/core.lua",
@@ -46,7 +48,7 @@ local MODULES = {
     "SpectrumFederation/modules/LootHelper/Members.lua",
     "SpectrumFederation/modules/LootHelper/LootLogValidators.lua",
     "SpectrumFederation/modules/LootHelper/LootLogs.lua",
-    "SpectrumFederation/modules/LootHelper/JobLane.lua",
+    JOB_LANE,
     "SpectrumFederation/modules/LootHelper/Identity.lua",
     "SpectrumFederation/modules/LootHelper/SpecWeapons.lua",
     "SpectrumFederation/modules/LootHelper/Bis.lua",
@@ -336,7 +338,12 @@ function H.NewWorld(opts)
         } end
 
         for _, path in ipairs(MODULES) do
-            LoadInto(env, path, SF)
+            -- The job lane is newer than some revisions the baseline is run on.
+            local present = path ~= JOB_LANE or io.open(path, "r")
+            if present then
+                if type(present) == "userdata" then present:close() end
+                LoadInto(env, path, SF)
+            end
         end
         for _, path in ipairs(SyncModules()) do
             LoadInto(env, path, SF)
