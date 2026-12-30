@@ -6,7 +6,8 @@
 -- Messages that need the profile wait behind it, in arrival order, but only if
 -- their sender and session could be accepted. While they wait, a change of
 -- session, coordinator or session safe mode waits behind them too, so it
--- applies in the order it arrived.
+-- applies in the order it arrived. Captures from another addon that need the
+-- profile are held here as well, and written after publish.
 
 local addonName, SF = ...
 SF.LootHelperSync = SF.LootHelperSync or {}
@@ -46,6 +47,8 @@ local MAX_QUEUED_AUTHORITY = 8
 local MAX_QUEUED_END = 2
 -- Loot-mode changes held per sender who may prove to be the owner.
 local MAX_OWNER_CANDIDATES = 8
+-- Captures held for a profile. Past this the newest is refused.
+local MAX_HELD_CAPTURES = 200
 
 local function JobKey(profileId)
     return "profile:" .. tostring(profileId)
@@ -73,16 +76,6 @@ end
 function Sync:IsReceivingSessionProfile()
     return self.state ~= nil and self.state.active == true
         and self:IsProfileImportPending(self.state.profileId)
-end
-
--- Function Complete a pending import now, for a caller that cannot wait.
--- @param profileId string|nil
--- @return nil
-function Sync:FinishProfileImport(profileId)
-    local jobs = SF.LootJobs
-    if jobs and type(profileId) == "string" then
-        jobs.Finish(JobKey(profileId))
-    end
 end
 
 -- Function Tell the UI that a profile being received appeared, finished,
@@ -136,15 +129,24 @@ function Sync:_QueuedSessionState()
     local queued = self._queuedAuthority
     for i = 1, queued and #queued or 0 do
         local entry = queued[i]
-        if entry.authority then
-            -- Leaving a session resets its safe mode.
-            if not entry.authority.active or entry.authority.sessionId ~= authority.sessionId then
-                enabled, rev = false, 0
-            end
-            authority = entry.authority
+        local named, accepted = entry.named, nil
+        -- The same check its handler makes, against what is projected so far.
+        if entry.msgType == self.MSG.SAFE_MODE_SET then
+            accepted = self:_SafeModeSetOk(named.coordinator, named, authority)
+        else
+            accepted = self:_AuthorityEpochOk(entry.msgType, named.coordinator, named, authority)
         end
-        if entry.safeMode and entry.safeMode.rev >= rev then
-            enabled, rev = entry.safeMode.enabled, entry.safeMode.rev
+        if accepted then
+            if entry.authority then
+                -- Leaving a session resets its safe mode.
+                if not entry.authority.active or entry.authority.sessionId ~= authority.sessionId then
+                    enabled, rev = false, 0
+                end
+                authority = entry.authority
+            end
+            if entry.safeMode and entry.safeMode.rev >= rev then
+                enabled, rev = entry.safeMode.enabled, entry.safeMode.rev
+            end
         end
     end
     return authority, enabled, rev
@@ -157,6 +159,13 @@ local function Unqueue(queued, entry)
             return
         end
     end
+end
+
+-- True when a message was sent before the queued one it repeats.
+local function SentBefore(mode, sentAt, queuedEntry)
+    local held = queuedEntry.safeMode
+    if held and (not mode or mode.rev < held.rev) then return true end
+    return type(sentAt) == "number" and queuedEntry.sentAt ~= nil and sentAt < queuedEntry.sentAt
 end
 
 -- Function Forget queued announcements that a local end or leave replaces.
@@ -244,9 +253,15 @@ function Sync:_OrderAuthorityMessage(sender, msgType, payload, handle)
         return false
     end
 
+    -- Sent before an end that is waiting: stale once that applies.
+    if not ending and self:_SessionEndedFor(tail, payload) then
+        return true
+    end
+
     -- It sets nothing that is not already queued last. Its newer details
-    -- replace the last entry's only if nothing was held since. An end repeats
-    -- only the identical end: another may be rejected at its turn.
+    -- replace the last entry's only if nothing was held since and they were not
+    -- sent before it. An end repeats only the identical end: another may be
+    -- rejected at its turn.
     local last = queued[#queued]
     local repeats = not changesAtTail
     if repeats and not modeOnly then
@@ -257,8 +272,11 @@ function Sync:_OrderAuthorityMessage(sender, msgType, payload, handle)
         end
     end
     if repeats then
-        if last and last.msgType == msgType and jobs.IsLast(last.call) then
+        if last and last.msgType == msgType and jobs.IsLast(last.call)
+            and not SentBefore(mode, payload.sentAt, last)
+        then
             last.handle = handle
+            last.sentAt = type(payload.sentAt) == "number" and payload.sentAt or nil
         end
         return true
     end
@@ -289,6 +307,7 @@ function Sync:_OrderAuthorityMessage(sender, msgType, payload, handle)
         bucket = bucket,
         ending = ending,
         safeMode = mode,
+        sentAt = type(payload.sentAt) == "number" and payload.sentAt or nil,
         named = {
             sessionId = payload.sessionId,
             profileId = payload.profileId,
@@ -299,7 +318,7 @@ function Sync:_OrderAuthorityMessage(sender, msgType, payload, handle)
     -- What the session would be after this applies. An end resets it, and a
     -- safe mode change leaves it alone.
     if ending then
-        entry.authority = { active = false }
+        entry.authority = { active = false, ended = entry.named }
     elseif not modeOnly then
         entry.authority = {
             active = true,
@@ -365,6 +384,99 @@ function Sync:_HoldOwnerCandidate(sender, payload, handle, key)
     if not jobs.DeferBounded(key, call) then return false end
     mine[#mine + 1] = call
     return true
+end
+
+-- Function Write the oldest held capture for a profile, if its place in the
+-- queue has passed and the profile exists. One per call, so the lane's frame
+-- budget applies between these writes.
+-- @param profileId string
+-- @return nil
+function Sync:_WriteNextCapture(profileId)
+    local captures = self._heldCaptures
+    for i = 1, captures and #captures or 0 do
+        local capture = captures[i]
+        if capture.profileId == profileId then
+            -- The data it belonged to was reset.
+            if capture.store ~= (SF.lootHelperDB and SF.lootHelperDB.profiles) then
+                table.remove(captures, i)
+                return self:_ReleaseHeldCaptures(profileId)
+            end
+            local profile = capture.due and self:FindLocalProfileById(profileId)
+            if profile then
+                table.remove(captures, i)
+                self:_ReleaseHeldCaptures(profileId)
+                capture.write(profile)
+            end
+            return
+        end
+    end
+end
+
+-- Function Queue a write when the oldest held capture for this profile is due.
+-- @param profileId string
+-- @return nil
+function Sync:_ReleaseHeldCaptures(profileId)
+    local captures = self._heldCaptures
+    for i = 1, captures and #captures or 0 do
+        local capture = captures[i]
+        if capture.profileId == profileId then
+            if capture.due then
+                SF.LootJobs.Later(JobKey(profileId), function() self:_WriteNextCapture(profileId) end)
+            end
+            return
+        end
+    end
+end
+
+-- Function Hold something that must be written to the session's profile while
+-- that profile, or a change of session ahead of it, is still waiting. It keeps
+-- the profile of the session it arrived under, counting what is queued, is
+-- written in arrival order, and never forces the import. /reload loses it.
+-- @param key string Dedupe key
+-- @param write function(profile) Writes it once
+-- @return string|nil nil when the caller should write it now, else "held",
+--   "duplicate", "full" or "no_session"
+function Sync:HoldSessionCapture(key, write)
+    local jobs = SF.LootJobs
+    if not (jobs and jobs.CanSlice() and self._profileImports) then return nil end
+    local queued = self._queuedAuthority ~= nil and self._queuedAuthority[1] ~= nil
+    local session = self.state
+    if queued then session = self:_QueuedSessionState() end
+    if not (session.active and type(session.profileId) == "string") then
+        return queued and "no_session" or nil
+    end
+
+    local profileId = session.profileId
+    local store = SF.lootHelperDB.profiles
+    self._heldCaptures = self._heldCaptures or {}
+    local captures = self._heldCaptures
+    local behind = queued or jobs.IsPending(JobKey(profileId))
+    for i = #captures, 1, -1 do
+        local held = captures[i]
+        if held.store ~= store then
+            table.remove(captures, i)
+        elseif held.key == key then
+            return "duplicate"
+        elseif held.profileId == profileId then
+            behind = true
+        end
+    end
+    if not behind then return nil end
+
+    if #captures >= MAX_HELD_CAPTURES then
+        if SF.Debug then
+            SF.Debug:Warn("SYNC", "Not holding a capture for %s: %d are already waiting",
+                tostring(profileId), #captures)
+        end
+        return "full"
+    end
+    local capture = { key = key, profileId = profileId, store = store, write = write }
+    captures[#captures + 1] = capture
+    jobs.Later(jobs.TailKey() or JobKey(profileId), function()
+        capture.due = true
+        self:_WriteNextCapture(profileId)
+    end)
+    return "held"
 end
 
 -- Function True when a message that needs the profile could still be accepted

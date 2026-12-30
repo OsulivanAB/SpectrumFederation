@@ -2616,6 +2616,19 @@ function Sync:_AuthoritySenderOk(msgType, sender, payload)
     return true
 end
 
+-- Function True when a message describes a session that the same coordinator
+-- has ended since sending it. Only that coordinator is held to it, so an end
+-- from anyone else cannot shut the real one out.
+-- @param authority table
+-- @param payload table
+-- @return boolean
+function Sync:_SessionEndedFor(authority, payload)
+    local ended = authority.ended
+    return ended ~= nil and payload.sessionId == ended.sessionId
+        and type(payload.coordEpoch) == "number" and payload.coordEpoch <= ended.coordEpoch
+        and self:_SamePlayer(payload.coordinator, ended.coordinator)
+end
+
 -- Function True when an authority message is not older than the authority it
 -- would replace. Call after _AuthoritySenderOk.
 -- @param msgType string
@@ -2630,6 +2643,7 @@ function Sync:_AuthorityEpochOk(msgType, sender, payload, authority)
         if not authority.active or payload.sessionId ~= authority.sessionId then return false end
         return self:IsControlMessageAllowed(payload, sender, authority)
     end
+    if self:_SessionEndedFor(authority, payload) then return false end
     local active = authority.active and authority.sessionId
     local otherSession = active and payload.sessionId ~= authority.sessionId
     if kind == "start" then

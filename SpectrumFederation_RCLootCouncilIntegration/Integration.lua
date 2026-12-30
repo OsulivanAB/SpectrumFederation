@@ -155,17 +155,6 @@ function Integration.GetSessionProfile()
     return profile
 end
 
--- A new profile may still be importing when an award arrives. Finish it first:
--- the award cannot be recorded without it.
-local function GetSessionProfileForAward()
-    local SF = ParentAddon()
-    local sync = SF and SF.LootHelperSync
-    if sync and sync.FinishProfileImport and sync.state then
-        sync:FinishProfileImport(sync.state.profileId)
-    end
-    return Integration.GetSessionProfile()
-end
-
 -- Settings edit the session profile while a session is live; otherwise the
 -- selected Loot Helper profile, matching existing Settings conventions.
 function Integration.GetSettingsProfile()
@@ -434,22 +423,29 @@ function Integration.WarnNonMember(canonical, profile)
     return false
 end
 
-function Integration.ProcessBonusRoll(canonical, source)
-    if type(canonical) ~= "table" then
-        return "invalid"
+-- The session profile may still be importing, or a change of session may be
+-- waiting behind it. The parent then holds the capture and writes it later.
+local function Capture(canonical, source, write)
+    local SF = ParentAddon()
+    local sync = SF and SF.LootHelperSync
+    local held = sync and sync.HoldSessionCapture
+        and sync:HoldSessionCapture(canonical.awardKey, function(profile)
+            write(canonical, profile, source)
+        end)
+    if held then
+        return held
     end
-    if not Integration.IsSpectrumSessionActive() then
-        return "no_session"
-    end
-    if Integration.WasSeen(canonical.awardKey) then
-        return "seen"
-    end
-
-    local profile, profileErr = GetSessionProfileForAward()
+    local profile, profileErr = Integration.GetSessionProfile()
     if not profile then
         return profileErr or "no_profile"
     end
+    return write(canonical, profile, source)
+end
 
+local function WriteBonusRoll(canonical, profile, source)
+    if Integration.WasSeen(canonical.awardKey) then
+        return "seen"
+    end
     local member = profile.getMemberByID and profile:getMemberByID(canonical.winner)
     if not member then
         Integration.WarnNonMember(canonical, profile)
@@ -467,22 +463,10 @@ function Integration.ProcessBonusRoll(canonical, source)
     return err or "skipped"
 end
 
-function Integration.ProcessCanonicalAward(canonical, source)
-    if type(canonical) ~= "table" then
-        return "invalid"
-    end
-    if not Integration.IsSpectrumSessionActive() then
-        return "no_session"
-    end
+local function WriteAward(canonical, profile, source)
     if Integration.WasSeen(canonical.awardKey) then
         return "seen"
     end
-
-    local profile, profileErr = GetSessionProfileForAward()
-    if not profile then
-        return profileErr or "no_profile"
-    end
-
     local member = profile.getMemberByID and profile:getMemberByID(canonical.winner)
     if not member then
         Integration.WarnNonMember(canonical, profile)
@@ -498,6 +482,32 @@ function Integration.ProcessCanonicalAward(canonical, source)
     end
     DebugInfo("Skipped RC award %s from %s (%s)", tostring(canonical.awardKey), tostring(source), tostring(err))
     return err or "skipped"
+end
+
+function Integration.ProcessBonusRoll(canonical, source)
+    if type(canonical) ~= "table" then
+        return "invalid"
+    end
+    if not Integration.IsSpectrumSessionActive() then
+        return "no_session"
+    end
+    if Integration.WasSeen(canonical.awardKey) then
+        return "seen"
+    end
+    return Capture(canonical, source, WriteBonusRoll)
+end
+
+function Integration.ProcessCanonicalAward(canonical, source)
+    if type(canonical) ~= "table" then
+        return "invalid"
+    end
+    if not Integration.IsSpectrumSessionActive() then
+        return "no_session"
+    end
+    if Integration.WasSeen(canonical.awardKey) then
+        return "seen"
+    end
+    return Capture(canonical, source, WriteAward)
 end
 
 function Integration.HandleHistory(awarder, winner, history, source)

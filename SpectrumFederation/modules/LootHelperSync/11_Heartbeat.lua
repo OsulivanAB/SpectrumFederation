@@ -190,6 +190,12 @@ function Sync:HandleSessionEnd(sender, payload)
     local reason = payload.reason
 
     self:_ResetSessionState("remote_end:" .. tostring(reason or "unknown"))
+    -- Anything this coordinator sent for the session before ending it is stale.
+    self.state.ended = {
+        sessionId = payload.sessionId,
+        coordinator = payload.coordinator,
+        coordEpoch = payload.coordEpoch,
+    }
 
     if SF.PrintInfo then
         SF:PrintInfo(("Loot Helper session ended by coordinator (%s)."):format(tostring(reason or "no reason given")))

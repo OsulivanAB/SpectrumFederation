@@ -785,6 +785,11 @@ function Sync:_CompleteProfileSnapshot(sender, payload, profile, info)
             tostring(profile:GetProfileName() or profileId), inserted or 0)
     end
 
+    -- Captures held until this profile arrived.
+    if self._ReleaseHeldCaptures then
+        self:_ReleaseHeldCaptures(profileId)
+    end
+
     -- Now that we actually have the profile, run the normal sync assessment path:
     -- - if missing logs, it will Request MissingLogs()
     -- - if fully synced, it will whisper HAVE_PROFILE to coordinator

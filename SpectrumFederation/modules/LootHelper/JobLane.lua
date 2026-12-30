@@ -311,6 +311,7 @@ function Jobs.Finish(key)
         return
     end
     draining = true
+    local later = {}
     while Jobs.IsPending(key) do
         if active then
             Advance(active)
@@ -321,10 +322,15 @@ function Jobs.Finish(key)
             end
             if item.run then
                 active = item
+            elseif item.later then
+                later[#later + 1] = item
             else
                 Execute(item)
             end
         end
+    end
+    for i = 1, #later do
+        Push(later[i])
     end
     draining = false
     Schedule()
@@ -389,6 +395,14 @@ function Jobs.Defer(key, call)
     Push({ key = key, call = call })
     Schedule()
     return true
+end
+
+-- Queue a call that nothing waits for, behind everything queued now. It never
+-- runs inside a forced drain, and runs on a later frame even when nothing is
+-- pending. The caller limits how many it queues.
+function Jobs.Later(key, call)
+    Push({ key = key, call = call, bounded = true, later = true })
+    Schedule()
 end
 
 -- Like Defer for calls whose number the caller limits. They do not count

@@ -569,10 +569,11 @@ do
     check(jobs.HasJob("profile:" .. a.profileId), "capture: importing")
     local history = b:History("1700000700-1", WINNER, 10960)
     local canonical = assert(b.SF.LootLog.BuildRCLootCouncilCanonical(COORD, WINNER, history))
-    equal(Integration.ProcessCanonicalAward(canonical, "test"), "recorded", "capture: the award is recorded")
-    check(b:Profile() ~= nil and b:Profile()._rcAwardIndex[canonical.awardKey] ~= nil,
-        "capture: in the finished profile")
+    equal(Integration.ProcessCanonicalAward(canonical, "test"), "held", "capture: the award waits")
+    check(jobs.HasJob("profile:" .. a.profileId) and b:Profile() == nil, "capture: the import is not finished for it")
     Drain(w, b)
+    check(b:Profile() ~= nil and b:Profile()._rcAwardIndex[canonical.awardKey] ~= nil,
+        "capture: it is in the finished profile")
     equal(#w.errors, 0, "capture: no errors")
 end
 
@@ -1720,6 +1721,640 @@ do
     Drain(w, b)
     check(not b.Sync.state.active, "leave with a change queued: the session is not rejoined")
     NoErrors(w, "leave with a change queued")
+end
+
+------------------------------------------------------------------------------
+-- Nothing sent before a session ended may reopen it
+------------------------------------------------------------------------------
+-- The coordinator toggles safe mode, so its heartbeats carry revision 2. One
+-- heartbeat is held back on the way and delivered after the session has ended.
+local function LateAfterEnd(waiting, late_type)
+    local w, a, b, jobs = Raid()
+    StartJoin(w, a)
+    if not waiting then Drain(w, b) end
+    if waiting then
+        w.now = w.now + 1
+        assert(a:Profile():getMemberByID(WINNER):IncrementPoints({ profile = a:Profile() }))
+        w:Run(2)
+    end
+    local late
+    w.drop = function(message, peer)
+        if peer == b and message.msgType == "SES_HEARTBEAT" then
+            local mode = message.payload.safeMode
+            if mode and mode.rev == 2 then late = H.Copy(message.payload) end
+            return true
+        end
+        return false
+    end
+    assert(a.Sync:SetSessionSafeModeEnabled(true, "test"))
+    w:Run(2)
+    assert(a.Sync:SetSessionSafeModeEnabled(false, "test"))
+    w:Run(120)
+    assert(late, "captured a heartbeat")
+    assert(a.Sync:EndSession("test", true))
+    w:Run(3)
+    b.Sync:OnControlMessage(a.id, "SES_HEARTBEAT", late, "RAID")
+    if waiting then check(jobs.HasJob("profile:" .. a.profileId), "late heartbeat: nothing is forced") end
+    Drain(w, b)
+    local label = waiting and "late heartbeat behind a queued end" or "late heartbeat after an end"
+    check(not b.Sync.state.active, label .. ": the session stays ended")
+    NoErrors(w, label)
+    return w, a, b
+end
+LateAfterEnd(true)
+LateAfterEnd(false)
+
+-- Nor may the announcement that opened it, or a reannouncement, arriving late.
+for _, waiting in ipairs({ true, false }) do
+    for _, msgType in ipairs({ "SES_START", "SES_REANNOUNCE" }) do
+        local label = "late " .. msgType .. (waiting and " behind a queued end" or " after an end")
+        local w, a, b, jobs = Raid()
+        StartJoin(w, a)
+        if not waiting then Drain(w, b) end
+        if waiting then
+            w.now = w.now + 1
+            assert(a:Profile():getMemberByID(WINNER):IncrementPoints({ profile = a:Profile() }))
+            w:Run(2)
+        end
+        if msgType == "SES_REANNOUNCE" then
+            a.Sync:ReannounceSession()
+            w:Run(2)
+        end
+        local late = H.Copy(assert(Sent(w, a.id, msgType)[1], label).payload)
+        -- A revision newer than anything seen, so it is not taken for a repeat.
+        late.safeMode = { enabled = true, rev = 3 }
+        assert(a.Sync:EndSession("test", true))
+        w:Run(3)
+        b.Sync:OnControlMessage(a.id, msgType, late, "RAID")
+        Drain(w, b)
+        check(not b.Sync.state.active, label .. ": the session stays ended")
+        check(not b.Sync:IsSessionSafeModeEnabled(), label .. ": nothing of it applies")
+        NoErrors(w, label)
+    end
+end
+
+-- A later epoch is not stale: the coordinator took the session back after a
+-- successor that had missed the end.
+do
+    local w, a, b = Raid()
+    StartJoin(w, a)
+    Drain(w, b)
+    local state = b.Sync.state
+    local sid, pid, epoch = state.sessionId, state.profileId, state.coordEpoch
+    assert(a.Sync:EndSession("test", true))
+    w:Run(3)
+    Drain(w, b)
+    b.Sync:OnControlMessage(a.id, "COORD_TAKEOVER",
+        { sessionId = sid, profileId = pid, coordinator = a.id, coordEpoch = epoch + 2 }, "RAID")
+    Drain(w, b)
+    check(b.Sync.state.active, "taken back: followed")
+    equal(b.Sync.state.coordEpoch, epoch + 2, "taken back: at the later epoch")
+    NoErrors(w, "taken back")
+end
+
+-- Late ones must not use up the places of what the coordinator sends next.
+do
+    local w, a, b, jobs = Raid()
+    StartJoin(w, a)
+    w.now = w.now + 1
+    assert(a:Profile():getMemberByID(WINNER):IncrementPoints({ profile = a:Profile() }))
+    w:Run(2)
+    local old = H.Copy(Sent(w, a.id, "SES_START")[1].payload)
+    assert(a.Sync:EndSession("test", true))
+    w:Run(3)
+    for i = 1, 8 do
+        local late = H.Copy(old)
+        late.safeMode = { enabled = i % 2 == 1, rev = 2 + i }
+        b.Sync:OnControlMessage(a.id, "SES_REANNOUNCE", late, "RAID")
+    end
+    assert(a.Sync:StartSession(a.profileId))
+    w.drop = function(message, peer) return peer == b and message.msgType == "SES_HEARTBEAT" end
+    w:Run(3)
+    Drain(w, b)
+    check(b.Sync.state.active, "late flood: the next session is followed")
+    equal(b.Sync.state.sessionId, a.Sync.state.sessionId, "late flood: by its id")
+    NoErrors(w, "late flood")
+end
+
+-- The coordinator's next session is not mistaken for the old one, and the late
+-- heartbeat does not disturb it.
+do
+    local w, a, b, jobs = Raid()
+    StartJoin(w, a)
+    w.now = w.now + 1
+    assert(a:Profile():getMemberByID(WINNER):IncrementPoints({ profile = a:Profile() }))
+    w:Run(2)
+    local old = H.Copy(Sent(w, a.id, "SES_START")[1].payload)
+    assert(a.Sync:EndSession("test", true))
+    w:Run(3)
+    assert(a.Sync:StartSession(a.profileId))
+    w:Run(3)
+    local sid = a.Sync.state.sessionId
+    assert(sid ~= old.sessionId, "a new session id")
+    b.Sync:OnControlMessage(a.id, "SES_START", old, "RAID")
+    Drain(w, b)
+    w:Run(5)
+    Drain(w, b)
+    equal(b.Sync.state.sessionId, sid, "next session: it is the one followed")
+    check(b.Sync.state.active, "next session: active")
+    NoErrors(w, "next session")
+end
+
+-- An end from someone who is not the coordinator must not shut the
+-- coordinator out.
+for _, waiting in ipairs({ true, false }) do
+    local label = "forged end" .. (waiting and " while importing" or "")
+    local w, a, b, jobs = Raid()
+    w:Peer(FILLER)
+    StartJoin(w, a)
+    if waiting then
+        w.now = w.now + 1
+        assert(a:Profile():getMemberByID(WINNER):IncrementPoints({ profile = a:Profile() }))
+        w:Run(2)
+    else
+        Drain(w, b)
+    end
+    local state = b.Sync.state
+    b.Sync:OnControlMessage(FILLER, "SES_END", { sessionId = state.sessionId, profileId = state.profileId,
+        coordinator = FILLER, coordEpoch = state.coordEpoch + 1 }, "RAID")
+    assert(a.Sync:SetSessionSafeModeEnabled(true, "test"))
+    w:Run(120)
+    Drain(w, b)
+    w:Run(120)
+    Drain(w, b)
+    check(b.Sync.state.active, label .. ": the coordinator is still followed")
+    equal(b.Sync.state.coordinator, a.id, label .. ": and is the coordinator")
+    check(b.Sync:IsSessionSafeModeEnabled(), label .. ": its safe mode applies")
+    NoErrors(w, label)
+end
+
+-- An end that will be rejected at its turn does not discard what follows it.
+do
+    local w, a, b, jobs, c = Raid({ control = true })
+    StartJoin(w, a)
+    w.now = w.now + 1
+    assert(a:Profile():getMemberByID(WINNER):IncrementPoints({ profile = a:Profile() }))
+    w:Run(2)
+    local state = b.Sync.state
+    local sid, pid, epoch = state.sessionId, state.profileId, state.coordEpoch
+    w.drop = function(message, peer) return peer == b end
+    b.Sync:OnControlMessage(c.id, "COORD_TAKEOVER",
+        { sessionId = sid, profileId = pid, coordinator = c.id, coordEpoch = epoch + 1 }, "RAID")
+    b.Sync:OnControlMessage(a.id, "SES_END",
+        { sessionId = sid, profileId = pid, coordinator = a.id, coordEpoch = epoch }, "RAID")
+    b.Sync:OnControlMessage(c.id, "SES_HEARTBEAT", { sessionId = sid, profileId = pid, coordinator = c.id,
+        coordEpoch = epoch + 1, safeMode = { enabled = true, rev = 1 } }, "RAID")
+    Drain(w, b)
+    check(b.Sync.state.active, "stale end: the session continues")
+    equal(b.Sync.state.coordinator, c.id, "stale end: under the new coordinator")
+    check(b.Sync:IsSessionSafeModeEnabled(), "stale end: and its safe mode applies")
+    NoErrors(w, "stale end")
+end
+
+-- A repeat with an older safe mode revision does not replace a newer one.
+do
+    local w, a, b, c, jobs, Send = CapturedLogs(1)
+    Send(1)
+    local beats = {}
+    w.drop = function(message, peer)
+        if peer ~= b then return false end
+        if message.msgType == "SES_HEARTBEAT" then
+            local mode = message.payload.safeMode
+            if mode and mode.rev > 0 then beats[mode.rev] = H.Copy(message.payload) end
+        end
+        return message.msgType == "SES_HEARTBEAT" or message.msgType == "SAFE_MODE_SET"
+    end
+    assert(a.Sync:SetSessionSafeModeEnabled(true, "test"))
+    w:Run(120)
+    assert(a.Sync:SetSessionSafeModeEnabled(false, "test"))
+    w:Run(120)
+    assert(beats[1] and beats[2], "captured both revisions")
+    b.Sync:OnControlMessage(a.id, "SES_HEARTBEAT", beats[2], "RAID")
+    b.Sync:OnControlMessage(a.id, "SES_HEARTBEAT", beats[1], "RAID")
+    Drain(w, b)
+    check(not b.Sync:IsSessionSafeModeEnabled(), "older revision: the newer one stands")
+    equal(b.Sync:_EnsureSafeModeState().sessionRev, 2, "older revision: at its revision")
+    NoErrors(w, "older revision")
+end
+
+-- In the order they were sent, both apply and the newer one stands.
+do
+    local w, a, b, c, jobs, Send = CapturedLogs(1)
+    Send(1)
+    local state = b.Sync.state
+    local function Heartbeat(rev, enabled)
+        b.Sync:OnControlMessage(a.id, "SES_HEARTBEAT", { sessionId = state.sessionId, profileId = state.profileId,
+            coordinator = a.id, coordEpoch = state.coordEpoch, safeMode = { enabled = enabled, rev = rev } }, "RAID")
+    end
+    Heartbeat(4, false)
+    Heartbeat(5, true)
+    Heartbeat(5, true)
+    Heartbeat(4, false)
+    Drain(w, b)
+    check(b.Sync:IsSessionSafeModeEnabled(), "revisions in order: the newest stands")
+    equal(b.Sync:_EnsureSafeModeState().sessionRev, 5, "revisions in order: at its revision")
+    NoErrors(w, "revisions in order")
+end
+
+-- Nor does a repeat sent earlier, at the same revision.
+do
+    local w, a, b, c, jobs, Send = CapturedLogs(1)
+    Send(1)
+    local state = b.Sync.state
+    local seen = {}
+    local handler = b.Sync.HandleSessionHeartbeat
+    b.Sync.HandleSessionHeartbeat = function(self, sender, payload)
+        if payload.marker then seen[#seen + 1] = payload.marker end
+        return handler(self, sender, payload)
+    end
+    local function Heartbeat(marker, sentAt)
+        b.Sync:OnControlMessage(a.id, "SES_HEARTBEAT", { sessionId = state.sessionId, profileId = state.profileId,
+            coordinator = a.id, coordEpoch = state.coordEpoch + 1, sentAt = sentAt, marker = marker }, "RAID")
+    end
+    Heartbeat(1, 100)
+    Heartbeat(2, 130)
+    Heartbeat(3, 110)
+    Drain(w, b)
+    equal(table.concat(seen, ","), "2", "sent earlier: the latest one stays")
+    NoErrors(w, "sent earlier")
+end
+
+------------------------------------------------------------------------------
+-- RC awards received while the profile is still being imported
+------------------------------------------------------------------------------
+local function Capture(w, peer, ml)
+    peer.env.SpectrumFederation = peer.SF
+    local ns = {}
+    LoadInto(peer, "SpectrumFederation_RCLootCouncilIntegration/Integration.lua",
+        "SpectrumFederation_RCLootCouncilIntegration", ns)
+    local Integration = ns.RCLootCouncilIntegration
+    peer.env.RCLootCouncil = { masterLooter = ml }
+    local wire = {}
+    -- The harness has no compression libraries; only the decoding is replaced.
+    Integration.DecodeHistoryPayload = function(raw) return wire[raw] end
+    local function Remote(history, sender, winner)
+        local raw = "rc" .. tostring(history.id)
+        wire[raw] = { ok = true, command = "history", winner = winner or WINNER, history = history }
+        return Integration.HandleIncomingMessage("RCLC", raw, "RAID", sender or ml)
+    end
+    return Integration, Remote
+end
+
+local function AwardRows(peer, profileId)
+    local profile = peer.SF.lootHelperDB.profiles[profileId or peer.profileId]
+    local rc, bonus = {}, {}
+    for _, log in ipairs(profile and profile._lootLogs or {}) do
+        local data = log:GetEventData()
+        if log:GetEventType() == "RC_LOOT_COUNCIL" then rc[data.awardKey] = (rc[data.awardKey] or 0) + 1 end
+        if log:GetEventType() == "BONUS_ROLL" then bonus[data.awardKey] = (bonus[data.awardKey] or 0) + 1 end
+    end
+    return rc, bonus
+end
+
+local function Key(peer, ml, history, winner, bonus)
+    local build = bonus and peer.SF.LootLog.BuildBonusRollCanonical or peer.SF.LootLog.BuildRCLootCouncilCanonical
+    return assert(build(ml, winner or WINNER, history)).awardKey
+end
+
+do
+    local w, a, b, jobs, c = Raid({ control = true })
+    local Integration, Remote = Capture(w, b, COORD)
+    local _, Reference = Capture(w, c, COORD)
+    StartJoin(w, a)
+    assert(jobs.HasJob("profile:" .. a.profileId) and c:Profile(), "importing")
+    local first = b:History("1700000700-1", WINNER, 10960)
+    local bonus = b:History("1700000700-2", WINNER, 10961, { responseID = "BONUS_ROLL" })
+    local mine = b:History("1700000700-3", WINNER, 10962)
+    equal(Remote(H.Copy(first)), "held", "capture: a remote award waits")
+    equal(Remote(H.Copy(bonus)), "held", "capture: a remote bonus roll waits")
+    equal(Integration.HandleLocalHistory(H.Copy(mine), WINNER), "held", "capture: a local award waits")
+    equal(Remote(H.Copy(first)), "duplicate", "capture: a repeat is held once")
+    equal(Remote(b:History("1700000700-4", WINNER, 10963), FILLER), "not_ml", "capture: another sender is refused")
+    check(jobs.HasJob("profile:" .. a.profileId), "capture: nothing was finished early")
+    equal(b:Profile(), nil, "capture: nothing is stored yet")
+    Drain(w, b)
+    Reference(H.Copy(first))
+    Reference(H.Copy(bonus))
+    local rc, bonusRows = AwardRows(b)
+    local localKey = Key(b, b.id, mine)
+    equal(rc[Key(b, COORD, first)], 1, "capture: the remote award is recorded once")
+    equal(bonusRows[Key(b, COORD, bonus, WINNER, true)], 1, "capture: the bonus roll once")
+    equal(rc[localKey], 1, "capture: the local award once")
+    equal(rc[Key(b, COORD, b:History("1700000700-4", WINNER, 10963))], nil, "capture: the refused one never")
+    equal(Remote(H.Copy(first)), "seen", "capture: and it is remembered")
+    -- The same awards on a client that had the profile give the same rows,
+    -- and the next award behaves the same on both.
+    local nextAward = b:History("1700000700-5", WINNER, 10964)
+    Remote(H.Copy(nextAward))
+    Reference(H.Copy(nextAward))
+    local function Row(peer, key)
+        for _, log in ipairs(peer:Profile()._lootLogs) do
+            if log:GetEventData().awardKey == key and log:GetEventType() ~= "BIS_OUTCOME" then
+                return Canon(log:ToTable())
+            end
+        end
+    end
+    for label, history in pairs({ award = first, ["bonus roll"] = bonus, ["next award"] = nextAward }) do
+        local key = Key(b, COORD, history, WINNER, label == "bonus roll")
+        check(Row(b, key) ~= nil, "parity: " .. label .. " row")
+        equal(Row(b, key), Row(c, key), "parity: " .. label .. " matches an immediate capture")
+        equal(tostring((b:OutcomeFor(key))), tostring((c:OutcomeFor(key))), "parity: " .. label .. " outcome")
+    end
+    NoErrors(w, "capture")
+end
+
+-- A leave keeps what was captured, without finishing the import for it.
+do
+    local w, a, b, jobs = Raid()
+    local _, Remote = Capture(w, b, COORD)
+    StartJoin(w, a)
+    local history = b:History("1700000701-1", WINNER, 10970)
+    equal(Remote(H.Copy(history)), "held", "capture then leave: held")
+    b.Sync:Disable()
+    check(jobs.HasJob("profile:" .. a.profileId), "capture then leave: not finished")
+    Drain(w, b)
+    equal(AwardRows(b, a.profileId)[Key(b, COORD, history)], 1, "capture then leave: recorded in its profile")
+    NoErrors(w, "capture then leave")
+end
+
+-- A leave that finishes for other messages does not record captures in the
+-- same frame.
+do
+    local w, a, b, jobs = Raid()
+    local _, Remote = Capture(w, b, COORD)
+    StartJoin(w, a)
+    w.now = w.now + 1
+    assert(a:Profile():getMemberByID(WINNER):IncrementPoints({ profile = a:Profile() }))
+    w:Run(2)
+    local history = b:History("1700000702-1", WINNER, 10971)
+    equal(Remote(H.Copy(history)), "held", "forced finish: held")
+    b.Sync:Disable()
+    check(b.SF.lootHelperDB.profiles[a.profileId] ~= nil, "forced finish: the import finished")
+    equal(AwardRows(b, a.profileId)[Key(b, COORD, history)], nil, "forced finish: the capture is not written with it")
+    Drain(w, b)
+    equal(AwardRows(b, a.profileId)[Key(b, COORD, history)], 1, "forced finish: it is written afterwards")
+    NoErrors(w, "forced finish")
+end
+
+-- A reset discards captures with the data they belonged to.
+do
+    local w, a, b = Raid()
+    local _, Remote = Capture(w, b, COORD)
+    StartJoin(w, a)
+    equal(Remote(b:History("1700000703-1", WINNER, 10972)), "held", "capture then reset: held")
+    b.SF:ResetAllLootHelperSettings()
+    Drain(w, b)
+    equal(next(b.SF.lootHelperDB.profiles), nil, "capture then reset: nothing comes back")
+    b.Sync:Disable()
+    b.Sync:Enable()
+    a.Sync:ReannounceSession()
+    w:Run(60)
+    Drain(w, b)
+    check(b.SF.lootHelperDB.profiles[a.profileId] ~= nil, "capture then reset: the profile returned")
+    equal(AwardRows(b, a.profileId)[Key(b, COORD, b:History("1700000703-1", WINNER, 10972))], nil,
+        "capture then reset: not written when the profile returns")
+    NoErrors(w, "capture then reset")
+end
+
+-- A failed import keeps the capture for the retry.
+do
+    local w, a, b = Raid()
+    local _, Remote = Capture(w, b, COORD)
+    local original = b.SF.LootProfile._originals.ImportSnapshot
+    local calls = 0
+    b.SF.LootProfile._originals.ImportSnapshot = function(...)
+        calls = calls + 1
+        if calls == 1 then
+            b.SF.LootJobs.Step()
+            error("simulated import failure")
+        end
+        return original(...)
+    end
+    StartJoin(w, a)
+    local history = b:History("1700000704-1", WINNER, 10973)
+    local more = { b:History("1700000704-2", WINNER, 10974), b:History("1700000704-3", WINNER, 10975) }
+    equal(Remote(H.Copy(history)), "held", "capture then failure: held")
+    for _, item in ipairs(more) do Remote(H.Copy(item)) end
+    Drain(w, b)
+    w.errors = {}
+    local most, last = 0, 0
+    local function Written()
+        local rows = AwardRows(b, a.profileId)
+        local n = rows[Key(b, COORD, history)] or 0
+        for _, item in ipairs(more) do n = n + (rows[Key(b, COORD, item)] or 0) end
+        return n
+    end
+    for _ = 1, 60 do
+        w:Run(0.5)
+        while #b.nextFrame > 0 do
+            Frame(w, b)
+            local now = Written()
+            most, last = math.max(most, now - last), now
+        end
+    end
+    equal(most, 1, "capture then failure: one written per frame")
+    equal(last, 3, "capture then failure: all written after the retry")
+    equal(AwardRows(b, a.profileId)[Key(b, COORD, history)], 1, "capture then failure: recorded after the retry")
+    NoErrors(w, "capture then failure")
+end
+
+-- The session moves to another profile this client lacks. What was captured
+-- after that goes to the new profile once it arrives, and what was captured
+-- before stays with the old one.
+do
+    local w, a, b, jobs = Raid()
+    local _, Remote = Capture(w, b, COORD)
+    StartJoin(w, a)
+    local first = a.profileId
+    w.now = w.now + 1
+    assert(a:Profile():getMemberByID(WINNER):IncrementPoints({ profile = a:Profile() }))
+    w:Run(2)
+    local before = b:History("1700000705-1", WINNER, 10974)
+    equal(Remote(H.Copy(before)), "held", "profile change: held for the old one")
+    assert(a.Sync:EndSession("test", true))
+    w:Run(3)
+    a:CreateProfile("Second", MEMBERS, { JOINER, CONTROL })
+    History(w, a, 8)
+    local second = a.profileId
+    assert(a.Sync:StartSession(second))
+    w:Run(3)
+    local after = b:History("1700000705-2", WINNER, 10975)
+    equal(Remote(H.Copy(after)), "held", "profile change: held for the new one")
+    check(jobs.HasJob("profile:" .. first), "profile change: nothing was finished early")
+    Drain(w, b)
+    check(b.SF.lootHelperDB.profiles[second] == nil, "profile change: the new profile is still on its way")
+    local parked = b:History("1700000705-3", WINNER, 10978)
+    equal(Remote(H.Copy(parked)), "held", "profile change: a later one waits for it too")
+    w:Run(15)
+    Drain(w, b)
+    local one, two = AwardRows(b, first), AwardRows(b, second)
+    equal(one[Key(b, COORD, before)], 1, "profile change: the old profile has the earlier award")
+    equal(two[Key(b, COORD, before)], nil, "profile change: and only it")
+    equal(two[Key(b, COORD, after)], 1, "profile change: the new profile has the later award")
+    equal(two[Key(b, COORD, parked)], 1, "profile change: and the one sent while it was on its way")
+    equal(one[Key(b, COORD, after)], nil, "profile change: and only it")
+    NoErrors(w, "profile change")
+end
+
+-- Both profiles are queued for import: each capture follows its own.
+do
+    local w, a, b, jobs = Raid()
+    local _, Remote = Capture(w, b, COORD)
+    StartJoin(w, a)
+    local first = a.profileId
+    local before = b:History("1700000706-1", WINNER, 10976)
+    Remote(H.Copy(before))
+    assert(a.Sync:EndSession("test", true))
+    w:Run(3)
+    a:CreateProfile("Second", MEMBERS, { JOINER, CONTROL })
+    History(w, a, 8)
+    local second = a.profileId
+    assert(a.Sync:StartSession(second))
+    w:Run(15)
+    local after = b:History("1700000706-2", WINNER, 10977)
+    equal(Remote(H.Copy(after)), "held", "two imports: held")
+    Drain(w, b)
+    w:Run(15)
+    Drain(w, b)
+    equal(AwardRows(b, first)[Key(b, COORD, before)], 1, "two imports: the first profile")
+    equal(AwardRows(b, second)[Key(b, COORD, after)], 1, "two imports: the second profile")
+    equal(AwardRows(b, second)[Key(b, COORD, before)], nil, "two imports: not crossed")
+    NoErrors(w, "two captures")
+end
+
+-- A capture is not written before what arrived ahead of it, even while earlier
+-- ones are still being written.
+do
+    local w, a, b, jobs = Raid()
+    local _, Remote = Capture(w, b, COORD)
+    StartJoin(w, a)
+    local one, two = b:History("1700000708-1", WINNER, 10980), b:History("1700000708-2", WINNER, 10981)
+    Remote(H.Copy(one))
+    Remote(H.Copy(two))
+    local frames = 0
+    while (AwardRows(b, a.profileId)[Key(b, COORD, one)] or 0) == 0 do
+        Frame(w, b)
+        frames = frames + 1
+        assert(frames < 100000, "the first capture is written")
+    end
+    equal(AwardRows(b, a.profileId)[Key(b, COORD, two)], nil, "place: the second is still waiting")
+    -- The next award arrives after the session stops recording awards.
+    w.now = w.now + 1
+    assert(a:Profile():SetRCLootCouncilRecordAwards(false))
+    w:Run(2)
+    local three = b:History("1700000708-3", WINNER, 10982)
+    equal(Remote(H.Copy(three)), "held", "place: the third is held")
+    Drain(w, b)
+    check(not b:Profile():GetRCLootCouncilIntegrationConfig().recordAwards, "place: the change arrived")
+    equal(AwardRows(b, a.profileId)[Key(b, COORD, three)], nil, "place: the later award follows it")
+    equal(AwardRows(b, a.profileId)[Key(b, COORD, two)], 1, "place: the earlier one did not")
+    NoErrors(w, "place")
+end
+
+-- The number held is limited and reaching it forces nothing.
+do
+    local w, a, b, jobs = Raid()
+    local _, Remote = Capture(w, b, COORD)
+    StartJoin(w, a)
+    local held, full, keys = 0, 0, {}
+    for i = 1, 260 do
+        local history = b:History("1700000707-" .. i, WINNER, 11000 + i)
+        local result = Remote(history)
+        if result == "held" then
+            held = held + 1
+            keys[#keys + 1] = Key(b, COORD, history)
+        end
+        if result == "full" then full = full + 1 end
+    end
+    equal(held, 200, "capture limit: held")
+    equal(full, 60, "capture limit: the rest refused")
+    check(jobs.HasJob("profile:" .. a.profileId), "capture limit: nothing was finished")
+    local function Written()
+        local rows, n = AwardRows(b, a.profileId), 0
+        for i = 1, #keys do n = n + (rows[keys[i]] or 0) end
+        return n
+    end
+    local most, order, last = 0, true, 0
+    while #b.nextFrame > 0 do
+        Frame(w, b)
+        local now = Written()
+        most = math.max(most, now - last)
+        -- Arrival order: the written ones are always the earliest.
+        local rows = AwardRows(b, a.profileId)
+        if now > 0 and (not rows[keys[now]] or (keys[now + 1] and rows[keys[now + 1]])) then order = false end
+        last = now
+    end
+    equal(last, 200, "capture limit: all held awards written")
+    check(order, "capture limit: in arrival order")
+    equal(most, 1, "capture limit: one award written per frame")
+    NoErrors(w, "capture limit")
+end
+
+-- An end that will be rejected at its turn does not make a capture look as if
+-- the session were over.
+do
+    local w, a, b, jobs, c = Raid({ control = true })
+    local _, Remote = Capture(w, b, COORD)
+    StartJoin(w, a)
+    w.now = w.now + 1
+    assert(a:Profile():getMemberByID(WINNER):IncrementPoints({ profile = a:Profile() }))
+    w:Run(2)
+    local state = b.Sync.state
+    local sid, pid, epoch = state.sessionId, state.profileId, state.coordEpoch
+    w.drop = function(message, peer) return peer == b end
+    b.Sync:OnControlMessage(c.id, "COORD_TAKEOVER",
+        { sessionId = sid, profileId = pid, coordinator = c.id, coordEpoch = epoch + 1 }, "RAID")
+    b.Sync:OnControlMessage(a.id, "SES_END",
+        { sessionId = sid, profileId = pid, coordinator = a.id, coordEpoch = epoch }, "RAID")
+    local history = b:History("1700000709-1", WINNER, 10983)
+    equal(Remote(H.Copy(history)), "held", "stale end capture: held")
+    Drain(w, b)
+    equal(AwardRows(b, pid)[Key(b, COORD, history)], 1, "stale end capture: recorded")
+    NoErrors(w, "stale end capture")
+end
+
+-- A linked owner outside the admin list is never given a way to announce a
+-- takeover or a session, so sharing the members' places costs it neither.
+do
+    local w, a, b, d = OwnerAltRaid(true)
+    Drain(w, b)
+    check(d:Profile():IsEffectiveOwner(d.id), "owner alt takeover: the alt is the owner")
+    check(not d.Sync:CanSelfCoordinate(a.profileId), "owner alt takeover: it cannot coordinate")
+    local before = #w.sent
+    check(not d.Sync:TakeoverSession(d.Sync.state.sessionId, a.profileId, "test"), "owner alt takeover: refused")
+    d.Sync:StartSession(a.profileId)
+    w:Run(3)
+    local announced = 0
+    for i = before + 1, #w.sent do
+        local m = w.sent[i]
+        if m.from == d.id and (m.msgType == "COORD_TAKEOVER" or m.msgType == "SES_START") then
+            announced = announced + 1
+        end
+    end
+    equal(announced, 0, "owner alt takeover: nothing is announced")
+    NoErrors(w, "owner alt takeover")
+end
+
+------------------------------------------------------------------------------
+-- A lone owner loot-mode change and a leave
+------------------------------------------------------------------------------
+do
+    local w, a, b, d, jobs = OwnerAltRaid(true)
+    w.now = w.now + 1
+    assert(d:Profile():SetLootMode(REWARD))
+    w:Run(2)
+    b.Sync:Disable()
+    Drain(w, b)
+    local missed = b:Profile():GetLootMode() ~= REWARD
+    w.drop = nil
+    b.Sync:Enable()
+    w:Run(200)
+    Drain(w, b)
+    w:Run(200)
+    Drain(w, b)
+    check(missed, "lone change then leave: it is not applied at the time")
+    equal(b:Profile():GetLootMode(), REWARD, "lone change then leave: catch-up brings it back")
+    NoErrors(w, "lone change then leave")
 end
 
 finish()

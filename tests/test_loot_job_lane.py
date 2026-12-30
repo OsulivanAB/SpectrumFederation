@@ -11,9 +11,9 @@ LUA_TESTS = ROOT / "tests" / "lua" / "loot_job_lane_tests.lua"
 
 
 def test_loot_job_lane_lua():
-    lua = shutil.which("lua5.1") or shutil.which("lua")
+    lua = shutil.which("lua5.1")
     if not lua:
-        pytest.skip("Lua 5.1 is not installed")
+        pytest.fail("lua5.1 is required to execute the loot job lane tests")
 
     result = subprocess.run(
         [lua, str(LUA_TESTS)],
