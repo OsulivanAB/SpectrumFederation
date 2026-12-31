@@ -8142,8 +8142,11 @@ function testStaleBonusProjectionIsDropped()
     local rebuilt = profile:ApplyIdentityProjection()
     local occupied = SF.LootHelperBis.LiveOccupancyFromProjection(rebuilt, WINNER)
     assertEq(occupied.Head, nil, "the rebuilt projection does not keep the bonus helm")
+    local replays = SF.LootHelperIdentity.replayCount
     assertEq(profile:NormalizePersistedLegacyBonusRolls(), 0, "a second normalization does not append")
     assertTrue(type(profile._identityProjection) == "table", "the rebuilt projection stays cached")
+    assertTrue(profile:ApplyIdentityProjection() == rebuilt, "a valid saved projection is reused as it is")
+    assertEq(SF.LootHelperIdentity.replayCount, replays, "reusing it replays nothing")
     local unrelated = makeProfile("UnrelatedProjection")
     unrelated._identityProjection = {
         bis = {

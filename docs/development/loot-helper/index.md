@@ -79,6 +79,12 @@ Stored log rows are facts. Every writer stores its row before it returns.
 Totals, attendance, gear state and BiS assignments are derived from those rows.
 
 - A row that can be applied exactly is fanned out to the current view at once.
+  Every stored row is judged, whatever its type, because any row can change the
+  causal order of the others. The view records what it counted (`frontier`, saved
+  with it, beside `_causalDependents`). A row that something counted depends on
+  cannot be applied exactly, and neither can anything order-sensitive after it
+  until a replay. Sums and award pool entries still go on at once. A saved view
+  without that record is recalculated once when it is loaded.
 - Anything else marks the view as updating (`_derivedStale`, saved with the
   profile). `Derivation.lua` replays a copy of the history in a background job
   and publishes the whole result in one step, then applies rows written
@@ -123,11 +129,15 @@ Background work is only as good as what it was computed from:
 - A new row is applied on top of a pending result. A replaced row (an integrity
   repair) cannot be, so a running recalculation or award scan is discarded and
   repeated, and a pending backfill checks the awards of that row again.
-- A new row is applied to the view directly only when no stored row is already
-  waiting on it. Otherwise the view is recalculated.
 - Reset All cancels imports still being built; they are not stored.
-- A first import is stored only if the snapshot would still be accepted when the build ends: same session, sender in the group and still a trusted route, request still pending.
-- A row is applied on top of a view only if nothing the view has counted causally follows it, and only for characters already on the roster. Otherwise the view is replayed, which decides order and membership.
+- A first import is stored only if the snapshot would still be accepted when the
+  build ends: same session, sender in the group and still a trusted route,
+  request still pending.
+- A new row does not restart a queued or running recalculation: the job copies it
+  or applies it to its own result. A replaced row, or a changed header, does.
+- Gear edits and other order-sensitive rows are applied directly only when they
+  also sort after every stored row and name a character already on the roster.
+  Otherwise replay decides order and membership.
 - RC awards and bonus rolls seen while a live session's profile is not stored (before it first arrives, or after Reset All or deletion) are saved and recorded once it is. Reset All and deletion clear only what was saved by then.
 
 The sync summaries, the scan for undecided awards and the Loot Logs list of a

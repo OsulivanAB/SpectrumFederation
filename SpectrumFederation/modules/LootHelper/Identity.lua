@@ -2417,10 +2417,11 @@ function Identity.Replay(logs, opts)
         partition = partition,
         bisAppendRank = #ordered,
         raidPresence = raidPresence,
+        frontier = seen,
     }
     armorInputs[result] = {
         localOrigin = localOrigin, events = identityArmorEvents,
-        rank = armorRank, top = #ordered, seen = seen,
+        rank = armorRank, top = #ordered,
     }
     RefreshBisDerived(result)
     return result
@@ -2516,29 +2517,44 @@ function Identity.SameIdentity(logs, a, b, result)
     return false
 end
 
+-- A view records what it counted so that it can judge a later row. Its
+-- frontier is, per author, the highest counter it counted or saw another row
+-- observe. It is saved with the view, beside profile._causalDependents (which
+-- rows name which). A row goes on top of a view only if nothing counted depends
+-- on it. A view missing either record cannot tell.
+
 -- True when something the view counted causally follows this row. Replay places
--- such a row earlier, so it cannot be applied on top.
-local function LandsBehind(inputs, lootLog)
+-- such a row earlier.
+local function LandsBehind(frontier, lootLog)
     local counter = tonumber(GetLogCounter(lootLog))
     if not counter or counter < 1 then
         return false
     end
     local key = CanonicalAuthorKey(GetLogAuthor(lootLog))
-    return key ~= nil and (inputs.seen[key] or 0) >= counter
+    return key ~= nil and (frontier[key] or 0) >= counter
 end
 
--- Every row added to a view is noted. One that lands behind may have reordered
--- the gear rows already there, so their ranks are no longer used.
-local function NoteViewRow(result, lootLog)
-    local inputs = armorInputs[result]
-    if not inputs then
-        return
+-- True when another stored row names this one by id.
+local function IsAwaited(profile, lootLog)
+    local id = GetLogId(lootLog)
+    local index = profile._causalDependents
+    local waiting = id and type(index) == "table" and index[id]
+    if not waiting then
+        return false
     end
-    if LandsBehind(inputs, lootLog) then
-        inputs.reordered = true
+    local byId = profile._logById or {}
+    for dependentId in pairs(waiting) do
+        Identity._reverseDependencyLogVisits = (Identity._reverseDependencyLogVisits or 0) + 1
+        if dependentId ~= id and byId[dependentId] and byId[dependentId] ~= lootLog then
+            return true
+        end
     end
+    return false
+end
+
+local function NoteOrder(frontier, lootLog)
     local author, counter = GetLogAuthor(lootLog), tonumber(GetLogCounter(lootLog))
-    NoteSeen(inputs.seen, author, counter)
+    NoteSeen(frontier, author, counter)
     local data = GetLogData(lootLog)
     local pre = type(data) == "table" and data.preOpAuthorMax
     if type(pre) ~= "table" then
@@ -2551,15 +2567,43 @@ local function NoteViewRow(result, lootLog)
             if counter == observed and Identity.SameAuthor(author, entry.author) then
                 observed = observed - 1
             end
-            NoteSeen(inputs.seen, entry.author, observed)
+            NoteSeen(frontier, entry.author, observed)
         end
     end
 end
 
-function Identity.LandsBehindView(profile, lootLog)
+-- Function True when the current view carries the records described above.
+function Identity.ViewHasOrderProof(profile)
     local result = type(profile) == "table" and profile._identityProjection
-    local inputs = result and armorInputs[result]
-    return inputs ~= nil and LandsBehind(inputs, lootLog)
+    return type(result) == "table" and type(result.frontier) == "table"
+        and type(profile._causalDependents) == "table"
+end
+
+-- Function The view missed a row or could not place one. Until a replay
+-- replaces it, nothing that depends on order is applied to it.
+function Identity.MarkViewBehind(profile)
+    local result = type(profile) == "table" and profile._identityProjection
+    if result then
+        result.behind = true
+    end
+end
+
+-- Function Judge one newly stored row against the view, and record it.
+-- @return boolean true when the row may be applied on top of the view
+function Identity.NoteRowOrder(profile, lootLog)
+    local result = type(profile) == "table" and profile._identityProjection
+    if not result then
+        return true
+    end
+    if not result.behind and (not Identity.ViewHasOrderProof(profile)
+        or LandsBehind(result.frontier, lootLog) or IsAwaited(profile, lootLog))
+    then
+        result.behind = true
+    end
+    if type(result.frontier) == "table" then
+        NoteOrder(result.frontier, lootLog)
+    end
+    return not result.behind
 end
 
 -- Only replay adds a character to the roster, by the ordinary membership rules.
@@ -2570,7 +2614,6 @@ end
 -- Count a row applied to the view. Sums do not depend on order, so only the
 -- caller knows whether an out-of-order row disturbs causal order.
 local function NoteApplied(result, lootLog)
-    NoteViewRow(result, lootLog)
     if type(result.orderedLogs) == "table" then
         result.orderedLogs[#result.orderedLogs + 1] = lootLog
         result.bisAppendRank = #result.orderedLogs
@@ -2782,18 +2825,8 @@ local function ItemAwareFanOutSafe(profile, lootLog)
     if type(profile._causalDependents) ~= "table" then
         Identity.RebuildCausalDependents(profile)
     end
-    local dependents = profile._causalDependents and profile._causalDependents[selfId]
-    if dependents then
-        for dependentId in pairs(dependents) do
-            Identity._reverseDependencyLogVisits = (Identity._reverseDependencyLogVisits or 0) + 1
-            if dependentId ~= selfId and byId[dependentId] and byId[dependentId] ~= lootLog then
-                return false
-            end
-        end
-    end
-    return true
+    return not IsAwaited(profile, lootLog)
 end
-
 Identity.ItemAwareFanOutSafe = ItemAwareFanOutSafe
 
 local function ApplyItemAware(profile, lootLog)
@@ -2878,7 +2911,6 @@ local function ApplyItemAware(profile, lootLog)
     })
     bisState.touched = nil
     result.bisAppendRank = rank
-    NoteViewRow(result, lootLog)
     if type(result.orderedLogs) == "table" then
         result.orderedLogs[#result.orderedLogs + 1] = lootLog
     end
@@ -2932,7 +2964,7 @@ end
 local function ApplyArmor(profile, lootLog)
     local result = profile._identityProjection
     local inputs = result and armorInputs[result]
-    if not (inputs and result.identityOf and result.localArmor and result.partition) or inputs.reordered then
+    if not (inputs and result.identityOf and result.localArmor and result.partition) then
         return false
     end
     local data = GetLogData(lootLog)
@@ -3207,7 +3239,10 @@ function Identity.ApplyToProfileMembers(profile)
     end
     -- Persists admin ids, so run it before any spelling is remapped.
     local legacyAdmins = Identity.EnsureLegacyCanonicalAdmins(profile)
-    return WithRosterSpelling(ProjectOntoRoster, profile, legacyAdmins)
+    local result = WithRosterSpelling(ProjectOntoRoster, profile, legacyAdmins)
+    -- Every view built carries both records it judges later rows by.
+    Identity.RebuildCausalDependents(profile)
+    return result
 end
 
 function Identity.WriteProjection(profile, result)

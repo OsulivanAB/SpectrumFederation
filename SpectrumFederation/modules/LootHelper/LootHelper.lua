@@ -316,6 +316,13 @@ function SF:RehydrateLootHelperDB()
 			if profile.RebuildLogIndex then
 				profile:RebuildLogIndex({ reuseVerifiedFingerprintScan = true })
 			end
+			-- A saved view judges later rows by the dependency index too, which
+			-- the call above drops: restore it while still loading.
+			if profile._identityProjection and self.LootHelperIdentity
+				and self.LootHelperIdentity.RebuildCausalDependents
+			then
+				self.LootHelperIdentity.RebuildCausalDependents(profile)
+			end
 			-- Upgrade path: a 1.5.4 bonus row is already stored, so merge
 			-- dedupe will never insert it again. Followers scan here too.
 			if profile.NormalizePersistedLegacyBonusRolls then
@@ -326,7 +333,8 @@ function SF:RehydrateLootHelperDB()
 				profile:ApplyIdentityProjection()
 			end
 			if profile._derivedStale and self.LootDerivation then
-				self.LootDerivation.Request(profile)
+				-- Not a new change: a job started just above is not restarted.
+				self.LootDerivation.Request(profile, { covered = true })
 			end
 			profile:WarmSyncSummaries()
 			-- Captures held during an import and not yet recorded.

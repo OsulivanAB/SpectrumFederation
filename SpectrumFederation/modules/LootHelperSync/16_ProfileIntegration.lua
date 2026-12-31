@@ -2305,7 +2305,6 @@ function Sync:ImportProfileInSlices(profile, snapshot, opts, done, released, sti
         -- The same order a synchronous import uses: row roles, then replay.
         profile:ApplyRowRoles()
         SF.LootHelperIdentity.ApplyToProfileMembers(profile)
-        SF.LootHelperIdentity.RebuildCausalDependents(profile)
         profile:ComputeAuthorWindowSummary()
         profile:ComputeAuthorMax()
         return { inserted = #unique }
@@ -2533,8 +2532,10 @@ function Sync:RebuildProfile(profileId, reason)
     if projection then
         profile:ApplyIdentityProjection()
     end
+    -- A catch-up batch is only rows, which a job already under way will see.
+    local covered = rebuildReason == "auth_logs"
     if profile.ApplyIdentityProjection and (not projection or Derivation.IsStale(profile)) then
-        Derivation.MarkStale(profile, { overlay = true })
+        Derivation.MarkStale(profile, { overlay = true, covered = covered })
     end
 
     if SF.Debug then
@@ -2565,6 +2566,7 @@ function Sync:RebuildProfile(profileId, reason)
     if rebuildReason ~= "live_update" then
         if Derivation.IsStale(profile) then
             Derivation.Request(profile, {
+                covered = covered,
                 onPublished = function()
                     self:ScheduleIdentityAdminReconcile(profileId)
                 end,

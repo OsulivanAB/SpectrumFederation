@@ -1727,4 +1727,224 @@ for _, case in ipairs({
     equal(#world.errors, 0, case.name .. ": no errors: " .. tostring(world.errors[1]))
 end
 
+-- 10. A row that arrives after another row has already observed it: however it
+-- is stored, the view ends up equal to full replay.
+do
+    local THIRD, WHO = "Yankee-Garona", "Charlie-Garona"
+
+    local function Raid()
+        local world = H.NewWorld()
+        local a, b, d, c = world:Peer(OWNER), world:Peer(ADMIN), world:Peer(THIRD), world:Peer("Zulu-Garona")
+        local roster = { THIRD }
+        for _, id in ipairs(MEMBERS) do roster[#roster + 1] = id end
+        a:CreateProfile("Order", roster)
+        a:Profile():AddAdminMemberId(ADMIN, {})
+        a:Profile():AddAdminMemberId(THIRD, {})
+        assert(a:Profile():LinkCharacters(WHO, "Delta-Garona"))
+        for _, peer in ipairs({ b, d, c }) do peer:ImportFrom(a) end
+        for _, peer in ipairs({ a, b, d, c }) do Settle(world, peer) end
+        return world, a, b, d, c
+    end
+    local function Newest(peer)
+        local rows = peer:Profile()._lootLogs
+        for i = #rows, 1, -1 do
+            if rows[i]:GetAuthor() == peer.id then return rows[i] end
+        end
+    end
+    local function Toggle(world, peer, slot)
+        check(peer:Profile():getMemberByID(WHO):ToggleEquipment(slot, { profile = peer:Profile() }),
+            "gear edit by " .. peer.id .. " on " .. slot)
+        Settle(world, peer)
+        return Newest(peer)
+    end
+    local function Give(world, peer, row, how)
+        local copy = Wire(row:ToTable())
+        if how == "catch-up" then
+            peer:Profile():MergeLogTables({ copy })
+        else
+            peer:Profile():AddLootLog(peer.SF.LootLog.FromTable(copy), { skipPermission = true, skipBroadcast = true })
+        end
+        Settle(world, peer)
+    end
+    local function Row(peer, eventType, data)
+        local SF = peer.SF
+        local row = assert(SF.LootLog.new(SF.LootLogEventTypes[eventType], data,
+            { profile = peer:Profile(), author = peer.id, skipPermission = true }), "row " .. eventType)
+        assert(peer:Profile():AddLootLog(row, { skipPermission = true, skipBroadcast = true }))
+        return row
+    end
+    local WRITE = {
+        ["point name"] = function(peer)
+            return Row(peer, "POINT_NAME_CHANGE", { oldName = "Points", newName = "Tokens" })
+        end,
+        ["safe mode"] = function(peer)
+            return Row(peer, "SAFEMODE_CHANGE", { enabled = true })
+        end,
+        ["points"] = function(peer)
+            return Row(peer, "POINT_CHANGE", { member = "Echo-Garona", amount = 1,
+                change = peer.SF.LootLogPointChangeTypes.INCREMENT })
+        end,
+    }
+    -- A third admin writes a row and Alpha sees it. In one second the owner
+    -- clears Head and Alpha marks it used. The viewer gets both edits first.
+    local function Concurrent(world, a, b, d, c, kind)
+        world.now = math.floor(world.now) + 1
+        Give(world, c, Toggle(world, a, "Head"))
+        world.now = world.now + 5
+        local missed = WRITE[kind](d)
+        Settle(world, d)
+        Give(world, b, missed)
+        local clear = Toggle(world, a, "Head")
+        local use = Toggle(world, b, "Head")
+        equal(use:GetTimestamp(), clear:GetTimestamp(), kind .. ": both edits are written in one second")
+        return missed, clear, use
+    end
+    local function Head(peer)
+        return peer:Profile():getMemberByID(WHO).armor.Head
+    end
+    local function Parity(peer, label)
+        check(not peer.SF.LootDerivation.IsStale(peer:Profile()), label .. ": the view is current")
+        equal(Head(peer), Reference(peer).armor[WHO].Head, label .. ": Head matches full replay")
+        CheckMatchesReference(peer, label .. ": everything matches full replay")
+    end
+    local function LaterEdit(world, a, c, label)
+        world.now = world.now + 5
+        Give(world, c, Toggle(world, a, "Chest"))
+        Parity(c, label .. ", after a later edit")
+        equal(Head(c), true, label .. ": the later writer's use of Head stands")
+    end
+
+    for _, case in ipairs({ { "point name", "live" }, { "point name", "catch-up" },
+        { "safe mode", "live" }, { "points", "live" } })
+    do
+        local kind, how = case[1], case[2]
+        local label = "a missed " .. kind .. " row, " .. how
+        local world, a, b, d, c = Raid()
+        local missed, clear, use = Concurrent(world, a, b, d, c, kind)
+        Give(world, c, clear, how)
+        Give(world, c, use, how)
+        Give(world, c, missed, how)
+        Parity(c, label .. ", on arrival")
+        LaterEdit(world, a, c, label)
+        -- Rows that arrive in order replay nothing.
+        local replays = c.SF.LootHelperIdentity.replayCount
+        world.now = world.now + 1
+        Give(world, c, WRITE["point name"](d))
+        world.now = world.now + 1
+        Give(world, c, WRITE["points"](d))
+        equal(c.SF.LootHelperIdentity.replayCount, replays, label .. ": rows in order replay nothing")
+        CheckMatchesReference(c, label .. ": and still match replay")
+        equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+    end
+
+    -- A saved and reloaded view.
+    do
+        local function Plain(value, seen)
+            if type(value) ~= "table" then return value end
+            seen = seen or {}
+            if seen[value] then return seen[value] end
+            local out = {}
+            seen[value] = out
+            for k, v in pairs(value) do out[Plain(k, seen)] = Plain(v, seen) end
+            return out
+        end
+        local function Reload(world, peer)
+            local SF = peer.SF
+            SF.lootHelperDB.profiles = Plain(SF.lootHelperDB.profiles)
+            SF:RehydrateLootHelperDB()
+            Settle(world, peer)
+        end
+        local world, a, b, d, c = Raid()
+        local missed, clear, use = Concurrent(world, a, b, d, c, "point name")
+        Give(world, c, clear)
+        Give(world, c, use)
+        local Identity = c.SF.LootHelperIdentity
+        local replays = Identity.replayCount
+        Reload(world, c)
+        equal(Identity.replayCount, replays, "a view saved with its order record is reused as it is")
+        Give(world, c, missed)
+        Parity(c, "a missed row after a reload")
+        LaterEdit(world, a, c, "after a reload")
+
+        -- A view saved without the record is recalculated, once.
+        c:Profile()._identityProjection.frontier = nil
+        local full, build = 0, Identity.ApplyToProfileMembers
+        Identity.ApplyToProfileMembers = function(...)
+            full = full + 1
+            return build(...)
+        end
+        FakeClock(c, 1)
+        Reload(world, c)
+        equal(full, 1, "a view without its order record is recalculated at load")
+        Reload(world, c)
+        equal(full, 1, "and only once")
+        Identity.ApplyToProfileMembers = build
+        NoClock(c)
+        Parity(c, "the recalculated view")
+        equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+    end
+
+    -- A stored row swapped for a different one with the same id.
+    do
+        local world, a, b, d, c = Raid()
+        local missed, clear, use = Concurrent(world, a, b, d, c, "point name")
+        for _, row in ipairs({ clear, use, missed }) do Give(world, c, row) end
+        local swapped = Wire(missed:ToTable())
+        swapped._data.newName = "Gems"
+        swapped._fingerprint = nil
+        local replays = c.SF.LootHelperIdentity.replayCount
+        local _, details = c:Profile():MergeLogTables({ swapped }, { allowReplaceExisting = true })
+        Settle(world, c)
+        equal(details and details.replaced, 1, "the row is swapped")
+        check(c.SF.LootHelperIdentity.replayCount > replays, "a swapped row recalculates the view")
+        Parity(c, "after a swapped row")
+        equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+    end
+
+    -- Rows that keep arriving while the recalculation runs.
+    do
+        local world, a, b, d, c = Raid()
+        local missed, clear, use = Concurrent(world, a, b, d, c, "point name")
+        Give(world, c, clear)
+        Give(world, c, use)
+        local profile, Identity = c:Profile(), c.SF.LootHelperIdentity
+        local admins = table.concat(profile._adminUsers, ",")
+        -- Full recalculations only: relationship questions meanwhile are
+        -- answered by a replay of the relationship rows alone.
+        local full, build = 0, Identity.ApplyToProfileMembers
+        Identity.ApplyToProfileMembers = function(...)
+            full = full + 1
+            return build(...)
+        end
+        FakeClock(c, 1)
+        -- A catch-up batch brings the missed row, then the handler rebuilds.
+        profile:MergeLogTables({ Wire(missed:ToTable()) })
+        c.Sync:RebuildProfile(c.profileId, "auth_logs")
+        for _ = 1, 3 do Frame(world) end
+        check(c.SF.LootDerivation.IsStale(profile) and not c.SF.LootJobs.IsIdle(), "the view is being recalculated")
+        check(profile:AreSameIdentity(WHO, "Delta-Garona"), "links are still answered meanwhile")
+        equal(table.concat(profile._adminUsers, ","), admins, "admins are unchanged meanwhile")
+        for i, slot in ipairs({ "Chest", "Back", "Neck" }) do
+            world.now = world.now + 1
+            local edit = a:Profile():getMemberByID(WHO)
+            check(edit:ToggleEquipment(slot, { profile = a:Profile() }), "a later edit of " .. slot)
+            local row = Newest(a)
+            local copy = Wire(row:ToTable())
+            if i == 2 then
+                profile:MergeLogTables({ copy })
+            else
+                profile:AddLootLog(c.SF.LootLog.FromTable(copy), { skipPermission = true, skipBroadcast = true })
+            end
+            Frame(world)
+        end
+        Settle(world, c)
+        equal(full, 1, "rows that arrive meanwhile do not restart it")
+        Identity.ApplyToProfileMembers = build
+        NoClock(c)
+        Parity(c, "after rows arrived during the recalculation")
+        equal(table.concat(profile._adminUsers, ","), admins, "and admins still match")
+        equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+    end
+end
+
 finish()

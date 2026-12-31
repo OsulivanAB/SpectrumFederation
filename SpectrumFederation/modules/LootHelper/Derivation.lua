@@ -257,7 +257,6 @@ local function Compute(profile)
     local shadow = Shadow(profile, rows)
     local normalized = shadow.NormalizeStoredFingerprints and shadow:NormalizeStoredFingerprints() or nil
     Identity.ApplyToProfileMembers(shadow)
-    Identity.RebuildCausalDependents(shadow)
     return { shadow = shadow, normalized = normalized, last = rows[#rows] }
 end
 
@@ -336,6 +335,7 @@ local function Publish(profile, st, result)
     end
     if #tail > Derivation.MAX_TAIL_ROWS then
         stale = true
+        SF.LootHelperIdentity.MarkViewBehind(profile)
     else
         local Identity = SF.LootHelperIdentity
         for i = 1, #tail do
@@ -383,7 +383,9 @@ end
 -- Without a frame timer the work is done at once.
 -- @param profile table
 -- @param opts table|nil { overlay = apply row role grants after publishing,
---     onPublished = fn(profile) once the view is current }
+--     onPublished = fn(profile) once the view is current,
+--     covered = only stored rows changed: a queued job will copy them and a
+--     running one is told of each (NoteRow), so neither has to start over }
 function Derivation.Request(profile, opts)
     -- A profile still being built is replayed by the job building it.
     if type(profile) ~= "table" or profile._detached then
@@ -403,7 +405,9 @@ function Derivation.Request(profile, opts)
         return
     end
     if st.running then
-        st.marked = true
+        if not (opts and opts.covered) then
+            st.marked = true
+        end
         return
     end
     if not Jobs.CanSlice() then

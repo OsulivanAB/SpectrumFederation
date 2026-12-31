@@ -922,9 +922,8 @@ function LootProfile:_InvalidateForReplacedRow(previous, replacement)
     for i = 1, 2 do
         local row = rows[i]
         local eventType = row.GetEventType and row:GetEventType() or row._eventType
-        if Derivation and (Derivation.IsControlType(eventType)
-            or (Identity and Identity.AffectsProjection and Identity.AffectsProjection(eventType)))
-        then
+        -- Any swapped row can change the causal order.
+        if Derivation then
             Derivation.Supersede(self)
         end
         if (job or scan) and (eventType == types.BIS_OUTCOME or eventType == types.RC_LOOT_COUNCIL) then
@@ -3383,8 +3382,9 @@ function LootProfile:NormalizePersistedLegacyBonusRolls()
             rcLogs[#rcLogs + 1] = log
         end
     end
-    local inserted = self:_InsertLegacyBonusRollLogs(self:_CollectLegacyBonusRollLogs(rcLogs))
+    -- Drop a wrong saved view first, so the new rows are not judged against it.
     self:_DropProjectionThatKeepsBonusRollOutcome()
+    local inserted = self:_InsertLegacyBonusRollLogs(self:_CollectLegacyBonusRollLogs(rcLogs))
     return inserted
 end
 
@@ -4878,26 +4878,35 @@ function LootProfile:ApplyRowRoles()
     end
 end
 
--- Function Reflect one new row in the current view without replaying history.
+-- Function Account for one newly stored row in the current view, without
+-- replaying history. Every inserted row comes through here, whatever its type:
+-- any row can change the causal order of the others.
 -- @param lootLog table The stored row
 -- @param inOrder boolean True when no stored row sorts after it
--- @return boolean True when the view now matches a full replay for this row
+-- @return boolean True when the view still matches a full replay
 function LootProfile:ApplyRowToView(lootLog, inOrder)
     local Identity = SF.LootHelperIdentity
     if not (Identity and Identity.AffectsProjection) then
         return true
     end
+    -- False when something already counted causally follows the row, or the
+    -- view cannot tell. Only sums and award pool entries still go on top.
+    local absorbs = Identity.NoteRowOrder(self, lootLog)
     local eventType = lootLog.GetEventType and lootLog:GetEventType() or lootLog._eventType
-    if not Identity.AffectsProjection(eventType) then
-        return true
-    end
     local projection = self._identityProjection
+    if not Identity.AffectsProjection(eventType) then
+        -- A row replay never reads (a bonus roll, say) is only counted, so it
+        -- is not mistaken for a row the view missed.
+        if projection then
+            projection.unprojected = (tonumber(projection.unprojected) or 0) + 1
+        end
+        return absorbs
+    end
     if not projection then
         return false
     end
     local types = SF.LootLogEventTypes or {}
-    -- In order also means that nothing already counted causally follows the row.
-    if inOrder and Identity.LandsBehindView and Identity.LandsBehindView(self, lootLog) then
+    if not absorbs then
         inOrder = false
     end
     local applied = false
@@ -4907,8 +4916,10 @@ function LootProfile:ApplyRowToView(lootLog, inOrder)
     elseif eventType == types.RAID_CHECK_PRESENCE then
         applied = Identity.FanOutPresence and Identity.FanOutPresence(self, lootLog, inOrder) or false
     elseif Identity.CanFanOutItemAware and Identity.CanFanOutItemAware(eventType)
-        -- An award only joins its member's pool, wherever it sorts.
-        and (inOrder or eventType == types.RC_LOOT_COUNCIL or eventType == types.MANUAL_AWARD)
+        -- An award only joins its member's pool, wherever it sorts. Without the
+        -- dependency index that would take a scan of history: leave it to replay.
+        and (inOrder or ((eventType == types.RC_LOOT_COUNCIL or eventType == types.MANUAL_AWARD)
+            and type(self._causalDependents) == "table"))
     then
         applied = Identity.FanOutItemAware and Identity.FanOutItemAware(self, lootLog) or false
     elseif eventType == types.ARMOR_CHANGE and inOrder
@@ -4922,7 +4933,11 @@ function LootProfile:ApplyRowToView(lootLog, inOrder)
     if applied and not inOrder and Identity.CanFanOutItemAware and Identity.CanFanOutItemAware(eventType) then
         projection.unordered = true
     end
-    return applied
+    if not (applied and absorbs) then
+        Identity.MarkViewBehind(self)
+        return false
+    end
+    return true
 end
 
 -- True when the index describes the stored rows.
@@ -5111,7 +5126,6 @@ function LootProfile:_InsertLog(lootLog, opts)
     if type(self._causalDependents) == "table" and Identity and Identity.NoteLogCausalDependents then
         Identity.NoteLogCausalDependents(self, lootLog)
     end
-    self:_NoteUnprojectedLog(eventType)
 
     if appendedInOrder then
         self._logPositionIndex[id] = #self._lootLogs
@@ -5129,30 +5143,15 @@ function LootProfile:_InsertLog(lootLog, opts)
         end
         Derivation.NoteRow(self, lootLog, appendedInOrder)
     end
-    if Identity and Identity.AffectsProjection and Identity.AffectsProjection(eventType)
-        and not self:ApplyRowToView(lootLog, appendedInOrder)
-    then
+    if not self:ApplyRowToView(lootLog, appendedInOrder) then
         -- Admin and relationship changes take effect now; totals follow.
-        if isControl then
+        if isControl and Identity.AffectsProjection(eventType) then
             self:ApplyControlRows()
         end
-        Derivation.MarkStale(self)
+        Derivation.MarkStale(self, { covered = true })
     end
 
     return true
-end
-
--- A row replay never reads (a bonus roll, say) leaves the cached projection
--- current. Count it, so it is not mistaken for a row the projection missed.
-function LootProfile:_NoteUnprojectedLog(eventType)
-    local projection = self._identityProjection
-    local Identity = SF.LootHelperIdentity
-    if type(projection) ~= "table" or not (Identity and Identity.AffectsProjection) then
-        return
-    end
-    if not Identity.AffectsProjection(eventType) then
-        projection.unprojected = (tonumber(projection.unprojected) or 0) + 1
-    end
 end
 
 -- True when this profile already recorded an admin grant or removal for memberId.
@@ -5561,6 +5560,12 @@ function LootProfile:ApplyIdentityProjection(opts)
     if self._identityProjection then
         if Identity.WriteProjection then
             Identity.WriteProjection(self, self._identityProjection)
+        end
+        -- A view saved without its order record cannot judge later rows.
+        -- Recalculate it once.
+        if SF.LootDerivation and Identity.ViewHasOrderProof and not Identity.ViewHasOrderProof(self) then
+            Identity.MarkViewBehind(self)
+            SF.LootDerivation.MarkStale(self, { covered = true })
         end
         return self._identityProjection
     end
@@ -6370,7 +6375,6 @@ function LootProfile:MergeLogTables(logTables, opts)
 
                 local eventType = log.GetEventType and log:GetEventType() or log._eventType
                 local data = log.GetEventData and log:GetEventData() or log._data
-                self:_NoteUnprojectedLog(eventType)
                 if Derivation and Derivation.IsControlType(eventType) then
                     controlDirty = true
                 end
@@ -6454,11 +6458,13 @@ function LootProfile:MergeLogTables(logTables, opts)
                 Derivation.NoteRow(self, newRows[i], false)
             end
         end
-        if identityDirty then
+        if Derivation then
             -- A small batch of sums and awards applies to the current view.
-            -- Anything else is replayed in the background.
-            local current = replaced == 0 and Derivation and self._identityProjection
-                and #newRows <= Derivation.MAX_TAIL_ROWS
+            -- Rows that change nothing by themselves are only judged for order,
+            -- however many there are. Anything else is replayed in the
+            -- background, as is any swapped row.
+            local current = replaced == 0 and (not identityDirty
+                or (self._identityProjection ~= nil and #newRows <= Derivation.MAX_TAIL_ROWS))
             if current then
                 for i = 1, #newRows do
                     if not self:ApplyRowToView(newRows[i], false) then
@@ -6468,10 +6474,17 @@ function LootProfile:MergeLogTables(logTables, opts)
                 end
             end
             if not current then
-                if controlDirty then
+                if Identity and Identity.MarkViewBehind then
+                    Identity.MarkViewBehind(self)
+                end
+                if controlDirty and identityDirty then
                     self:ApplyControlRows()
                 end
-                Derivation.MarkStale(self)
+                if replaced > 0 then
+                    Derivation.MarkStale(self)
+                else
+                    Derivation.MarkStale(self, { covered = true })
+                end
             end
         end
     end
