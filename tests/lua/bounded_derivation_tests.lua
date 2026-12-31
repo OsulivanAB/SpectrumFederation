@@ -726,6 +726,35 @@ local function Drain(world, peer)
     end
 end
 
+-- Heartbeats run: a member catches up with the session's coordinator, and once
+-- it finds nothing missing its saved records go in.
+local function Beat(world, peer, beats)
+    for _ = 1, beats or 2 do
+        world:Run(31)
+        Drain(world, peer)
+    end
+end
+
+local function Saved(value)
+    if type(value) ~= "table" then return value end
+    local out = {}
+    for k, v in pairs(value) do
+        if type(v) ~= "function" then out[k] = Saved(v) end
+    end
+    return out
+end
+
+-- The coordinator's own client in the world a reload moved a member to, with a
+-- session running for the profile.
+local function Host(world, from, profileId)
+    local host = world:Peer(OWNER)
+    host.profileId = profileId
+    host.SF.lootHelperDB = Saved(from.SF.lootHelperDB)
+    host.SF:RehydrateLootHelperDB()
+    assert(host.Sync:StartSession(profileId))
+    return host
+end
+
 -- What replay order gives two head awards to one character.
 local function HeadOutcomes()
     local world, peer = Coordinator()
@@ -976,15 +1005,16 @@ do
     end
     member.Sync.importing[profileId] = nil
     equal(HeldCount(member, profileId), 230, "no capture is dropped for room")
-    member.Sync:RetryHeldCaptures(profileId)
-    Drain(world, member)
+    Beat(world, member)
     equal(HeldCount(member, profileId), 230, "a capture without permission stays saved")
-    FakeClock(member, 0.9)
     local grant = owner.SF.LootLog.new(owner.SF.LootLogEventTypes.ADMIN_ADDED, { member = "Bravo-Garona" },
         { profile = owner:Profile(), skipPermission = true })
     profile:MergeLogTables({ Wire(grant:ToTable()) }, { allowUnknownEventType = true })
     member.SF.LootHelperEvents:NotifyDataChanged("test", { profileId = profileId })
-    equal(HeldCount(member, profileId), 230, "nothing is written inside the change notification")
+    Drain(world, member)
+    equal(HeldCount(member, profileId), 230, "a data change alone records nothing")
+    FakeClock(member, 0.9)
+    member.Sync:ReplayHeldWhenCurrent(profileId)
     Frame(world)
     Frame(world)
     check(HeldCount(member, profileId) > 0, "the retry spreads over frames")
@@ -1040,7 +1070,7 @@ do
         end
         if finished and b.SF.LootJobs.IsIdle() then break end
     end
-    Drain(world, b)
+    Beat(world, b)
     check(finished, "the import finished")
     check(reportedAtRelease, "join status is sent when the import is released")
     check(b:Profile():IsAdminMemberId(ADMIN), "the held grant applied")
@@ -1171,8 +1201,7 @@ do
     owner:Profile():AddAdminMemberId("Bravo-Garona", { skipPermission = true, skipBroadcast = true })
     owner.Sync:RebuildProfile(profileId, "test")
     member:ImportFrom(owner) -- rejoins, now able to record
-    member.Sync:RetryHeldCaptures(profileId)
-    Drain(world, member)
+    Beat(world, member)
     check(member:Profile():GetRCAwardLogId(key) == nil, "rejoining does not replay them")
     equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
 end
@@ -1204,7 +1233,7 @@ do
     member.SF.lootHelperDB.profiles[profileId] = nil
     local key = SaveCapture(member, profileId, world)
     member.Sync.importing = nil
-    member.Sync:RetryHeldCaptures(profileId)
+    member.Sync:ReplayHeldWhenCurrent(profileId)
     Drain(world, member)
     equal(HeldCount(member, profileId), 1, "provisional absence keeps the capture")
     local grant = owner.SF.LootLog.new(owner.SF.LootLogEventTypes.ADMIN_ADDED, { member = "Bravo-Garona" },
@@ -1212,8 +1241,7 @@ do
     owner:Profile():AddLootLog(grant, { skipPermission = true, skipBroadcast = true })
     owner.Sync:RebuildProfile(profileId, "test")
     member:ImportFrom(owner)
-    member.Sync:RetryHeldCaptures(profileId)
-    Drain(world, member)
+    Beat(world, member)
     check(member:Profile():GetRCAwardLogId(key) ~= nil, "it is recorded after the import")
     equal(HeldCount(member, profileId), 0, "and no longer held")
     equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
@@ -1553,7 +1581,10 @@ do
     Receive()
     Drain(world, b)
     check(b:Profile() ~= nil, "the profile returns")
-    equal(HeldCount(b, profileId), 0, "and the captures are recorded")
+    equal(HeldCount(b, profileId), 4, "and the captures wait for the history check")
+    assert(a.Sync:StartSession(profileId))
+    Beat(world, b)
+    equal(HeldCount(b, profileId), 0, "then they are recorded")
     for _, canonical in ipairs({ during, duringBonus, after, afterBonus }) do
         equal(Rows(canonical.awardKey), 1, "once each")
     end
@@ -2037,6 +2068,12 @@ do
         return j.member:Profile()._logIndex[log._id] ~= nil
     end
 
+    -- The owner's session runs, and the member syncs with it.
+    local function Rejoin(j)
+        assert(j.owner.Sync:StartSession(j.profileId))
+        Beat(j.world, j.member)
+    end
+
     local function AwardCapture(j)
         local canonical = Capture(j.member, math.floor(j.world.now) .. "-11", MEMBER, "Delta-Garona")
         check(j.member.Sync:HoldCapture(j.profileId, "award", canonical), "a capture during release is saved")
@@ -2074,8 +2111,8 @@ do
         check(not Releasing(j) and not Updating(j), "the profile is ready once the queue is in")
         check(Stored(j, fromHelper), "the new helper's row is accepted after their grant")
         equal(table.concat(j.applied, " "), table.concat(j.delivered, " "), "rows are applied in arrival order")
-        check(j.member:Profile():GetRCAwardLogId(key) ~= nil, "the capture is recorded")
-        equal(HeldCount(j.member, j.profileId), 0, "and no longer held")
+        equal(j.member:Profile():GetRCAwardLogId(key), nil, "the capture waits for the history check")
+        equal(HeldCount(j.member, j.profileId), 1, "still saved")
         equal(j.member:Profile():getMemberByID(MEMBERS[3]):GetPointBalance(),
             j.owner:Profile():getMemberByID(MEMBERS[3]):GetPointBalance() + 1,
             "the member's own award during release is kept")
@@ -2083,6 +2120,9 @@ do
         local after = j.PointRow()
         j.Deliver(OWNER, after)
         check(Stored(j, after), "later rows apply at once")
+        Rejoin(j)
+        check(j.member:Profile():GetRCAwardLogId(key) ~= nil, "the capture is recorded once synced")
+        equal(HeldCount(j.member, j.profileId), 0, "and no longer held")
         equal(#j.world.errors, 0, "no errors: " .. tostring(j.world.errors[1]))
     end
 
@@ -2097,7 +2137,10 @@ do
         check(not Releasing(j) and not Updating(j), "the profile is not left updating")
         check(j.member:Profile() ~= nil, "it stays stored")
         check(not Stored(j, queued), "rows of the ended session are left to catch-up")
-        check(j.member:Profile():GetRCAwardLogId(key) ~= nil, "the saved capture is still recorded")
+        equal(j.member:Profile():GetRCAwardLogId(key), nil, "and nothing saved is recorded without a session")
+        Rejoin(j)
+        check(Stored(j, queued), "the next session catches the row up")
+        check(j.member:Profile():GetRCAwardLogId(key) ~= nil, "and then the saved capture is recorded")
         equal(#j.world.errors, 0, "no errors: " .. tostring(j.world.errors[1]))
     end
 
@@ -2119,7 +2162,10 @@ do
         check(not again.Sync:IsProfileImporting(j.profileId)
             and not again.SF.LootDerivation.IsUpdating(again:Profile()), "the saved profile loads ready")
         check(again:Profile()._logIndex[queued._id] == nil, "rows held in memory are left to catch-up")
-        check(again:Profile():GetRCAwardLogId(key) ~= nil, "the saved capture is recorded after the reload")
+        equal(again:Profile():GetRCAwardLogId(key), nil, "a reload or login alone records nothing")
+        Host(world, j.owner, j.profileId)
+        Beat(world, again)
+        check(again:Profile():GetRCAwardLogId(key) ~= nil, "the saved capture is recorded once synced")
         equal(HeldCount(again, j.profileId), 0, "once")
         equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
     end
@@ -2207,9 +2253,11 @@ do
         local sent = Sent(j)
         j.member.Sync:_ResetSessionState("test_session_end")
         Drain(j.world, j.member)
-        Settled(j.world, j.member, sent, "session end")
         check(not Releasing(j) and not Updating(j), "session end: the profile is ready")
-        equal(#j.member:Rows("BIS_OUTCOME"), 0, "session end: and no BiS outcome is decided")
+        equal(Times(j.member, sent), "0 0 0", "session end: they wait for the next sync")
+        equal(HeldCount(j.member, j.profileId), 3, "session end: saved meanwhile")
+        Rejoin(j)
+        Settled(j.world, j.member, sent, "session end")
     end
 
     -- A /reload before the queue reaches them.
@@ -2218,6 +2266,9 @@ do
         local sent = Sent(j)
         local world, again = Reload(j)
         Drain(world, again)
+        equal(HeldCount(again, j.profileId), 3, "reload: saved until synced")
+        Host(world, j.owner, j.profileId)
+        Beat(world, again)
         Settled(world, again, sent, "reload")
     end
 
@@ -2237,8 +2288,8 @@ do
         assert(profile:ImportSnapshot(early.snapshot, { allowUnknownEventType = true }))
         again.SF.lootHelperDB.profiles[j.profileId] = profile
         again.SF:SetActiveProfileById(j.profileId)
-        again.Sync:RetryHeldCaptures(j.profileId)
-        Drain(world, again)
+        Host(world, j.owner, j.profileId)
+        Beat(world, again)
         Settled(world, again, early, "build reload")
     end
 
@@ -2248,6 +2299,7 @@ do
         j.member.Sync.MAX_HELD_ROWS = #j.record.rows
         local sent = Sent(j)
         Drain(j.world, j.member)
+        Rejoin(j)
         Settled(j.world, j.member, sent, "full queue")
     end
 
@@ -2264,7 +2316,8 @@ do
         local row = j.owner:Profile()._logById[j.owner:Profile():GetRCAwardLogId(theirs.awardKey)]
         j.Deliver(OWNER, Wire(row:ToTable()))
         local world, again = Reload(j)
-        Drain(world, again)
+        Host(world, j.owner, j.profileId)
+        Beat(world, again)
         equal(#again:Rows("RC_LOOT_COUNCIL", function(data) return data.awardKey == mine.awardKey end), 1,
             "both: recorded once")
         equal(HeldCount(again, j.profileId), 0, "both: and nothing is left saved")
@@ -2277,6 +2330,8 @@ do
         j.member.Sync.MAX_HELD_ROWS = #j.record.rows
         local sent = Sent(j)
         Drain(j.world, j.member)
+        assert(j.member.Sync:StartSession(j.profileId))
+        Beat(j.world, j.member)
         local outcome, count = j.member:OutcomeFor(sent[1].key)
         check(outcome ~= nil, "coordinator: the outcome is decided")
         equal(count, 1, "coordinator: once")
@@ -2289,6 +2344,7 @@ do
         local sent = Sent(j)
         j.member.SF:DiscardHeldProfileWork(j.profileId)
         Drain(j.world, j.member)
+        Rejoin(j)
         equal(HeldCount(j.member, j.profileId), 0, "deletion: nothing stays saved")
         equal(Times(j.member, sent), "0 0 0", "deletion: and nothing is applied")
     end
@@ -2317,8 +2373,7 @@ do
         assert(profile:ImportSnapshot(snapshot, { allowUnknownEventType = true }))
         j.member.SF.lootHelperDB.profiles[j.profileId] = profile
         j.member.SF:SetActiveProfileById(j.profileId)
-        j.member.Sync:RetryHeldCaptures(j.profileId)
-        Drain(j.world, j.member)
+        Rejoin(j)
         equal(Times(j.member, cleared), "0 0 0", "reset: cleared work does not come back")
         equal(Times(j.member, building), "1 1 1", "reset: awards during the cancelled build are recorded once")
         equal(Times(j.member, waiting), "1 1 1", "reset: and awards before the next snapshot")
@@ -2343,6 +2398,45 @@ do
         equal(HeldCount(j.member, j.profileId), 0, "refused: not kept either")
     end
 
+    -- An admin removal is still queued when the release is interrupted. The
+    -- saved award from that admin waits until the removal has been caught up,
+    -- and is then judged by it.
+    for _, case in ipairs({ "session end", "reload" }) do
+        local j = Joining()
+        for _ = 1, 12 do j.Deliver(OWNER, j.PointRow()) end
+        local frames = 0
+        while not j.member:Profile():IsAdminMemberId(HELPER) do
+            Frame(j.world)
+            frames = frames + 1
+            assert(frames < 1000, "the grant is not applied")
+        end
+        check(Releasing(j), case .. ": the grant is applied and later rows still wait")
+        local removal = j.Row(j.owner.SF.LootLogEventTypes.ADMIN_REMOVED, { member = HELPER })
+        j.Deliver(OWNER, removal)
+        j.world.now = j.world.now + 1
+        local award = Capture(j.owner, math.floor(j.world.now) .. "-26", OWNER, "Delta-Garona")
+        assert(j.owner:Profile():TryAddRCLootCouncilAward(award))
+        local row = j.owner:Profile()._logById[j.owner:Profile():GetRCAwardLogId(award.awardKey)]
+        j.Deliver(HELPER, Wire(row:ToTable()))
+        local world, peer = j.world, j.member
+        if case == "reload" then
+            world, peer = Reload(j)
+            Drain(world, peer)
+            Host(world, j.owner, j.profileId)
+        else
+            j.member.Sync:_ResetSessionState("test_session_end")
+            Drain(world, peer)
+            assert(j.owner.Sync:StartSession(j.profileId))
+        end
+        equal(peer:Profile()._logIndex[removal._id], nil, case .. ": the removal was not applied yet")
+        Beat(world, peer)
+        check(peer:Profile()._logIndex[removal._id] ~= nil, case .. ": the removal is caught up")
+        equal(peer:Profile():GetRCAwardLogId(award.awardKey), nil, case .. ": then the award is not admitted")
+        equal(HeldCount(peer, j.profileId), 1, case .. ": it stays saved")
+        equal(#peer.printed, 0, case .. ": nothing in chat: " .. tostring(peer.printed[1]))
+        equal(#world.errors, 0, case .. ": no errors: " .. tostring(world.errors[1]))
+    end
+
     -- A coordinator importing: outcomes and implied grants wait for the queue.
     do
         local j = Joining({ coordinator = true })
@@ -2353,6 +2447,8 @@ do
         j.world:Run(2)
         Drain(j.world, j.member)
         check(j.member.Sync:IsIdentityAdminReconcileReady(j.profileId), "and can run afterwards")
+        j.member.Sync:ReplayHeldWhenCurrent(j.profileId) -- the coordinator's tick
+        Drain(j.world, j.member)
         check(j.member:Profile():GetRCAwardLogId(key) ~= nil, "the capture is recorded")
         local _, outcomes = j.member:OutcomeFor(key)
         equal(outcomes, 1, "with one automatic outcome")
@@ -2425,10 +2521,7 @@ do
         local printed = #member.printed
         local captures = Hold(member, profileId, world, 230)
         equal(logged("unrecorded captures are saved"), 2, "backlog growth is logged at 100 and 200")
-        for _ = 1, 3 do
-            member.Sync:RetryHeldCaptures(profileId)
-            Drain(world, member)
-        end
+        Beat(world, member, 3)
         equal(HeldCount(member, profileId), 230, "nothing is dropped")
         equal(logged("held captures wait"), 1, "waiting is said once, not once per retry")
         equal(logged("unrecorded captures are saved"), 2, "and growth not again")
@@ -2441,8 +2534,7 @@ do
             rows[i] = Wire(stored:ToTable())
         end
         profile:MergeLogTables(rows, { allowUnknownEventType = true })
-        member.Sync:RetryHeldCaptures(profileId)
-        Drain(world, member)
+        Beat(world, member)
         equal(HeldCount(member, profileId), 200, "entries history already holds are cleared")
         equal(Recorded(member, captures, 31, 230), 0, "the rest are still unrecorded")
 
@@ -2456,42 +2548,70 @@ do
         equal(HeldCount(again, profileId), 200, "they survive a reload")
 
         Grant(owner, again:Profile())
-        again.Sync:RetryHeldCaptures(profileId)
-        Drain(later, again)
-        equal(HeldCount(again, profileId), 0, "and are recorded once permitted")
+        Host(later, owner, profileId)
+        Beat(later, again)
+        equal(HeldCount(again, profileId), 0, "and are recorded once permitted and synced")
         equal(Recorded(again, captures, 1, 230), 230, "every one of them")
         equal(#member.printed, printed, "nothing was said in chat")
         equal(#again.printed, 0, "before or after the reload: " .. tostring(again.printed[1]))
         equal(#world.errors + #later.errors, 0, "no errors: " .. tostring(world.errors[1] or later.errors[1]))
     end
 
-    -- A large backlog is recorded in batches, with other work let in between, and
-    -- says nothing even when the session has moved on.
+    -- A large backlog is recorded in batches, with other work let in between. If
+    -- the session ends part way, the rest wait for the next one.
     do
         local world, owner, member, profile = Member()
         local profileId = owner.profileId
         local captures = Hold(member, profileId, world, 120)
         Grant(owner, profile)
-        member.Sync.state.active, member.Sync.state.profileId = true, "p_other"
-        local logged = Logged(member)
         local printed = #member.printed
         local waiting
         FakeClock(member, 0.9)
-        member.Sync:RetryHeldCaptures(profileId)
-        member.SF.LootJobs.Post("probe", function() waiting = HeldCount(member, profileId) end)
-        Drain(world, member)
+        member.Sync:ReplayHeldWhenCurrent(profileId)
+        member.SF.LootJobs.Post("probe", function()
+            waiting = HeldCount(member, profileId)
+            member.Sync:_ResetSessionState("test_session_end")
+        end)
+        Settle(world, member)
         check(waiting and waiting > 0 and waiting < 120, "other work runs before the backlog is finished: "
             .. tostring(waiting))
-        equal(HeldCount(member, profileId), 0, "the whole backlog is recorded")
+        equal(HeldCount(member, profileId), waiting, "session ended: the rest stay saved")
+        member.Sync:ReplayHeldWhenCurrent(profileId)
+        Settle(world, member)
+        equal(HeldCount(member, profileId), waiting, "and wait without a session")
+        NoClock(member)
+        Beat(world, member)
+        equal(HeldCount(member, profileId), 0, "the next heartbeat finishes them")
         equal(Recorded(member, captures, 1, 120), 120, "every one of them")
         local keys, rows = {}, 0
         for i = 1, #captures do keys[captures[i].awardKey] = true end
         rows = #member:Rows("RC_LOOT_COUNCIL", function(data) return keys[data.awardKey] end)
         equal(rows, 120, "once")
-        equal(logged("Local change was not broadcast"), 0, "no send is tried or logged per capture")
         equal(#member.printed, printed, "and nothing in chat: " .. tostring(member.printed[printed + 1]))
-        NoClock(member)
         equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+    end
+
+    -- Behind on the recording settings the coordinator advertised, or with a log
+    -- request open, saved captures wait.
+    do
+        local world, owner, member, profile = Member()
+        local profileId = owner.profileId
+        local captures = Hold(member, profileId, world, 3)
+        Grant(owner, profile)
+        Drain(world, member)
+        member.Sync.state.advertisedRcConfigSeq = (profile._rcConfigSeq or 0) + 1
+        member.Sync:ReplayHeldWhenCurrent(profileId)
+        Drain(world, member)
+        equal(HeldCount(member, profileId), 3, "settings behind: they wait")
+        member.Sync.state.advertisedRcConfigSeq = profile._rcConfigSeq
+        member.Sync.state.requests.open = { kind = "LOG_REQ" }
+        member.Sync:ReplayHeldWhenCurrent(profileId)
+        Drain(world, member)
+        equal(HeldCount(member, profileId), 3, "log request open: they wait")
+        member.Sync.state.requests.open = nil
+        member.Sync:ReplayHeldWhenCurrent(profileId)
+        Drain(world, member)
+        equal(Recorded(member, captures, 1, 3), 3, "then they are recorded")
     end
 
     local function Coordinate(member, profileId)
@@ -2510,8 +2630,8 @@ do
         return table.concat(out, " ")
     end
 
-    -- After the session has ended a late recording keeps the awards and decides
-    -- no BiS outcome. The next coordinator decides each one, once and quietly.
+    -- With no session nothing saved is recorded. The next coordinator records
+    -- each and decides it, once and quietly.
     do
         local world, owner, member, profile = Member()
         local profileId = owner.profileId
@@ -2519,14 +2639,18 @@ do
         Grant(owner, profile)
         member.Sync:_ResetSessionState("test_session_end")
         local printed = #member.printed
+        member.Sync:ReplayHeldWhenCurrent(profileId)
         member.Sync:RetryHeldCaptures(profileId)
         Drain(world, member)
-        equal(HeldCount(member, profileId), 0, "after the session: the captures are recorded")
-        equal(Recorded(member, captures, 1, 6), 6, "after the session: every one of them")
-        equal(Outcomes(member, captures), "0 0 0 0 0 0", "after the session: no BiS outcome is decided")
+        equal(HeldCount(member, profileId), 6, "after the session: the captures wait")
+        equal(Recorded(member, captures, 1, 6), 0, "after the session: none is recorded")
         Coordinate(member, profileId)
-        member.Sync:_ScheduleAutomaticBisBackfill("test")
+        FakeClock(member, 0.9)
+        member.Sync:ReplayHeldWhenCurrent(profileId)
+        equal(HeldCount(member, profileId), 6, "the coordinator's history check runs over frames")
         Drain(world, member)
+        NoClock(member)
+        equal(Recorded(member, captures, 1, 6), 6, "the next coordinator records each")
         equal(Outcomes(member, captures), "1 1 1 1 1 1", "the next coordinator decides each once")
         equal(#member.printed, printed, "quietly: " .. tostring(member.printed[printed + 1]))
         equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))

@@ -2326,8 +2326,15 @@ function Sync:RetryHeldCaptures(profileId)
     end
     self._captureRunning[profileId] = true
     local recorded, index = false, nil
-    -- @return boolean true once every capture has been tried
+    local sessionId = self.state.sessionId
+    -- @return boolean true once every capture has been tried, or the data this
+    -- pass was cleared against is no longer current; a later heartbeat resumes
     local function turn()
+        if not (self.state.active and self.state.sessionId == sessionId and self.state.profileId == profileId)
+            or self:_HasOpenHistoryWork(profileId)
+        then
+            return true
+        end
         local handled = 0
         while handled < self.CAPTURE_RETRY_BATCH do
             if not index then
@@ -2390,26 +2397,94 @@ function Sync:RetryHeldCaptures(profileId)
     post()
 end
 
--- Function Retry waiting captures on the next frame, after a data change or at
--- login. Never writes inside the call that reported the change.
-function Sync:ScheduleHeldCaptureRetry()
+-- Function Whether history is still on its way for a profile: it is importing or
+-- merging, or a log request or repair is open. No history scan.
+function Sync:_HasOpenHistoryWork(profileId)
+    return self:IsProfileImporting(profileId)
+        or self:IsProfileSnapshotMerging(profileId)
+        or self:_AutomaticBisBackfillBlocked()
+end
+
+-- Function The one gate for saved captures and rows: record them once this
+-- client's data is current. Call it only from the session heartbeat: a member
+-- after finding nothing missing against what the coordinator advertised, or the
+-- coordinator on its own tick, which makes its completeness check here, a few
+-- rows per frame. With no session, or behind, they stay saved.
+function Sync:ReplayHeldWhenCurrent(profileId)
     local db = SF.lootHelperDB
-    if self._captureRetryArmed or not (db and db.heldCaptures and next(db.heldCaptures))
-        or not (C_Timer and C_Timer.After)
-    then
+    local held = db and db.heldCaptures and db.heldCaptures[profileId]
+    if not held then
         return
     end
-    self._captureRetryArmed = true
-    C_Timer.After(0, function()
-        self._captureRetryArmed = false
-        local ids = {}
-        for profileId in pairs((SF.lootHelperDB and SF.lootHelperDB.heldCaptures) or {}) do
-            ids[#ids + 1] = profileId
+    local function wait()
+        self._historyWait = self._historyWait or {}
+        if self._historyWait[profileId] ~= #held and SF.Debug then
+            self._historyWait[profileId] = #held
+            SF.Debug:Verbose("SYNC", "%d saved records for profile %s wait until its history is current",
+                #held, tostring(profileId))
         end
-        for i = 1, #ids do
-            self:RetryHeldCaptures(ids[i])
+    end
+    local function ready()
+        local profile = self:FindLocalProfileById(profileId)
+        return profile and not self:_HasOpenHistoryWork(profileId)
+            and not SF.LootDerivation.IsUpdating(profile)
+            -- The settings that decide what is recorded.
+            and not self:_NeedsRCConfigCatchUp(profile)
+    end
+    if not ready() then
+        return wait()
+    end
+    if not self.state.isCoordinator then
+        return self:RetryHeldCaptures(profileId)
+    end
+
+    local Jobs = SF.LootJobs
+    self._readyChecking = self._readyChecking or {}
+    if self._readyChecking[profileId] then
+        return
+    end
+    local sessionId = self.state.sessionId
+    local function decide(complete)
+        self._readyChecking[profileId] = nil
+        if complete and self.state.sessionId == sessionId and ready() then
+            return self:RetryHeldCaptures(profileId)
         end
+        wait()
+    end
+    if not Jobs.CanSlice() then
+        return decide(self:IsIdentityAdminReconcileReady(profileId))
+    end
+    self._readyChecking[profileId] = true
+    -- Rows arriving while it pauses can only make it find something missing.
+    Jobs.Post("heldready:" .. profileId, function()
+        return self:IsIdentityAdminReconcileReady(profileId, Jobs.Step)
+    end, decide, function()
+        self._readyChecking[profileId] = nil
     end)
+end
+
+-- Function Drop saved entries that need nothing more: history already holds
+-- them, or ordinary handling judged the row while its session held. Nothing is
+-- recorded here, so this does not wait for current data.
+function Sync:_DropSettledCaptures(profileId)
+    local db = SF.lootHelperDB
+    local held = db and db.heldCaptures and db.heldCaptures[profileId]
+    local profile = held and self:FindLocalProfileById(profileId)
+    if not profile then
+        return
+    end
+    local kept = {}
+    for i = 1, #held do
+        local entry = held[i]
+        local awardKey = entry.canonical.awardKey
+        if not (entry.judged
+            or (profile._logIndex and profile._logIndex[awardKey])
+            or (profile.GetRCAwardLogId and profile:GetRCAwardLogId(awardKey)))
+        then
+            kept[#kept + 1] = entry
+        end
+    end
+    db.heldCaptures[profileId] = #kept > 0 and kept or nil
 end
 
 -- Function Build and replay a new profile over several frames.
@@ -2417,7 +2492,7 @@ end
 -- @param snapshot table received snapshot
 -- @param opts table ImportSnapshot options
 -- @param done function done(ok, inserted, err, playerKeptSelection)
--- @param released function|nil called once held work is applied and the profile
+-- @param released function|nil called once held rows are applied and the profile
 --   no longer counts as importing
 -- @param stillValid function|nil false at the end: the profile is not stored
 function Sync:ImportProfileInSlices(profile, snapshot, opts, done, released, stillValid)
@@ -2486,8 +2561,8 @@ function Sync:ImportProfileInSlices(profile, snapshot, opts, done, released, sti
         end
     end
 
-    -- Held rows in arrival order, then held captures, a few per frame. Work
-    -- arriving meanwhile joins the back of its queue.
+    -- Held rows in arrival order, a few per frame. Rows arriving meanwhile join
+    -- the back of the queue.
     local function drain()
         local updating = true
         local function settle()
@@ -2506,32 +2581,24 @@ function Sync:ImportProfileInSlices(profile, snapshot, opts, done, released, sti
             end
         end
         Jobs.Post("importrelease:" .. profileId, function()
-            local row, capture = 1, 1
+            local row = 1
             -- A profile deleted meanwhile takes no more held work.
-            while not record.discarded do
-                if row <= #record.rows then
-                    local held = record.rows[row]
-                    row = row + 1
-                    record.releasing = true
-                    Jobs.Atomic(self.HandleNewLog, self, held.sender, held.payload)
-                    record.releasing = false
-                    -- While the session holds, ordinary handling has the last
-                    -- word on this row: the saved copy is done with.
-                    if held.saved and self:ValidateSessionPayload(held.payload) then
-                        held.saved.judged = true
-                    end
-                    record.applied = row - 1
-                else
-                    -- Captures follow the rows, which can carry the roster or
-                    -- admin rows they need.
-                    local removed = Jobs.Atomic(self.ReplayHeldCapture, self, profileId, capture)
-                    if removed == nil then break end
-                    if not removed then
-                        capture = capture + 1
-                    end
+            while not record.discarded and row <= #record.rows do
+                local held = record.rows[row]
+                row = row + 1
+                record.releasing = true
+                Jobs.Atomic(self.HandleNewLog, self, held.sender, held.payload)
+                record.releasing = false
+                -- While the session holds, ordinary handling has the last word
+                -- on this row: the saved copy is done with.
+                if held.saved and self:ValidateSessionPayload(held.payload) then
+                    held.saved.judged = true
                 end
+                record.applied = row - 1
                 Jobs.Step()
             end
+            -- Anything still saved waits for the history check on a heartbeat.
+            self:_DropSettledCaptures(profileId)
             -- Nothing can arrive between the last check and this.
             self.importing[profileId] = nil
         end, finished, function()
@@ -2924,14 +2991,14 @@ end
 
 -- Remote ADMIN_STATUS window summaries remain authoritative even after
 -- session authorWindowSummary is overwritten with coordinator-local windows.
-function Sync:_HasUnresolvedRemoteWindowMismatch(profileId)
+function Sync:_HasUnresolvedRemoteWindowMismatch(profileId, contig)
     if type(profileId) ~= "string" or profileId == "" then
         return false
     end
     if type(self.ComputeWindowMismatchRequests) ~= "function" then
         return false
     end
-    local contig = (self.ComputeContigAuthorMax and self:ComputeContigAuthorMax(profileId)) or {}
+    contig = contig or (self.ComputeContigAuthorMax and self:ComputeContigAuthorMax(profileId)) or {}
     for _, name in ipairs(self:_SortedAdminStatusNames()) do
         local st = self.state.adminStatuses[name]
         if type(st) == "table" and type(st.authorWindowSummary) == "table" then
@@ -2978,7 +3045,7 @@ end
 -- Coordinator-only: persist missing identity admin grants after silent rebuild.
 -- Wait until contiguous history matches known author maxima and no repair
 -- work remains, so implied grants are not written from incomplete logs.
-function Sync:IsIdentityAdminReconcileReady(profileId)
+function Sync:IsIdentityAdminReconcileReady(profileId, step)
     if type(profileId) ~= "string" or profileId == "" then
         return false
     end
@@ -3017,7 +3084,7 @@ function Sync:IsIdentityAdminReconcileReady(profileId)
         end
     end
 
-    local contig = (self.ComputeContigAuthorMax and self:ComputeContigAuthorMax(profileId)) or {}
+    local contig = (self.ComputeContigAuthorMax and self:ComputeContigAuthorMax(profileId, step)) or {}
     -- Completeness waits on advertised raw maxima. Do not copy local
     -- ComputeAuthorMax into that remote map: a later local row (:30) is not
     -- a claim that :2..:29 exist. When ADMIN_STATUS maxima are present they
@@ -3060,7 +3127,7 @@ function Sync:IsIdentityAdminReconcileReady(profileId)
             return false
         end
     end
-    if self:_HasUnresolvedRemoteWindowMismatch(profileId) then
+    if self:_HasUnresolvedRemoteWindowMismatch(profileId, contig) then
         return false
     end
     return true
@@ -3465,7 +3532,7 @@ end
 -- Function Compute highest contiguous counter prefix we have for all authors.
 -- @param profileId string Stable profile id
 -- @return table contig Map [author] = highest contiguous counter (0 if none)
-function Sync:ComputeContigAuthorMax(profileId)
+function Sync:ComputeContigAuthorMax(profileId, step)
     local profile = self:FindLocalProfileById(profileId)
     if not profile then return {} end
 
@@ -3474,6 +3541,7 @@ function Sync:ComputeContigAuthorMax(profileId)
     local authorKey = AuthorKeyCache()
 
     for _, log in ipairs(self:_GetProfileLootLogs(profile)) do
+        if step then step() end
         local a = (log and log.GetAuthor and log:GetAuthor()) or (log and log._author)
         local c = (log and log.GetCounter and log:GetCounter()) or (log and log._counter)
         c = tonumber(c)
@@ -3520,6 +3588,7 @@ function Sync:ComputeContigAuthorMax(profileId)
     for key, set in pairs(seenByAuthor) do
         local n = 0
         while set[n + 1] do
+            if step then step() end
             n = n + 1
         end
         contig[key] = n

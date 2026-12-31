@@ -45,10 +45,6 @@ function E:NotifyDataChanged(reason, payload)
     if SF.LootJobs and SF.LootJobs.InJob() then
         return
     end
-    -- A change can supply what a held capture was waiting for.
-    if SF.LootHelperSync and SF.LootHelperSync.ScheduleHeldCaptureRetry then
-        SF.LootHelperSync:ScheduleHeldCaptureRetry()
-    end
     self:Fire("DATA_CHANGED", reason, payload)
 end
 

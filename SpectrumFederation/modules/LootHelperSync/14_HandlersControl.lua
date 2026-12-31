@@ -680,6 +680,13 @@ function Sync:HandleSessionHeartbeat(sender, payload)
             if self._CatchUpRCConfigIfNeeded then
                 self:_CatchUpRCConfigIfNeeded(profile, "heartbeat-rc-config")
             end
+
+            -- Nothing missing against this heartbeat: saved records may go in.
+            if #(missing or {}) == 0 and #(integrityRanges or {}) == 0
+                and type(payload.authorMax) == "table" and self.ReplayHeldWhenCurrent
+            then
+                self:ReplayHeldWhenCurrent(self.state.profileId)
+            end
         end
     end
 end

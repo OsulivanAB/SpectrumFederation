@@ -108,10 +108,10 @@ Totals, attendance, gear state and BiS assignments are derived from those rows.
   (`Derivation.IsUpdating`), though no replay is owed.
 - A profile received for the first time is built apart and stored whole. Live
   rows are held, and RC awards and bonus rolls seen meanwhile are saved in
-  `heldCaptures`. Once it is stored, rows are applied first, then captures, a few
-  per frame. Rows arriving during that join the back of the queue, so they are
-  applied in arrival order. Until it is empty the profile counts as updating, and
-  the coordinator's grants implied by links wait. Then the join status is sent.
+  `heldCaptures`. Once it is stored, the held rows are applied, a few per frame.
+  Rows arriving during that join the back of the queue, so they are applied in
+  arrival order. Until it is empty the profile counts as updating, and the
+  coordinator's grants implied by links wait. Then the join status is sent.
 - The queue is only in memory. A session that ends, or a `/reload`, leaves the
   numbered rows not yet applied to catch-up, which compares numbered rows only.
   Received RC awards and bonus rolls (counter 0) are therefore also saved in
@@ -121,29 +121,36 @@ Totals, attendance, gear state and BiS assignments are derived from those rows.
   rolls are saved, as this client's own captures are. Reset All or deleting the
   profile clears what was saved until then, not what arrives afterwards.
 - While the session holds, the ordinary checks have the last word on a queued
-  row, and its saved copy is done with. Otherwise the saved copy is added once
-  its sender is an admin of the profile as this client's history then has it,
-  the same test a live row passes. A removal still to be caught up is not yet
-  seen, and a later catch-up does not take the award back. Old-style bonus-roll
-  rows are normalized as on receipt. A crash, or a client that closes without
-  writing SavedVariables, can still lose them.
-- An award handled during a session, or saved from one, gets an automatic BiS
-  outcome only from an active session coordinator, silently when it was saved.
-  After the session ends it is still recorded, and the next coordinator of the
-  profile decides its outcome.
+  row, and its saved copy is done with.
+- Everything else saved waits until this client's data is current
+  (`ReplayHeldWhenCurrent`). That is checked only on a session heartbeat: a
+  member must find nothing missing against what the coordinator advertised, and
+  the coordinator must pass `IsIdentityAdminReconcileReady`, which gates its
+  other history-dependent decisions. Either way nothing may be importing or
+  merging, no log request or repair may be open, the view must be current and
+  the recording settings up to date. A login, a reload or a data change records
+  nothing, and neither does anything while there is no session. So an award can
+  appear a heartbeat or more after it was saved, or only at the next session.
+- A saved record is then judged by the data as it stands: a received row is
+  added only if its sender is still an admin, and this client's own capture only
+  if it is still permitted. A crash, or a client that closes without writing
+  SavedVariables, can still lose saved records.
+- An award handled during a session gets an automatic BiS outcome only from an
+  active session coordinator, silently when it was saved. If the session ends
+  before the view is ready for the decision, the next coordinator of the profile
+  decides.
 - A held capture is removed only once history holds it, or it can never be
   recorded (filtered by the profile's settings, or invalid). Without the admin
-  grant or roster member it needs, it stays saved and is tried again after a data
-  change and at login. A capture recorded late is numbered after rows written in
-  the meantime.
+  grant or roster member it needs, it stays saved and is tried again on a later
+  heartbeat. A capture recorded late is numbered after rows written in the
+  meantime.
 - There is no cap or expiry on held captures. Retries are bounded work, 25 per job
   turn, but storage is not bounded: captures that are never recordable stay. The
   debug log says when a profile's saved captures pass 100, 200, 400 and so on.
 - Recording a held capture says nothing in chat, also when its BiS outcome is
   written later (after a merge or recalculation, or behind a backfill). BiS
   notices for late captures are debug lines at the 1st, 2nd, 4th and so on. A
-  failed broadcast goes to the debug log; without a session for the profile no
-  send is tried. Peers get the rows by catch-up.
+  failed broadcast goes to the debug log.
 - Saved captures belong to their profile. They are discarded when its deletion
   completes (a deferred deletion only then), not because the profile is not
   stored yet.

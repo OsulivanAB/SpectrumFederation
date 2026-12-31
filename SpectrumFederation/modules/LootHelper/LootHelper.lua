@@ -337,10 +337,6 @@ function SF:RehydrateLootHelperDB()
 				self.LootDerivation.Request(profile, { covered = true })
 			end
 			profile:WarmSyncSummaries()
-			-- Captures held during an import and not yet recorded.
-			if self.LootHelperSync and self.LootHelperSync.ScheduleHeldCaptureRetry then
-				self.LootHelperSync:ScheduleHeldCaptureRetry()
-			end
 
 			-- Ensure owner is admin if you added that helper
 			if profile._EnsureOwnerIsAdmin then
