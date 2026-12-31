@@ -3195,10 +3195,11 @@ local function ProjectOntoRoster(profile, legacyAdmins)
             if created then
                 existing[sourceId] = created
                 result.restoredSources[sourceId] = true
-                if SF.PrintWarning and not (profile._warnedUnrosteredRestore and profile._warnedUnrosteredRestore[sourceId]) then
+                -- Reconstruction stays out of chat (#276). Once per name.
+                if SF.Debug and not (profile._warnedUnrosteredRestore and profile._warnedUnrosteredRestore[sourceId]) then
                     profile._warnedUnrosteredRestore = profile._warnedUnrosteredRestore or {}
                     profile._warnedUnrosteredRestore[sourceId] = true
-                    SF:PrintWarning(("Loot Helper restored %s from historical logs with no Main Swap lineage. Link it manually if it should share an identity."):format(tostring(sourceId)))
+                    SF.Debug:Warn("IDENTITY", "Restored %s from historical logs with no Main Swap lineage.", tostring(sourceId))
                 end
             end
         end

@@ -2837,17 +2837,28 @@ local rcAward = makeTable(SF.LootLogEventTypes.RC_LOOT_COUNCIL, {
 rcAward._externalId = "orphan-1"
 rcAward._id = "orphan-1"
 rcAward._fingerprint = SF.LootLog.ComputeFingerprintFromTable(rcAward)
+local restoreDebug, debugWarn = {}, SF.Debug.Warn
+SF.Debug.Warn = function(_, _, message, ...)
+    restoreDebug[#restoreDebug + 1] = string.format(message, ...)
+end
 assertTrue(profile:MergeLogTables({ rcAward }, { allowUnknownEventType = true }) >= 0, "RC award still names the missing source")
 profile:ApplyIdentityProjection({ force = true })
+SF.Debug.Warn = debugWarn
 assertTrue(memberOf(profile, ALT_B) ~= nil, "missing source is restored as a shell")
 assertFalse(profile:AreSameIdentity(ALT_A, ALT_B), "no MAIN_SWAP lineage is not invented")
-local sawRestoreWarn = false
-for i = 1, #printed do
-    if printed[i][1] == "warn" and tostring(printed[i][2]):find("no Main Swap lineage", 1, true) then
-        sawRestoreWarn = true
+local restoreLines, restoreChat = 0, 0
+for i = 1, #restoreDebug do
+    if restoreDebug[i]:find("no Main Swap lineage", 1, true) then
+        restoreLines = restoreLines + 1
     end
 end
-assertTrue(sawRestoreWarn, "admin warning is emitted for unrostered historical attribution")
+for i = 1, #printed do
+    if tostring(printed[i][2]):find("no Main Swap lineage", 1, true) then
+        restoreChat = restoreChat + 1
+    end
+end
+assertTrue(restoreLines == 1, "unrostered historical attribution is noted once in the debug log")
+assertTrue(restoreChat == 0, "and not in chat")
 end
 runAuthorizationHardeningTests()
 

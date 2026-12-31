@@ -386,14 +386,14 @@ Pay particular attention when output is reachable from recurring execution: hear
 
 **Choose protection appropriate to the behavior** (not an arbitrary cooldown on every message):
 
-- **State-transition messaging:** notify when a condition *becomes* true, not every time it is observed. Example: compatible → incompatible warns once; subsequent heartbeats while still incompatible stay silent; if compatibility is restored and later breaks again, a new warning is appropriate.
+- **State-transition messaging:** notify when a condition *becomes* true, not every time it is observed. Example: compatible → incompatible is recorded once; subsequent heartbeats while still incompatible stay silent; if compatibility is restored and later breaks again, a new entry is appropriate.
 - **Deduplication:** suppress identical repeats until something meaningful changes. Key by relevant context (player, warning type, protocol/version, item, feature, session, etc.). Do not deduplicate globally when separate occurrences genuinely matter.
 - **Meaningful-change detection:** if repeated processing discovers no new information, do not re-inform the user.
 - **Rate limiting:** use when repeated reminders are useful but should not fire at the underlying event frequency. Prefer state/dedup design first.
 
 Recurring processing (heartbeats, sync ticks, retries) should continue as needed. Suppress **redundant user-visible output**, not necessary processing.
 
-**This does not mean:** hide useful errors, eliminate warnings, make failures silent, suppress genuinely new information, apply long cooldowns to everything, or remove diagnostic logging for development. Distinguish `SF.Debug` diagnostics from normal user-facing output.
+**This does not mean:** lose the record of a failure, suppress genuinely new information in an approved chat feature, apply long cooldowns to everything, or remove diagnostic logging for development. Internal warnings and errors are still recorded, in `SF.Debug` rather than chat.
 
 **Review checklist** (treat obvious uncontrolled spam paths as implementation-quality issues):
 

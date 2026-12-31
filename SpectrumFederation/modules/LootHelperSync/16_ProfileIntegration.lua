@@ -2200,14 +2200,8 @@ function Sync:ReplayHeldCapture(profileId, index)
     end
     local awardKey = entry.canonical.awardKey
     local write = entry.kind == "bonus" and profile.TryAddBonusRoll or profile.TryAddRCLootCouncilAward
-    -- A late recording is a retry: what it would tell the player goes to the
-    -- debug log. The write never yields, so the mark cannot leak to other code.
-    profile._replayingCapture = true
-    local ran, ok, err = pcall(write, profile, entry.canonical)
-    profile._replayingCapture = nil
-    if not ran then
-        error(ok, 0)
-    end
+    profile:MarkLateCapture(awardKey)
+    local ok, err = write(profile, entry.canonical)
     local stored = ok
         or (profile._logIndex and awardKey and profile._logIndex[awardKey])
         or (profile.GetRCAwardLogId and profile:GetRCAwardLogId(awardKey))

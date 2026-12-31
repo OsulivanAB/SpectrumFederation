@@ -3149,14 +3149,41 @@ function LootProfile:TryAddBonusRoll(canonical)
 	return true, nil
 end
 
+-- Held captures recorded late, by profile. Session memory only: after a reload
+-- the backfill scan that finds their undecided awards is silent anyway.
+local lateCaptures = {}
+
+local function IsLateCapture(self, awardKey)
+    local keys = lateCaptures[self._profileId]
+    return keys ~= nil and keys[awardKey] == true
+end
+
+-- A late recording is a retry, not a live award. Whatever is written for it,
+-- now or after the view settles, stays out of chat.
+function LootProfile:MarkLateCapture(awardKey)
+    if type(awardKey) ~= "string" or awardKey == "" or not self._profileId then
+        return
+    end
+    local keys = lateCaptures[self._profileId]
+    if not keys then
+        keys = { notices = 0, mark = 1 }
+        lateCaptures[self._profileId] = keys
+    end
+    keys[awardKey] = true
+end
+
 local function WarnLiveBisConflict(self, awardKey, message)
     if type(awardKey) ~= "string" or awardKey == "" then
         return
     end
-    -- A held capture recorded late is a retry, not a live award.
-    if self._replayingCapture then
-        if SF.Debug then
-            SF.Debug:Info("LootProfile", "Late capture %s: %s", awardKey, message)
+    if IsLateCapture(self, awardKey) then
+        -- The first, then the 2nd, 4th, 8th: a backlog must not fill the log.
+        local late = lateCaptures[self._profileId]
+        late.notices = late.notices + 1
+        if late.notices == late.mark and SF.Debug then
+            late.mark = late.mark * 2
+            SF.Debug:Info("LootProfile", "BiS notices for late captures: %d. Latest (%s): %s",
+                late.notices, awardKey, message)
         end
         return
     end
@@ -5004,7 +5031,14 @@ function LootProfile:AddLootLog(lootLog, opts)
         -- Sync will no-op unless there is an active session AND the profileId matches.
         -- Callers that already know sync is ineligible (mismatch, unannounced
         -- Yes-path session) pass skipBroadcast so we do not hit the wrong-profile path.
+        local data = lootLog and (lootLog.GetEventData and lootLog:GetEventData() or lootLog._data)
+        local late = type(data) == "table" and IsLateCapture(self, data.awardKey)
+        -- Without a session for this profile there is nothing to send a late
+        -- capture to, and a backlog would log one refusal per row.
+        local state = SF and SF.LootHelperSync and SF.LootHelperSync.state
+        local unsendable = late and not (state and state.active == true and state.profileId == self._profileId)
         if not opts.skipBroadcast
+            and not unsendable
             and SF
             and SF.LootHelperSync
             and SF.LootHelperSync.BroadcastNewLog
@@ -5033,7 +5067,7 @@ function LootProfile:AddLootLog(lootLog, opts)
                     )
                 end
                 -- A held capture recorded late reaches peers by catch-up.
-                if not expectedOffline and not self._replayingCapture then
+                if not expectedOffline and not late then
                     unsyncedChangeNoted[profileId] = unsyncedChangeNoted[profileId] or false
                     if not unsyncedChangeNoted[profileId] and SF.PrintWarning then
                         unsyncedChangeNoted[profileId] = true

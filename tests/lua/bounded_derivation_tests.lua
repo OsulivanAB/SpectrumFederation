@@ -2263,7 +2263,7 @@ do
         for i = 1, #captures do keys[captures[i].awardKey] = true end
         rows = #member:Rows("RC_LOOT_COUNCIL", function(data) return keys[data.awardKey] end)
         equal(rows, 120, "once")
-        check(logged("Local change was not broadcast") > 0, "the failed broadcasts are in the debug log")
+        equal(logged("Local change was not broadcast"), 0, "no send is tried or logged per capture")
         equal(#member.printed, printed, "and nothing in chat: " .. tostring(member.printed[printed + 1]))
         NoClock(member)
         equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
@@ -2281,12 +2281,68 @@ do
         member.Sync:RetryHeldCaptures(profileId)
         Drain(world, member)
         equal(HeldCount(member, profileId), 0, "the captures are recorded")
-        check(logged("^Info Late capture") > 0, "the notice a live award raises is in the debug log")
+        -- Five conflicts: said at the 1st, 2nd and 4th.
+        equal(logged("^Info BiS notices for late captures"), 3, "the live notices are rate-limited debug lines")
         equal(#member.printed, printed, "not in chat: " .. tostring(member.printed[printed + 1]))
         equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
     end
 
-    -- The documented roster-restore notice is said once, also when the
+    -- A coordinator records one held capture while the view is updating, so its
+    -- outcome is written later. The raid cannot be sent to at that moment. A live
+    -- award through the same overlap still tells the player both things.
+    for _, case in ipairs({ "late", "live" }) do
+        local world, owner, member, profile = Member()
+        local profileId = owner.profileId
+        Grant(owner, profile)
+        Drain(world, member)
+        member.Sync.state.active, member.Sync.state.profileId = true, profileId
+        member.Sync.state.coordinator, member.Sync.state.isCoordinator = "Bravo-Garona", true
+        member.Sync.state._bisRestoreBackfillHold = nil
+        local function Next(i)
+            world.now = world.now + 1
+            return Capture(member, math.floor(world.now) .. "-" .. i, "Bravo-Garona", "Charlie-Garona")
+        end
+        for i = 1, 2 do
+            assert(profile:TryAddRCLootCouncilAward(Next(i)))
+            Drain(world, member)
+        end
+        local third = Next(3)
+        if case == "late" then
+            member.Sync.importing = { [profileId] = { rows = {} } }
+            assert(member.Sync:HoldCapture(profileId, "award", third))
+            member.Sync.importing = nil
+        end
+        local printed = #member.printed
+        local logged = Logged(member)
+        local allowed = member.Sync.IsBulkTransferAllowed
+        member.SF.LootDerivation.BeginIntake(profile)
+        if case == "late" then
+            member.Sync:RetryHeldCaptures(profileId)
+        else
+            assert(profile:TryAddRCLootCouncilAward(third))
+        end
+        Drain(world, member)
+        equal(member:OutcomeFor(third.awardKey), nil, case .. ": the outcome waits for the view")
+        printed = #member.printed
+        member.Sync.IsBulkTransferAllowed = function() return false end
+        -- The fixture's real coordinator takes the role back while frames run.
+        member.Sync.state.coordinator, member.Sync.state.isCoordinator = "Bravo-Garona", true
+        member.SF.LootDerivation.EndIntake(profile)
+        Drain(world, member)
+        member.Sync.IsBulkTransferAllowed = allowed
+        check(member:OutcomeFor(third.awardKey) ~= nil, case .. ": the outcome is written")
+        equal(HeldCount(member, profileId), 0, case .. ": nothing is left waiting")
+        check(logged("Local change was not broadcast") > 0, case .. ": the failed send is in the debug log")
+        if case == "late" then
+            equal(#member.printed, printed, "late: nothing in chat: " .. tostring(member.printed[printed + 1]))
+            equal(logged("BiS notices for late captures"), 1, "late: the BiS notice is in the debug log")
+        else
+            equal(#member.printed, printed + 2, "live: the send warning and the BiS notice are unchanged")
+        end
+        equal(#world.errors, 0, case .. ": no errors: " .. tostring(world.errors[1]))
+    end
+
+    -- Restoring a missing character is a debug line, once, also when the
     -- recalculation that said it is restarted before it publishes.
     do
         local world, owner = NewPeer()
@@ -2300,12 +2356,10 @@ do
             out._fingerprint = owner.SF.LootLog.ComputeFingerprintFromTable(out)
             return out
         end
+        local logged = Logged(owner)
+        local printed = #owner.printed
         local function Notices()
-            local n = 0
-            for _, line in ipairs(owner.printed) do
-                if line:find("from historical logs", 1, true) then n = n + 1 end
-            end
-            return n
+            return logged("from historical logs")
         end
         local rows = {}
         for i = 1, 60 do
@@ -2325,7 +2379,8 @@ do
         owner.SF.LootDerivation.Supersede(profile)
         Drain(world, owner)
         check(profile:getMemberByID("Zed-Garona") ~= nil, "the character is restored")
-        equal(Notices(), 1, "and announced once")
+        equal(Notices(), 1, "and noted once")
+        equal(#owner.printed, printed, "not in chat: " .. tostring(owner.printed[printed + 1]))
         NoClock(owner)
     end
 end
