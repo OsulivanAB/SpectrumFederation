@@ -112,8 +112,16 @@ Totals, attendance, gear state and BiS assignments are derived from those rows.
   per frame. Rows arriving during that join the back of the queue, so they are
   applied in arrival order. Until it is empty the profile counts as updating, and
   the coordinator's grants implied by links wait. Then the join status is sent.
-- Held rows are only in memory. A session that ends, or a `/reload`, leaves the
-  ones not yet applied to catch-up. Saved captures are not affected.
+- The queue is only in memory. A session that ends, or a `/reload`, leaves the
+  numbered rows not yet applied to catch-up, which compares numbered rows only.
+  Received RC awards and bonus rolls (counter 0) are therefore also saved in
+  `heldCaptures` until history holds them.
+- While the session holds, the ordinary checks have the last word on a queued
+  row, and its saved copy is done with. Otherwise the saved copy is added once
+  its sender is an admin of the profile, the same test a live row passes. Only
+  an active coordinator decides its BiS outcome, silently; old-style bonus-roll
+  rows are normalized as on receipt. A crash, or a client that closes without
+  writing SavedVariables, can still lose them.
 - A held capture is removed only once history holds it, or it can never be
   recorded (filtered by the profile's settings, or invalid). Without the admin
   grant or roster member it needs, it stays saved and is tried again after a data
@@ -134,8 +142,8 @@ Totals, attendance, gear state and BiS assignments are derived from those rows.
   a helper, or from an admin of the incoming profile (including one granted by an
   earlier held row), or, once the profile is stored, from one of its admins.
   Only the row is kept, and it passes the ordinary checks again when applied.
-  Rows still waiting are capped at 2,000. Catch-up requests whatever is not
-  held.
+  Rows still waiting are capped at 2,000. Catch-up requests whatever numbered
+  row is not held; an award past the cap is still saved.
 
 Background work is only as good as what it was computed from:
 

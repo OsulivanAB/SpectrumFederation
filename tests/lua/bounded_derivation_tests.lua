@@ -2005,6 +2005,10 @@ do
         j.record = b.Sync.importing[a.profileId]
         for _ = 1, 12 do j.Deliver(OWNER, j.PointRow()) end
         j.Deliver(OWNER, j.Row(a.SF.LootLogEventTypes.ADMIN_ADDED, { member = HELPER }))
+        if opts.building then
+            opts.building(j)
+            return j
+        end
         local frames = 0
         while not j.stored do
             Frame(world)
@@ -2116,6 +2120,189 @@ do
         check(again:Profile():GetRCAwardLogId(key) ~= nil, "the saved capture is recorded after the reload")
         equal(HeldCount(again, j.profileId), 0, "once")
         equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+    end
+
+    -- An RC award, a bonus roll and an award stored the old way as a bonus
+    -- roll, recorded by the owner and broadcast. All are numbered 0, so catch-up
+    -- never asks for them.
+    local function Broadcast(j, sender)
+        local a = j.owner
+        local sent = {}
+        local function Send(kind, key)
+            local profile = a:Profile()
+            local row = profile._logById[profile:GetRCAwardLogId(key) or key]
+            sent[#sent + 1] = { kind = kind, key = key, log = Wire(row:ToTable()) }
+            j.member.Sync:HandleNewLog(sender or OWNER, { sessionId = "s1", profileId = j.profileId, log = sent[#sent].log })
+        end
+        j.world.now = j.world.now + 1
+        local award = Capture(a, math.floor(j.world.now) .. "-21", OWNER, "Delta-Garona")
+        assert(a:Profile():TryAddRCLootCouncilAward(award))
+        Send("RC_LOOT_COUNCIL", award.awardKey)
+
+        j.world.now = j.world.now + 1
+        local history = a:History(math.floor(j.world.now) .. "-22", "Delta-Garona", 30002, { responseID = "BONUS_ROLL" })
+        local bonus = a.SF.LootLog.BuildBonusRollCanonical(OWNER, "Delta-Garona", history)
+        assert(a:Profile():TryAddBonusRoll(bonus))
+        Send("BONUS_ROLL", bonus.awardKey)
+
+        j.world.now = j.world.now + 1
+        local old = Capture(a, math.floor(j.world.now) .. "-23", OWNER, "Delta-Garona")
+        old.responseId = "BONUS_ROLL"
+        local row = a.SF.LootLog.new(a.SF.LootLogEventTypes.RC_LOOT_COUNCIL,
+            a.SF.LootLog.BuildRCLootCouncilEventData(old), { profile = a:Profile(), author = OWNER,
+                timestamp = old.timestamp, externalId = old.awardKey, counter = 0, skipPermission = true })
+        assert(a:Profile():AddLootLog(row, { skipPermission = true, skipBroadcast = true }))
+        Send("RC_LOOT_COUNCIL", old.awardKey)
+        sent[#sent].rcAwardId = old.rcAwardId
+        return sent
+    end
+
+    local function Times(peer, sent)
+        local out = {}
+        for i = 1, #sent do
+            local key = sent[i].key
+            out[i] = #peer:Rows(sent[i].kind, function(data) return data.awardKey == key end)
+        end
+        return table.concat(out, " ")
+    end
+
+    local function Reload(j)
+        local world = H.NewWorld()
+        world.now = j.world.now
+        local again = world:Peer(MEMBER)
+        again.profileId = j.profileId
+        again.SF.lootHelperDB = Plain(j.member.SF.lootHelperDB)
+        again.SF:RehydrateLootHelperDB()
+        return world, again
+    end
+
+    local function Settled(world, peer, sent, label)
+        equal(Times(peer, sent), "1 1 1", label .. ": each award is in history once")
+        equal(#peer:Rows("BONUS_ROLL", function(data) return data.rcAwardId == sent[3].rcAwardId end), 1,
+            label .. ": the old-style bonus roll is normalized once")
+        equal(HeldCount(peer, sent.profileId), 0, label .. ": and nothing is left saved")
+        equal(#peer.printed, 0, label .. ": nothing in chat: " .. tostring(peer.printed[1]))
+        equal(#world.errors, 0, label .. ": no errors: " .. tostring(world.errors[1]))
+    end
+
+    local function Sent(j, sender)
+        local sent = Broadcast(j, sender)
+        sent.profileId = j.profileId
+        return sent
+    end
+
+    -- Received awards: the queue is released as usual.
+    do
+        local j = Joining()
+        local sent = Sent(j)
+        Drain(j.world, j.member)
+        Settled(j.world, j.member, sent, "completion")
+    end
+
+    -- The session ends before the queue reaches them.
+    do
+        local j = Joining()
+        local sent = Sent(j)
+        j.member.Sync:_ResetSessionState("test_session_end")
+        Drain(j.world, j.member)
+        Settled(j.world, j.member, sent, "session end")
+        check(not Releasing(j) and not Updating(j), "session end: the profile is ready")
+    end
+
+    -- A /reload before the queue reaches them.
+    do
+        local j = Joining()
+        local sent = Sent(j)
+        local world, again = Reload(j)
+        Drain(world, again)
+        Settled(world, again, sent, "reload")
+    end
+
+    -- A /reload while the profile is still being built. They stay saved until
+    -- the profile arrives, here without them.
+    do
+        local early
+        local j = Joining({ building = function(joining)
+            local snapshot = Wire(joining.owner:Profile():ExportSnapshot())
+            early = Sent(joining)
+            early.snapshot = snapshot
+        end })
+        local world, again = Reload(j)
+        Drain(world, again)
+        equal(HeldCount(again, j.profileId), 3, "build reload: saved until there is a profile")
+        local profile = assert(again.Sync:CreateProfileFromMeta(early.snapshot.meta))
+        assert(profile:ImportSnapshot(early.snapshot, { allowUnknownEventType = true }))
+        again.SF.lootHelperDB.profiles[j.profileId] = profile
+        again.SF:SetActiveProfileById(j.profileId)
+        again.Sync:RetryHeldCaptures(j.profileId)
+        Drain(world, again)
+        Settled(world, again, early, "build reload")
+    end
+
+    -- An award past the queue's limit is still saved.
+    do
+        local j = Joining()
+        j.member.Sync.MAX_HELD_ROWS = #j.record.rows
+        local sent = Sent(j)
+        Drain(j.world, j.member)
+        Settled(j.world, j.member, sent, "full queue")
+    end
+
+    -- The member's own capture of an award that is also received.
+    do
+        local j = Joining()
+        local id = math.floor(j.world.now) .. "-25"
+        local mine = Capture(j.member, id, OWNER, "Delta-Garona")
+        local history = j.owner:History(id, "Delta-Garona", 30001)
+        local theirs = j.owner.SF.LootLog.BuildRCLootCouncilCanonical(OWNER, "Delta-Garona", history)
+        equal(theirs.awardKey, mine.awardKey, "both: one award")
+        assert(j.member.Sync:HoldCapture(j.profileId, "award", mine))
+        assert(j.owner:Profile():TryAddRCLootCouncilAward(theirs))
+        local row = j.owner:Profile()._logById[j.owner:Profile():GetRCAwardLogId(theirs.awardKey)]
+        j.Deliver(OWNER, Wire(row:ToTable()))
+        local world, again = Reload(j)
+        Drain(world, again)
+        equal(#again:Rows("RC_LOOT_COUNCIL", function(data) return data.awardKey == mine.awardKey end), 1,
+            "both: recorded once")
+        equal(HeldCount(again, j.profileId), 0, "both: and nothing is left saved")
+    end
+
+    -- Applied from the saved copy by the session's coordinator: it decides the
+    -- BiS outcome, once and without a notice.
+    do
+        local j = Joining({ coordinator = true })
+        j.member.Sync.MAX_HELD_ROWS = #j.record.rows
+        local sent = Sent(j)
+        Drain(j.world, j.member)
+        local outcome, count = j.member:OutcomeFor(sent[1].key)
+        check(outcome ~= nil, "coordinator: the outcome is decided")
+        equal(count, 1, "coordinator: once")
+        Settled(j.world, j.member, sent, "coordinator")
+    end
+
+    -- Deleting the profile discards them with it.
+    do
+        local j = Joining()
+        local sent = Sent(j)
+        j.member.SF:DiscardHeldProfileWork(j.profileId)
+        Drain(j.world, j.member)
+        equal(HeldCount(j.member, j.profileId), 0, "deletion: nothing stays saved")
+        equal(Times(j.member, sent), "0 0 0", "deletion: and nothing is applied")
+    end
+
+    -- Ordinary handling keeps the last word while the session holds: an admin
+    -- removed by an earlier queued row does not get their award in later.
+    do
+        local j = Joining()
+        j.Deliver(OWNER, j.Row(j.owner.SF.LootLogEventTypes.ADMIN_REMOVED, { member = HELPER }))
+        j.world.now = j.world.now + 1
+        local award = Capture(j.owner, math.floor(j.world.now) .. "-24", OWNER, "Delta-Garona")
+        assert(j.owner:Profile():TryAddRCLootCouncilAward(award))
+        local row = j.owner:Profile()._logById[j.owner:Profile():GetRCAwardLogId(award.awardKey)]
+        j.Deliver(HELPER, Wire(row:ToTable()))
+        Drain(j.world, j.member)
+        equal(j.member:Profile():GetRCAwardLogId(award.awardKey), nil, "refused: not recorded")
+        equal(HeldCount(j.member, j.profileId), 0, "refused: not kept either")
     end
 
     -- A coordinator importing: outcomes and implied grants wait for the queue.

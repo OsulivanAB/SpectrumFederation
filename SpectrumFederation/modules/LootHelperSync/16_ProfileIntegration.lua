@@ -2083,11 +2083,69 @@ function Sync:_CanHoldRowFrom(record, sender)
     return false
 end
 
+-- Catch-up compares numbered rows only, so an award or bonus roll (counter 0)
+-- that leaves the queue unapplied is never asked for again.
+local function IsUnnumberedAward(logTable)
+    local types = SF.LootLogEventTypes or {}
+    local eventType = logTable._eventType
+    return (eventType == types.RC_LOOT_COUNCIL or eventType == types.BONUS_ROLL)
+        and SF.LootLog.IsExternalLogTable(logTable)
+end
+
+-- Function Also save a queued award beside the captures, until history holds it:
+-- the queue itself does not survive a session end or a reload.
+function Sync:_SaveHeldRow(profileId, sender, logTable)
+    local db = SF.lootHelperDB
+    if not db then
+        return nil
+    end
+    db.heldCaptures = db.heldCaptures or {}
+    local held = db.heldCaptures[profileId] or {}
+    db.heldCaptures[profileId] = held
+    -- No duplicate search: one costs more than the already-recorded check that
+    -- clears a second copy later.
+    local entry = { kind = "row", sender = sender, row = logTable, canonical = { awardKey = logTable._id } }
+    held[#held + 1] = entry
+    return entry
+end
+
+-- Function Add a saved row the queue never applied, as its live receipt would
+-- have: the sender must be an admin of the profile, and only the coordinator
+-- decides a BiS outcome. Nothing is sent or said in chat.
+function Sync:_ApplyHeldRow(profile, entry)
+    local awardKey = entry.canonical.awardKey
+    if profile._logIndex and profile._logIndex[awardKey] then
+        return false, "duplicate"
+    end
+    if not self:IsSenderAuthorized(profile:GetProfileId(), entry.sender) then
+        return false, "sender_not_admin"
+    end
+    local row = SF.LootLog.FromTable(entry.row, { allowUnknownEventType = true })
+    if not row then
+        return false, "invalid_award"
+    end
+    if not profile:AddLootLog(row, { skipPermission = true, skipBroadcast = true }) then
+        return false, "not_inserted"
+    end
+    local types = SF.LootLogEventTypes or {}
+    if row:GetEventType() == types.RC_LOOT_COUNCIL then
+        profile:MarkLateCapture(awardKey)
+        -- A legacy bonus-roll row is normalized by every client.
+        if row:GetEventData().responseId == "BONUS_ROLL"
+            or (profile:IsActiveSessionCoordinator()
+                and not profile:_DeferAutomaticBisWhileRepairsOpen("held row"))
+        then
+            profile:_MaybeWriteAutomaticBisOutcome(row)
+        end
+    end
+    return true
+end
+
 -- Function Keep a live row for a first import: while the profile is built, and
 -- after it is stored until the rows held before this one have been applied, so
 -- rows are applied in arrival order. Only a valid row from a sender who can be
 -- accepted is kept, and only the row. Before the profile is stored, anything not
--- kept is left to the ordinary catch-up.
+-- kept is left to the ordinary catch-up. Awards and bonus rolls are also saved.
 -- @return boolean true when the message needs no further handling
 function Sync:HoldLiveRow(sender, payload)
     local record = self.importing and self.importing[payload.profileId]
@@ -2102,8 +2160,10 @@ function Sync:HoldLiveRow(sender, payload)
     then
         return not stored
     end
-    -- Only rows still waiting count against the limit.
-    if record.discarded or #record.rows - (record.applied or 0) >= self.MAX_HELD_ROWS then
+    -- Only rows still waiting count against the limit. An award past it is
+    -- still saved, and applied after the queue.
+    local full = #record.rows - (record.applied or 0) >= self.MAX_HELD_ROWS
+    if record.discarded or (full and not IsUnnumberedAward(payload.log)) then
         return true
     end
     local types = SF.LootLogEventTypes or {}
@@ -2116,9 +2176,15 @@ function Sync:HoldLiveRow(sender, payload)
     if not row then
         return not stored
     end
+    local kept = row:ToTable()
+    local saved = IsUnnumberedAward(kept) and self:_SaveHeldRow(payload.profileId, sender, kept) or nil
+    if full then
+        return true
+    end
     record.rows[#record.rows + 1] = {
         sender = sender,
-        payload = { sessionId = payload.sessionId, profileId = payload.profileId, log = row:ToTable() },
+        payload = { sessionId = payload.sessionId, profileId = payload.profileId, log = kept },
+        saved = saved,
     }
     local data = row:GetEventData()
     if eventType == types.ADMIN_ADDED
@@ -2188,7 +2254,8 @@ end
 -- Function Try one held capture on the profile it was seen for, through the
 -- normal writers and their permission checks. It is removed only once history
 -- holds it, or it can never be recorded (filtered out, or invalid). A missing
--- admin grant or roster member can still arrive, so those stay saved.
+-- admin grant or roster member can still arrive, so those stay saved. A saved
+-- row is also done once ordinary handling has judged it in its session.
 -- @return boolean|nil true removed, false kept, nil when there is none at index
 function Sync:ReplayHeldCapture(profileId, index)
     local db = SF.lootHelperDB
@@ -2199,13 +2266,18 @@ function Sync:ReplayHeldCapture(profileId, index)
         return nil
     end
     local awardKey = entry.canonical.awardKey
-    local write = entry.kind == "bonus" and profile.TryAddBonusRoll or profile.TryAddRCLootCouncilAward
-    profile:MarkLateCapture(awardKey)
-    local ok, err = write(profile, entry.canonical)
+    local ok, err
+    if entry.kind ~= "row" then
+        local write = entry.kind == "bonus" and profile.TryAddBonusRoll or profile.TryAddRCLootCouncilAward
+        profile:MarkLateCapture(awardKey)
+        ok, err = write(profile, entry.canonical)
+    elseif not entry.judged then
+        ok, err = self:_ApplyHeldRow(profile, entry)
+    end
     local stored = ok
         or (profile._logIndex and awardKey and profile._logIndex[awardKey])
         or (profile.GetRCAwardLogId and profile:GetRCAwardLogId(awardKey))
-    if stored or err == "filtered" or err == "invalid_award" then
+    if stored or entry.judged or err == "filtered" or err == "invalid_award" then
         table.remove(held, index)
         if #held == 0 then
             db.heldCaptures[profileId] = nil
@@ -2424,6 +2496,11 @@ function Sync:ImportProfileInSlices(profile, snapshot, opts, done, released, sti
                     record.releasing = true
                     Jobs.Atomic(self.HandleNewLog, self, held.sender, held.payload)
                     record.releasing = false
+                    -- While the session holds, ordinary handling has the last
+                    -- word on this row: the saved copy is done with.
+                    if held.saved and self:ValidateSessionPayload(held.payload) then
+                        held.saved.judged = true
+                    end
                     record.applied = row - 1
                 else
                     -- Captures follow the rows, which can carry the roster or
