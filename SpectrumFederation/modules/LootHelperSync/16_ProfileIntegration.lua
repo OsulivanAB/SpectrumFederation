@@ -2083,9 +2083,11 @@ function Sync:_CanHoldRowFrom(record, sender)
     return false
 end
 
--- Function Keep a live row that arrived while its profile is being imported.
--- Only a valid row from a sender who can be accepted is kept, and only the row.
--- Anything not kept is left to the ordinary catch-up.
+-- Function Keep a live row for a first import: while the profile is built, and
+-- after it is stored until the rows held before this one have been applied, so
+-- rows are applied in arrival order. Only a valid row from a sender who can be
+-- accepted is kept, and only the row. Before the profile is stored, anything not
+-- kept is left to the ordinary catch-up.
 -- @return boolean true when the message needs no further handling
 function Sync:HoldLiveRow(sender, payload)
     local record = self.importing and self.importing[payload.profileId]
@@ -2093,7 +2095,15 @@ function Sync:HoldLiveRow(sender, payload)
     if not record or record.releasing then
         return false
     end
-    if record.discarded or #record.rows >= self.MAX_HELD_ROWS or not self:_CanHoldRowFrom(record, sender) then
+    local stored = self:FindLocalProfileById(payload.profileId) ~= nil
+    -- Once stored, ordinary handling judges what the queue would not keep.
+    if not self:_CanHoldRowFrom(record, sender)
+        and not (stored and self:IsSenderAuthorized(payload.profileId, sender))
+    then
+        return not stored
+    end
+    -- Only rows still waiting count against the limit.
+    if record.discarded or #record.rows - (record.applied or 0) >= self.MAX_HELD_ROWS then
         return true
     end
     local types = SF.LootLogEventTypes or {}
@@ -2104,7 +2114,7 @@ function Sync:HoldLiveRow(sender, payload)
         requireFingerprint = relationship,
     })
     if not row then
-        return true
+        return not stored
     end
     record.rows[#record.rows + 1] = {
         sender = sender,
@@ -2327,8 +2337,18 @@ function Sync:ImportProfileInSlices(profile, snapshot, opts, done, released, sti
     -- Held rows in arrival order, then held captures, a few per frame. Work
     -- arriving meanwhile joins the back of its queue.
     local function drain()
+        local updating = true
+        local function settle()
+            if updating then
+                updating = false
+                Jobs.CallOut(SF.LootDerivation.EndIntake, profile)
+            end
+        end
         local function finished()
+            settle()
             announce()
+            -- Admin grants implied by links wait until every held row is in.
+            self:ScheduleIdentityAdminReconcile(profileId)
             if released then
                 released()
             end
@@ -2343,6 +2363,7 @@ function Sync:ImportProfileInSlices(profile, snapshot, opts, done, released, sti
                     record.releasing = true
                     Jobs.Atomic(self.HandleNewLog, self, held.sender, held.payload)
                     record.releasing = false
+                    record.applied = row - 1
                 else
                     -- Captures follow the rows, which can carry the roster or
                     -- admin rows they need.
@@ -2358,6 +2379,7 @@ function Sync:ImportProfileInSlices(profile, snapshot, opts, done, released, sti
             self.importing[profileId] = nil
         end, finished, function()
             record.releasing = false
+            settle()
             release()
             if released then
                 released()
@@ -2388,7 +2410,11 @@ function Sync:ImportProfileInSlices(profile, snapshot, opts, done, released, sti
         profile._derivedStale = nil
         profile._viewJustBuilt = true
         local db = SF.lootHelperDB
-        done(true, result.inserted, nil, db.activeProfileId == record.activeAtStart)
+        -- Updating from the moment it is stored until the held work is in: no
+        -- outcome or gear change is decided while received rows are missing.
+        SF.LootDerivation.BeginIntake(profile)
+        -- An error there must not strand the queue.
+        Jobs.CallOut(done, true, result.inserted, nil, db.activeProfileId == record.activeAtStart)
         drain()
     end, function()
         release()
@@ -2803,6 +2829,10 @@ function Sync:IsIdentityAdminReconcileReady(profileId)
         return false
     end
     if self.state.profileId ~= profileId then
+        return false
+    end
+    -- A link held for a first import can still be undone by a later held row.
+    if self:IsProfileImporting(profileId) then
         return false
     end
 

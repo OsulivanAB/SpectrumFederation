@@ -107,9 +107,13 @@ Totals, attendance, gear state and BiS assignments are derived from those rows.
   a profile merges at a time. Until the last step the view counts as updating
   (`Derivation.IsUpdating`), though no replay is owed.
 - A profile received for the first time is built apart and stored whole. Live
-  rows are held until then, and RC awards and bonus rolls seen meanwhile are
-  saved in `heldCaptures`. Rows are applied first, then captures, a few per
-  frame. The join status is sent when that finishes.
+  rows are held, and RC awards and bonus rolls seen meanwhile are saved in
+  `heldCaptures`. Once it is stored, rows are applied first, then captures, a few
+  per frame. Rows arriving during that join the back of the queue, so they are
+  applied in arrival order. Until it is empty the profile counts as updating, and
+  the coordinator's grants implied by links wait. Then the join status is sent.
+- Held rows are only in memory. A session that ends, or a `/reload`, leaves the
+  ones not yet applied to catch-up. Saved captures are not affected.
 - A held capture is removed only once history holds it, or it can never be
   recorded (filtered by the profile's settings, or invalid). Without the admin
   grant or roster member it needs, it stays saved and is tried again after a data
@@ -120,9 +124,10 @@ Totals, attendance, gear state and BiS assignments are derived from those rows.
   stored yet.
 - A live row is held only if it is a valid row from the session's coordinator or
   a helper, or from an admin of the incoming profile (including one granted by an
-  earlier held row). Only the row is kept, and it passes the ordinary checks
-  again when applied. Held rows are capped at 2,000. Catch-up requests whatever
-  is not held.
+  earlier held row), or, once the profile is stored, from one of its admins.
+  Only the row is kept, and it passes the ordinary checks again when applied.
+  Rows still waiting are capped at 2,000. Catch-up requests whatever is not
+  held.
 
 Background work is only as good as what it was computed from:
 

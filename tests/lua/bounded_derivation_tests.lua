@@ -1947,4 +1947,192 @@ do
     end
 end
 
+-- 11. A first import is ready only once its held work is in ---------------------
+
+do
+    local MEMBER, HELPER = "Bravo-Garona", "Charlie-Garona"
+
+    -- A member imports for the first time; rows from the owner, ending with a
+    -- new helper's grant, arrive while the profile is built.
+    local function Joining(opts)
+        opts = opts or {}
+        local world = H.NewWorld()
+        local a, b = world:Peer(OWNER), world:Peer(MEMBER)
+        a:CreateProfile("Join", MEMBERS, { MEMBER })
+        local j = { world = world, owner = a, member = b, profileId = a.profileId, applied = {}, delivered = {} }
+        b.profileId = a.profileId
+        b.Sync.state.active, b.Sync.state.sessionId = true, "s1"
+        b.Sync.state.profileId, b.Sync.state.coordinator = a.profileId, OWNER
+        if opts.coordinator then
+            b.Sync.state.coordinator, b.Sync.state.isCoordinator = MEMBER, true
+        end
+        FakeClock(b, 0.9)
+
+        function j.Row(eventType, data)
+            world.now = world.now + 1
+            local row = a.SF.LootLog.new(eventType, data, { profile = a:Profile(), skipPermission = true })
+            a:Profile():AddLootLog(row, { skipPermission = true, skipBroadcast = true })
+            return Wire(row:ToTable())
+        end
+        function j.PointRow()
+            local data = a.SF.LootLog.GetEventDataTemplate(a.SF.LootLogEventTypes.POINT_CHANGE)
+            data.member, data.change = MEMBERS[2], a.SF.LootLogPointChangeTypes.INCREMENT
+            data.amount = 1
+            return j.Row(a.SF.LootLogEventTypes.POINT_CHANGE, data)
+        end
+        function j.Deliver(sender, log)
+            j.delivered[#j.delivered + 1] = log._id
+            b.Sync:HandleNewLog(sender, { sessionId = "s1", profileId = a.profileId, log = log })
+        end
+
+        local handle = b.Sync.HandleNewLog
+        b.Sync.HandleNewLog = function(self, sender, payload)
+            local record = self.importing and self.importing[payload.profileId]
+            if record and record.releasing then
+                j.applied[#j.applied + 1] = payload.log._id
+            end
+            return handle(self, sender, payload)
+        end
+
+        local snapshot = Wire(a:Profile():ExportSnapshot())
+        local profile = assert(b.Sync:CreateProfileFromMeta(snapshot.meta))
+        b.Sync:ImportProfileInSlices(profile, snapshot, { allowUnknownEventType = true }, function(ok)
+            j.stored = ok
+            b.SF.lootHelperDB.profiles[a.profileId] = profile
+            b.SF:SetActiveProfileById(a.profileId)
+            b.Sync:RebuildProfile(a.profileId, "profile_snapshot_new")
+        end)
+        j.record = b.Sync.importing[a.profileId]
+        for _ = 1, 12 do j.Deliver(OWNER, j.PointRow()) end
+        j.Deliver(OWNER, j.Row(a.SF.LootLogEventTypes.ADMIN_ADDED, { member = HELPER }))
+        local frames = 0
+        while not j.stored do
+            Frame(world)
+            frames = frames + 1
+            assert(frames < 10000, "the import does not land")
+        end
+        return j
+    end
+
+    local function Releasing(j)
+        return j.member.Sync:IsProfileImporting(j.profileId)
+    end
+
+    local function Updating(j)
+        return j.member.SF.LootDerivation.IsUpdating(j.member:Profile())
+    end
+
+    local function ToggleHead(j)
+        local profile = j.member:Profile()
+        return profile:getMemberByID(MEMBERS[2]):ToggleEquipment("Head", { profile = profile })
+    end
+
+    local function Stored(j, log)
+        return j.member:Profile()._logIndex[log._id] ~= nil
+    end
+
+    local function AwardCapture(j)
+        local canonical = Capture(j.member, math.floor(j.world.now) .. "-11", MEMBER, "Delta-Garona")
+        check(j.member.Sync:HoldCapture(j.profileId, "award", canonical), "a capture during release is saved")
+        return canonical.awardKey
+    end
+
+    local function Plain(value, seen)
+        if type(value) ~= "table" then return value end
+        seen = seen or {}
+        if seen[value] then return seen[value] end
+        local out = {}
+        seen[value] = out
+        for k, v in pairs(value) do out[Plain(k, seen)] = Plain(v, seen) end
+        return out
+    end
+
+    -- Ordinary completion.
+    do
+        local j = Joining()
+        check(Releasing(j), "the held rows are released over several frames")
+        check(Updating(j), "the stored profile is updating until they are in")
+        check(not ToggleHead(j), "so a gear change waits, as for any update")
+        local mine = j.member:Profile()
+        check(mine:getMemberByID(MEMBERS[3]):IncrementPoints({ profile = mine }) ~= false,
+            "the member's own admin award is taken during release")
+        -- The helper's own award, while their grant is still queued.
+        j.member.Sync.MAX_HELD_ROWS = #j.record.rows
+        Frame(j.world)
+        check(Releasing(j) and (j.record.applied or 0) > 0, "part of the queue is applied")
+        local fromHelper = j.PointRow()
+        j.Deliver(HELPER, fromHelper)
+        check(not Stored(j, fromHelper), "a later row waits behind the held ones")
+        local key = AwardCapture(j)
+        Drain(j.world, j.member)
+        check(not Releasing(j) and not Updating(j), "the profile is ready once the queue is in")
+        check(Stored(j, fromHelper), "the new helper's row is accepted after their grant")
+        equal(table.concat(j.applied, " "), table.concat(j.delivered, " "), "rows are applied in arrival order")
+        check(j.member:Profile():GetRCAwardLogId(key) ~= nil, "the capture is recorded")
+        equal(HeldCount(j.member, j.profileId), 0, "and no longer held")
+        equal(j.member:Profile():getMemberByID(MEMBERS[3]):GetPointBalance(),
+            j.owner:Profile():getMemberByID(MEMBERS[3]):GetPointBalance() + 1,
+            "the member's own award during release is kept")
+        check(ToggleHead(j), "gear changes work again")
+        local after = j.PointRow()
+        j.Deliver(OWNER, after)
+        check(Stored(j, after), "later rows apply at once")
+        equal(#j.world.errors, 0, "no errors: " .. tostring(j.world.errors[1]))
+    end
+
+    -- The session ends while the queue is being released.
+    do
+        local j = Joining()
+        local queued = j.PointRow()
+        j.Deliver(OWNER, queued)
+        local key = AwardCapture(j)
+        j.member.Sync:_ResetSessionState("test_session_end")
+        Drain(j.world, j.member)
+        check(not Releasing(j) and not Updating(j), "the profile is not left updating")
+        check(j.member:Profile() ~= nil, "it stays stored")
+        check(not Stored(j, queued), "rows of the ended session are left to catch-up")
+        check(j.member:Profile():GetRCAwardLogId(key) ~= nil, "the saved capture is still recorded")
+        equal(#j.world.errors, 0, "no errors: " .. tostring(j.world.errors[1]))
+    end
+
+    -- A /reload while the queue is being released: only saved variables survive.
+    do
+        local j = Joining()
+        local queued = j.PointRow()
+        j.Deliver(OWNER, queued)
+        local key = AwardCapture(j)
+        check(Releasing(j), "the reload comes during release")
+
+        local world = H.NewWorld()
+        world.now = j.world.now
+        local again = world:Peer(MEMBER)
+        again.profileId = j.profileId
+        again.SF.lootHelperDB = Plain(j.member.SF.lootHelperDB)
+        again.SF:RehydrateLootHelperDB()
+        Drain(world, again)
+        check(not again.Sync:IsProfileImporting(j.profileId)
+            and not again.SF.LootDerivation.IsUpdating(again:Profile()), "the saved profile loads ready")
+        check(again:Profile()._logIndex[queued._id] == nil, "rows held in memory are left to catch-up")
+        check(again:Profile():GetRCAwardLogId(key) ~= nil, "the saved capture is recorded after the reload")
+        equal(HeldCount(again, j.profileId), 0, "once")
+        equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+    end
+
+    -- A coordinator importing: outcomes and implied grants wait for the queue.
+    do
+        local j = Joining({ coordinator = true })
+        local key = AwardCapture(j)
+        equal(j.member.Sync:IsIdentityAdminReconcileReady(j.profileId), false,
+            "implied admin grants wait while rows are queued")
+        Drain(j.world, j.member)
+        j.world:Run(2)
+        Drain(j.world, j.member)
+        check(j.member.Sync:IsIdentityAdminReconcileReady(j.profileId), "and can run afterwards")
+        check(j.member:Profile():GetRCAwardLogId(key) ~= nil, "the capture is recorded")
+        local _, outcomes = j.member:OutcomeFor(key)
+        equal(outcomes, 1, "with one automatic outcome")
+        equal(#j.world.errors, 0, "no errors: " .. tostring(j.world.errors[1]))
+    end
+end
+
 finish()

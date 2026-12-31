@@ -484,6 +484,11 @@ function Sync:HandleNewLog(sender, payload)
 
     local profileId = payload.profileId
     local logTable = payload.log
+    -- A first import applies rows in arrival order: until its queue is empty,
+    -- later rows join the back of it, whether or not the profile is stored yet.
+    if self.HoldLiveRow and self:HoldLiveRow(sender, payload) then
+        return
+    end
     local eventData = GetLogEventData(logTable)
     local memberId = eventData.member
     local profileBefore = self:FindLocalProfileById(profileId)
@@ -496,10 +501,6 @@ function Sync:HandleNewLog(sender, payload)
     -- If we don't have the profile yet, request snapshot
     local profile = self:FindLocalProfileById(profileId)
     if not profile then
-        -- A first import is under way: apply this row once it is stored.
-        if self.HoldLiveRow and self:HoldLiveRow(sender, payload) then
-            return
-        end
         if not self.state.isCoordinator then
             self:RequestProfileSnapshot("new-log")
         end
