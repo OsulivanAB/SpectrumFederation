@@ -1998,6 +1998,8 @@ do
         local profile = assert(b.Sync:CreateProfileFromMeta(snapshot.meta))
         b.Sync:ImportProfileInSlices(profile, snapshot, { allowUnknownEventType = true }, function(ok)
             j.stored = ok
+            -- The snapshot handler stores nothing from a cancelled build.
+            if not ok then return end
             b.SF.lootHelperDB.profiles[a.profileId] = profile
             b.SF:SetActiveProfileById(a.profileId)
             b.Sync:RebuildProfile(a.profileId, "profile_snapshot_new")
@@ -2207,6 +2209,7 @@ do
         Drain(j.world, j.member)
         Settled(j.world, j.member, sent, "session end")
         check(not Releasing(j) and not Updating(j), "session end: the profile is ready")
+        equal(#j.member:Rows("BIS_OUTCOME"), 0, "session end: and no BiS outcome is decided")
     end
 
     -- A /reload before the queue reaches them.
@@ -2288,6 +2291,41 @@ do
         Drain(j.world, j.member)
         equal(HeldCount(j.member, j.profileId), 0, "deletion: nothing stays saved")
         equal(Times(j.member, sent), "0 0 0", "deletion: and nothing is applied")
+    end
+
+    -- Reset All during a first import. What was queued is cleared; awards that
+    -- arrive afterwards are kept, both while the cancelled build still runs and
+    -- after it, until the profile is received again.
+    do
+        local snapshot, cleared, building, waiting, mine
+        local j = Joining({ building = function(joining)
+            snapshot = Wire(joining.owner:Profile():ExportSnapshot())
+            cleared = Sent(joining)
+            equal(HeldCount(joining.member, joining.profileId), 3, "reset: queued awards are saved")
+            joining.member.SF:ResetAllLootHelperSettings()
+            equal(HeldCount(joining.member, joining.profileId), 0, "reset: and the reset clears them")
+            building = Sent(joining)
+        end })
+        Drain(j.world, j.member)
+        check(not Releasing(j) and j.member:Profile() == nil, "reset: the cancelled build stores nothing")
+        waiting = Sent(j)
+        mine = Capture(j.member, math.floor(j.world.now) .. "-31", MEMBER, "Delta-Garona")
+        check(j.member.Sync:HoldCapture(j.profileId, "award", mine), "reset: an own capture is saved as before")
+        equal(HeldCount(j.member, j.profileId), 7, "reset: everything received afterwards is saved")
+
+        local profile = assert(j.member.Sync:CreateProfileFromMeta(snapshot.meta))
+        assert(profile:ImportSnapshot(snapshot, { allowUnknownEventType = true }))
+        j.member.SF.lootHelperDB.profiles[j.profileId] = profile
+        j.member.SF:SetActiveProfileById(j.profileId)
+        j.member.Sync:RetryHeldCaptures(j.profileId)
+        Drain(j.world, j.member)
+        equal(Times(j.member, cleared), "0 0 0", "reset: cleared work does not come back")
+        equal(Times(j.member, building), "1 1 1", "reset: awards during the cancelled build are recorded once")
+        equal(Times(j.member, waiting), "1 1 1", "reset: and awards before the next snapshot")
+        check(profile:GetRCAwardLogId(mine.awardKey) ~= nil, "reset: and the own capture")
+        equal(HeldCount(j.member, j.profileId), 0, "reset: nothing is left saved")
+        equal(#j.member.printed, 0, "reset: nothing in chat: " .. tostring(j.member.printed[1]))
+        equal(#j.world.errors, 0, "reset: no errors: " .. tostring(j.world.errors[1]))
     end
 
     -- Ordinary handling keeps the last word while the session holds: an admin
@@ -2456,13 +2494,73 @@ do
         equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
     end
 
-    -- Offline, a late recording writes its BiS outcome without the live notice.
+    local function Coordinate(member, profileId)
+        member.Sync.state.active, member.Sync.state.profileId = true, profileId
+        member.Sync.state.sessionId = member.Sync.state.sessionId or "s2"
+        member.Sync.state.coordinator, member.Sync.state.isCoordinator = "Bravo-Garona", true
+        member.Sync.state._bisRestoreBackfillHold = nil
+    end
+
+    local function Outcomes(member, captures)
+        local out = {}
+        for i = 1, #captures do
+            local _, count = member:OutcomeFor(captures[i].awardKey)
+            out[i] = count or 0
+        end
+        return table.concat(out, " ")
+    end
+
+    -- After the session has ended a late recording keeps the awards and decides
+    -- no BiS outcome. The next coordinator decides each one, once and quietly.
+    do
+        local world, owner, member, profile = Member()
+        local profileId = owner.profileId
+        local captures = Hold(member, profileId, world, 6)
+        Grant(owner, profile)
+        member.Sync:_ResetSessionState("test_session_end")
+        local printed = #member.printed
+        member.Sync:RetryHeldCaptures(profileId)
+        Drain(world, member)
+        equal(HeldCount(member, profileId), 0, "after the session: the captures are recorded")
+        equal(Recorded(member, captures, 1, 6), 6, "after the session: every one of them")
+        equal(Outcomes(member, captures), "0 0 0 0 0 0", "after the session: no BiS outcome is decided")
+        Coordinate(member, profileId)
+        member.Sync:_ScheduleAutomaticBisBackfill("test")
+        Drain(world, member)
+        equal(Outcomes(member, captures), "1 1 1 1 1 1", "the next coordinator decides each once")
+        equal(#member.printed, printed, "quietly: " .. tostring(member.printed[printed + 1]))
+        equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+    end
+
+    -- An award taken while the view is updating, in a session that ends before
+    -- the view is ready, is recorded without a BiS decision.
+    do
+        local world, owner, member, profile = Member()
+        local profileId = owner.profileId
+        Grant(owner, profile)
+        Drain(world, member)
+        Coordinate(member, profileId)
+        world.now = world.now + 1
+        local capture = Capture(member, math.floor(world.now) .. "-41", "Bravo-Garona", "Charlie-Garona")
+        member.SF.LootDerivation.BeginIntake(profile)
+        assert(profile:TryAddRCLootCouncilAward(capture))
+        member.Sync:_ResetSessionState("test_session_end")
+        member.SF.LootDerivation.EndIntake(profile)
+        Drain(world, member)
+        check(profile:GetRCAwardLogId(capture.awardKey) ~= nil, "ended while updating: the award is recorded")
+        equal(member:OutcomeFor(capture.awardKey), nil, "ended while updating: no BiS outcome is decided")
+        equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+    end
+
+    -- A coordinator recording a backlog late gets its BiS notices in the debug
+    -- log, not in chat.
     do
         local world, owner, member, profile = Member()
         local profileId = owner.profileId
         Hold(member, profileId, world, 6)
         Grant(owner, profile)
-        member.Sync:_ResetSessionState("test_session_end")
+        Drain(world, member)
+        Coordinate(member, profileId)
         local logged = Logged(member)
         local printed = #member.printed
         member.Sync:RetryHeldCaptures(profileId)

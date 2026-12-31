@@ -116,12 +116,21 @@ Totals, attendance, gear state and BiS assignments are derived from those rows.
   numbered rows not yet applied to catch-up, which compares numbered rows only.
   Received RC awards and bonus rolls (counter 0) are therefore also saved in
   `heldCaptures` until history holds them.
+- The same holds with no queue to join: while the session profile is not stored
+  (after Reset All, or before its snapshot arrives) received awards and bonus
+  rolls are saved, as this client's own captures are. Reset All or deleting the
+  profile clears what was saved until then, not what arrives afterwards.
 - While the session holds, the ordinary checks have the last word on a queued
   row, and its saved copy is done with. Otherwise the saved copy is added once
-  its sender is an admin of the profile, the same test a live row passes. Only
-  an active coordinator decides its BiS outcome, silently; old-style bonus-roll
+  its sender is an admin of the profile as this client's history then has it,
+  the same test a live row passes. A removal still to be caught up is not yet
+  seen, and a later catch-up does not take the award back. Old-style bonus-roll
   rows are normalized as on receipt. A crash, or a client that closes without
   writing SavedVariables, can still lose them.
+- An award handled during a session, or saved from one, gets an automatic BiS
+  outcome only from an active session coordinator, silently when it was saved.
+  After the session ends it is still recorded, and the next coordinator of the
+  profile decides its outcome.
 - A held capture is removed only once history holds it, or it can never be
   recorded (filtered by the profile's settings, or invalid). Without the admin
   grant or roster member it needs, it stays saved and is tried again after a data

@@ -2109,6 +2109,19 @@ function Sync:_SaveHeldRow(profileId, sender, logTable)
     return entry
 end
 
+-- Function Save a received award that has no queue to join and no stored profile:
+-- its snapshot has not arrived, or Reset All cleared it. HoldCapture does the
+-- same for this client's own captures. Applying it runs the access check.
+function Sync:_SaveUnqueuedAward(sender, payload)
+    if self:FindLocalProfileById(payload.profileId) or not IsUnnumberedAward(payload.log) then
+        return
+    end
+    local row = SF.LootLog.FromTable(payload.log, { allowUnknownEventType = true })
+    if row then
+        self:_SaveHeldRow(payload.profileId, sender, row:ToTable())
+    end
+end
+
 -- Function Add a saved row the queue never applied, as its live receipt would
 -- have: the sender must be an admin of the profile, and only the coordinator
 -- decides a BiS outcome. Nothing is sent or said in chat.
@@ -2132,8 +2145,7 @@ function Sync:_ApplyHeldRow(profile, entry)
         profile:MarkLateCapture(awardKey)
         -- A legacy bonus-roll row is normalized by every client.
         if row:GetEventData().responseId == "BONUS_ROLL"
-            or (profile:IsActiveSessionCoordinator()
-                and not profile:_DeferAutomaticBisWhileRepairsOpen("held row"))
+            or not profile:_DeferAutomaticBisWhileRepairsOpen("held row")
         then
             profile:_MaybeWriteAutomaticBisOutcome(row)
         end
@@ -2145,13 +2157,20 @@ end
 -- after it is stored until the rows held before this one have been applied, so
 -- rows are applied in arrival order. Only a valid row from a sender who can be
 -- accepted is kept, and only the row. Before the profile is stored, anything not
--- kept is left to the ordinary catch-up. Awards and bonus rolls are also saved.
+-- kept is left to the ordinary catch-up. Awards and bonus rolls are also saved,
+-- with or without a queue: catch-up never asks for them again.
 -- @return boolean true when the message needs no further handling
 function Sync:HoldLiveRow(sender, payload)
     local record = self.importing and self.importing[payload.profileId]
     -- While a held row is being applied it must reach the stored profile.
     if not record or record.releasing then
+        self:_SaveUnqueuedAward(sender, payload)
         return false
+    end
+    -- A reset cancelled this build. What arrives now is new, not what was cleared.
+    if record.discarded then
+        self:_SaveUnqueuedAward(sender, payload)
+        return true
     end
     local stored = self:FindLocalProfileById(payload.profileId) ~= nil
     -- Once stored, ordinary handling judges what the queue would not keep.
@@ -2163,7 +2182,7 @@ function Sync:HoldLiveRow(sender, payload)
     -- Only rows still waiting count against the limit. An award past it is
     -- still saved, and applied after the queue.
     local full = #record.rows - (record.applied or 0) >= self.MAX_HELD_ROWS
-    if record.discarded or (full and not IsUnnumberedAward(payload.log)) then
+    if full and not IsUnnumberedAward(payload.log) then
         return true
     end
     local types = SF.LootLogEventTypes or {}

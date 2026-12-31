@@ -2789,11 +2789,28 @@ function LootProfile:IsActiveSessionCoordinator()
 	return SF.LootHelperSync.state.isCoordinator == true
 end
 
-function LootProfile:MayWriteAutomaticBisOutcome()
-	if not self:SessionControlsAutomaticBis() then
-		return true
+-- Awards handled during a session, or saved from one (profileId -> awardKey).
+-- Memory only: every path that could decide one later sets it again.
+local sessionAwards = {}
+
+function LootProfile:_MarkSessionAward(awardKey)
+	if type(awardKey) ~= "string" then
+		return
 	end
-	return self:IsActiveSessionCoordinator()
+	local keys = sessionAwards[self._profileId] or {}
+	sessionAwards[self._profileId] = keys
+	keys[awardKey] = true
+end
+
+-- During a session only its coordinator decides. With no session the recording
+-- admin does, but never for an award that came from a session: deferred or
+-- queued work keeps the award and leaves the outcome to the next coordinator.
+function LootProfile:MayWriteAutomaticBisOutcome(awardKey)
+	if self:SessionControlsAutomaticBis() then
+		return self:IsActiveSessionCoordinator()
+	end
+	local keys = sessionAwards[self._profileId]
+	return not (keys and keys[awardKey])
 end
 
 function LootProfile:_CanonicalFromRCAwardLog(rcLog)
@@ -3164,6 +3181,7 @@ function LootProfile:MarkLateCapture(awardKey)
     if type(awardKey) ~= "string" or awardKey == "" or not self._profileId then
         return
     end
+    self:_MarkSessionAward(awardKey)
     local keys = lateCaptures[self._profileId]
     if not keys then
         keys = { notices = 0, mark = 1 }
@@ -3547,7 +3565,11 @@ function LootProfile:_MaybeWriteAutomaticBisOutcome(rcLog, opts)
     if type(rcData) == "table" and rcData.responseId == "BONUS_ROLL" then
         return self:NormalizeLegacyBonusRollRC(rcLog)
     end
-    if not self:MayWriteAutomaticBisOutcome() then
+    local awardKey = type(rcData) == "table" and rcData.awardKey or nil
+    if self:SessionControlsAutomaticBis() then
+        self:_MarkSessionAward(awardKey)
+    end
+    if not self:MayWriteAutomaticBisOutcome(awardKey) then
         return false, "not_coordinator"
     end
     local canonical = self:_CanonicalFromRCAwardLog(rcLog)
@@ -4150,7 +4172,7 @@ function LootProfile:ApplyRCAutoBisOutcome(rcLog, canonical, opts)
     if not CurrentUserHasEffectiveLocalAdmin(self) then
         return false, "not_admin"
     end
-    if not self:MayWriteAutomaticBisOutcome() then
+    if not self:MayWriteAutomaticBisOutcome(canonical.awardKey) then
         return false, "not_coordinator"
     end
     local Bis = SF.LootHelperBis
