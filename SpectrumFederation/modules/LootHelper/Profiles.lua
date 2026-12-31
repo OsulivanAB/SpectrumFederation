@@ -3153,6 +3153,13 @@ local function WarnLiveBisConflict(self, awardKey, message)
     if type(awardKey) ~= "string" or awardKey == "" then
         return
     end
+    -- A held capture recorded late is a retry, not a live award.
+    if self._replayingCapture then
+        if SF.Debug then
+            SF.Debug:Info("LootProfile", "Late capture %s: %s", awardKey, message)
+        end
+        return
+    end
     self._warnedBisKeys = self._warnedBisKeys or {}
     if self._warnedBisKeys[awardKey] then
         return
@@ -5025,7 +5032,8 @@ function LootProfile:AddLootLog(lootLog, opts)
                         expectedOffline and " (expected offline; no chat warning)" or ""
                     )
                 end
-                if not expectedOffline then
+                -- A held capture recorded late reaches peers by catch-up.
+                if not expectedOffline and not self._replayingCapture then
                     unsyncedChangeNoted[profileId] = unsyncedChangeNoted[profileId] or false
                     if not unsyncedChangeNoted[profileId] and SF.PrintWarning then
                         unsyncedChangeNoted[profileId] = true

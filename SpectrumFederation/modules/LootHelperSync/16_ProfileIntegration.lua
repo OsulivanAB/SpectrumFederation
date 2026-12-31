@@ -2133,7 +2133,8 @@ end
 -- still importing, or the live session's profile is not stored, as after Reset
 -- All until it is received again. A cancelled build does not change this; a
 -- reset or deletion clears only what was saved by then.
--- Saved, and never dropped for room: only this client may have seen it.
+-- Saved, and never dropped for room or age: only this client may have seen it.
+-- Unrecorded captures therefore add up; only the work on them is bounded.
 -- @param kind string "award" or "bonus"
 function Sync:HoldCapture(profileId, kind, canonical)
     if not SF.lootHelperDB then
@@ -2153,7 +2154,35 @@ function Sync:HoldCapture(profileId, kind, canonical)
         end
     end
     held[#held + 1] = { kind = kind, canonical = canonical }
+    self:_NoteCaptureBacklog(profileId)
     return true
+end
+
+Sync.CAPTURE_BACKLOG_MARK = 100
+Sync.CAPTURE_RETRY_BATCH = 25
+
+-- Function Debug log only: one line each time the captures saved for a profile
+-- reach the next mark (100, 200, 400, ...).
+function Sync:_NoteCaptureBacklog(profileId)
+    local held = SF.lootHelperDB and SF.lootHelperDB.heldCaptures and SF.lootHelperDB.heldCaptures[profileId]
+    local count = held and #held or 0
+    self._captureMarks = self._captureMarks or {}
+    if count == 0 then
+        self._captureMarks[profileId] = nil
+        return
+    end
+    local mark = self._captureMarks[profileId] or self.CAPTURE_BACKLOG_MARK
+    if count < mark then
+        return
+    end
+    while mark <= count do
+        mark = mark * 2
+    end
+    self._captureMarks[profileId] = mark
+    if SF.Debug then
+        SF.Debug:Warn("SYNC", "%d unrecorded captures are saved for profile %s. They are kept until recorded.",
+            count, tostring(profileId))
+    end
 end
 
 -- Function Try one held capture on the profile it was seen for, through the
@@ -2171,7 +2200,14 @@ function Sync:ReplayHeldCapture(profileId, index)
     end
     local awardKey = entry.canonical.awardKey
     local write = entry.kind == "bonus" and profile.TryAddBonusRoll or profile.TryAddRCLootCouncilAward
-    local ok, err = write(profile, entry.canonical)
+    -- A late recording is a retry: what it would tell the player goes to the
+    -- debug log. The write never yields, so the mark cannot leak to other code.
+    profile._replayingCapture = true
+    local ran, ok, err = pcall(write, profile, entry.canonical)
+    profile._replayingCapture = nil
+    if not ran then
+        error(ok, 0)
+    end
     local stored = ok
         or (profile._logIndex and awardKey and profile._logIndex[awardKey])
         or (profile.GetRCAwardLogId and profile:GetRCAwardLogId(awardKey))
@@ -2182,13 +2218,13 @@ function Sync:ReplayHeldCapture(profileId, index)
         end
         return true
     end
-    if SF.Debug then
-        SF.Debug:Verbose("SYNC", "Held %s %s waits (%s)", tostring(entry.kind), tostring(awardKey), tostring(err))
-    end
+    self._captureWaitReason = tostring(err)
     return false
 end
 
--- Function Try the captures still waiting for a profile, a few per frame.
+-- Function Try the captures still waiting for a profile, a few per frame. Each
+-- job turn takes one batch and rejoins the back of the queue, so a large backlog
+-- does not hold up a recalculation or a merge.
 function Sync:RetryHeldCaptures(profileId)
     local db = SF.lootHelperDB
     if not (db and db.heldCaptures and db.heldCaptures[profileId])
@@ -2204,38 +2240,69 @@ function Sync:RetryHeldCaptures(profileId)
         return
     end
     self._captureRunning[profileId] = true
-    local recorded = false
-    local function run()
-        while self._captureAgain[profileId] do
-            self._captureAgain[profileId] = nil
-            local index = 1
-            while true do
-                local removed = Jobs.Atomic(self.ReplayHeldCapture, self, profileId, index)
-                if removed == nil then break end
+    local recorded, index = false, nil
+    -- @return boolean true once every capture has been tried
+    local function turn()
+        local handled = 0
+        while handled < self.CAPTURE_RETRY_BATCH do
+            if not index then
+                if not self._captureAgain[profileId] then
+                    return true
+                end
+                self._captureAgain[profileId] = nil
+                index = 1
+            end
+            local removed = Jobs.Atomic(self.ReplayHeldCapture, self, profileId, index)
+            if removed == nil then
+                index = nil
+            else
                 if removed then
                     recorded = true
                 else
                     index = index + 1
                 end
+                handled = handled + 1
                 Jobs.Step()
             end
         end
+        return false
     end
     local function finish()
         self._captureRunning[profileId] = nil
+        self:_NoteCaptureBacklog(profileId)
+        -- Said once per change in how many wait, not once per retry.
+        local held = db.heldCaptures and db.heldCaptures[profileId]
+        local count = held and #held or 0
+        self._captureWaiting = self._captureWaiting or {}
+        if count > 0 and self._captureWaiting[profileId] ~= count and SF.Debug then
+            SF.Debug:Verbose("SYNC", "%d held captures wait for profile %s (%s)",
+                count, tostring(profileId), tostring(self._captureWaitReason))
+        end
+        self._captureWaiting[profileId] = count
         -- Writes made inside a job do not notify on their own.
         if recorded and SF.LootHelperEvents and SF.LootHelperEvents.NotifyDataChanged then
             SF.LootHelperEvents:NotifyDataChanged("SYNC:CAPTURES", { profileId = profileId })
         end
     end
-    if Jobs.CanSlice() then
-        Jobs.Post("captures:" .. profileId, run, finish, function()
+    if not Jobs.CanSlice() then
+        Jobs.CallOut(function()
+            repeat until turn()
+        end)
+        finish()
+        return
+    end
+    local function post()
+        Jobs.Post("captures:" .. profileId, turn, function(done)
+            if done then
+                finish()
+            else
+                post()
+            end
+        end, function()
             self._captureRunning[profileId] = nil
         end)
-    else
-        Jobs.CallOut(run)
-        finish()
     end
+    post()
 end
 
 -- Function Retry waiting captures on the next frame, after a data change or at

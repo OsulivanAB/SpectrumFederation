@@ -227,6 +227,8 @@ end
 -- A copy that replay can write to freely. Rows are shared: they are never
 -- edited, only inserted or swapped whole.
 local function Shadow(profile, rows)
+    -- Shared, not copied: a run that is superseded has already said what it said.
+    profile._warnedUnrosteredRestore = profile._warnedUnrosteredRestore or {}
     local adminUsers = CopyArray(profile._adminUsers)
     local legacy = type(profile._legacyCanonicalAdmins) == "table"
         and CopyArray(profile._legacyCanonicalAdmins) or nil

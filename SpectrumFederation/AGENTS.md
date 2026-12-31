@@ -335,12 +335,16 @@ When you need a new toggle/option:
 
 ## User-visible messaging
 
-User-facing chat output is opt-in.
-**New user-visible chat output is prohibited by default** unless explicitly
-authorized by the owner or requested by an approved issue.
-Do not add new output to normal WoW chat unless:
-1. The task/issue explicitly asks for that message or behavior to be shown in chat; or
-2. The user has explicitly approved adding it.
+**Addon-wide owner rule** (this wording governs where another file is looser):
+
+> Never output to player-visible WoW chat unless the feature explicitly requires
+> it and the product owner has approved that chat behavior. Internal warnings,
+> errors, retries, status, and diagnostic output must go exclusively to debug
+> logs, never to the player's chat window or public/group/guild/whisper
+> messages. Keep diagnostics concise and avoid repeated spam. Preserve
+> explicitly requested user-facing chat features and the invisible addon
+> protocol transport; no new chat behavior without explicit direction.
+
 Do not infer permission because a message seems useful, actionable, important, or error-related.
 If an implementation would benefit from new chat output but the request does not authorize it, ask the user before adding it. If interactive clarification is not possible, do not add the chat output; note the proposed message for the user instead.
 If the information is useful for diagnostics, troubleshooting, or development, use `SF.Debug` rather than normal chat. If it has no diagnostic value, it does not need replacement output at all.

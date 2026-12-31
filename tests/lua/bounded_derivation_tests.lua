@@ -2131,7 +2131,202 @@ do
         check(j.member:Profile():GetRCAwardLogId(key) ~= nil, "the capture is recorded")
         local _, outcomes = j.member:OutcomeFor(key)
         equal(outcomes, 1, "with one automatic outcome")
+        equal(#j.member.printed, 0, "and nothing in chat: " .. tostring(j.member.printed[1]))
         equal(#j.world.errors, 0, "no errors: " .. tostring(j.world.errors[1]))
+    end
+end
+
+-- 12. Saved captures stay until recorded, and late recording stays quiet --------
+
+do
+    local function Plain(value, seen)
+        if type(value) ~= "table" then return value end
+        seen = seen or {}
+        if seen[value] then return seen[value] end
+        local out = {}
+        seen[value] = out
+        for k, v in pairs(value) do out[Plain(k, seen)] = Plain(v, seen) end
+        return out
+    end
+
+    local function Logged(peer)
+        local lines = {}
+        for _, level in ipairs({ "Verbose", "Info", "Warn" }) do
+            peer.SF.Debug[level] = function(_, _, message, ...)
+                lines[#lines + 1] = level .. " " .. string.format(message, ...)
+            end
+        end
+        return function(pattern)
+            local n = 0
+            for _, line in ipairs(lines) do
+                if line:find(pattern) then n = n + 1 end
+            end
+            return n
+        end
+    end
+
+    local function Hold(peer, profileId, world, count)
+        local captures = {}
+        peer.Sync.importing = { [profileId] = { rows = {} } }
+        for i = 1, count do
+            world.now = world.now + 1
+            captures[i] = Capture(peer, math.floor(world.now) .. "-" .. i, "Bravo-Garona", "Charlie-Garona")
+            assert(peer.Sync:HoldCapture(profileId, "award", captures[i]))
+        end
+        peer.Sync.importing = nil
+        return captures
+    end
+
+    local function Grant(owner, profile)
+        local grant = owner.SF.LootLog.new(owner.SF.LootLogEventTypes.ADMIN_ADDED, { member = "Bravo-Garona" },
+            { profile = owner:Profile(), skipPermission = true })
+        owner:Profile():AddLootLog(grant, { skipPermission = true, skipBroadcast = true })
+        profile:MergeLogTables({ Wire(grant:ToTable()) }, { allowUnknownEventType = true })
+    end
+
+    local function Recorded(peer, captures, from, to)
+        local n = 0
+        for i = from, to do
+            if peer:Profile():GetRCAwardLogId(captures[i].awardKey) then n = n + 1 end
+        end
+        return n
+    end
+
+    -- A client that may not record keeps everything nobody else recorded.
+    do
+        local world, owner, member, profile = Member()
+        local profileId = owner.profileId
+        local logged = Logged(member)
+        local printed = #member.printed
+        local captures = Hold(member, profileId, world, 230)
+        equal(logged("unrecorded captures are saved"), 2, "backlog growth is logged at 100 and 200")
+        for _ = 1, 3 do
+            member.Sync:RetryHeldCaptures(profileId)
+            Drain(world, member)
+        end
+        equal(HeldCount(member, profileId), 230, "nothing is dropped")
+        equal(logged("held captures wait"), 1, "waiting is said once, not once per retry")
+        equal(logged("unrecorded captures are saved"), 2, "and growth not again")
+
+        -- Another admin records some of them, and those rows arrive.
+        local rows = {}
+        for i = 1, 30 do
+            assert(owner:Profile():TryAddRCLootCouncilAward(captures[i]))
+            local stored = owner:Profile()._logById[owner:Profile():GetRCAwardLogId(captures[i].awardKey)]
+            rows[i] = Wire(stored:ToTable())
+        end
+        profile:MergeLogTables(rows, { allowUnknownEventType = true })
+        member.Sync:RetryHeldCaptures(profileId)
+        Drain(world, member)
+        equal(HeldCount(member, profileId), 200, "entries history already holds are cleared")
+        equal(Recorded(member, captures, 31, 230), 0, "the rest are still unrecorded")
+
+        local later = H.NewWorld()
+        later.now = world.now
+        local again = later:Peer("Bravo-Garona")
+        again.profileId = profileId
+        again.SF.lootHelperDB = Plain(member.SF.lootHelperDB)
+        again.SF:RehydrateLootHelperDB()
+        Drain(later, again)
+        equal(HeldCount(again, profileId), 200, "they survive a reload")
+
+        Grant(owner, again:Profile())
+        again.Sync:RetryHeldCaptures(profileId)
+        Drain(later, again)
+        equal(HeldCount(again, profileId), 0, "and are recorded once permitted")
+        equal(Recorded(again, captures, 1, 230), 230, "every one of them")
+        equal(#member.printed, printed, "nothing was said in chat")
+        equal(#again.printed, 0, "before or after the reload: " .. tostring(again.printed[1]))
+        equal(#world.errors + #later.errors, 0, "no errors: " .. tostring(world.errors[1] or later.errors[1]))
+    end
+
+    -- A large backlog is recorded in batches, with other work let in between, and
+    -- says nothing even when the session has moved on.
+    do
+        local world, owner, member, profile = Member()
+        local profileId = owner.profileId
+        local captures = Hold(member, profileId, world, 120)
+        Grant(owner, profile)
+        member.Sync.state.active, member.Sync.state.profileId = true, "p_other"
+        local logged = Logged(member)
+        local printed = #member.printed
+        local waiting
+        FakeClock(member, 0.9)
+        member.Sync:RetryHeldCaptures(profileId)
+        member.SF.LootJobs.Post("probe", function() waiting = HeldCount(member, profileId) end)
+        Drain(world, member)
+        check(waiting and waiting > 0 and waiting < 120, "other work runs before the backlog is finished: "
+            .. tostring(waiting))
+        equal(HeldCount(member, profileId), 0, "the whole backlog is recorded")
+        equal(Recorded(member, captures, 1, 120), 120, "every one of them")
+        local keys, rows = {}, 0
+        for i = 1, #captures do keys[captures[i].awardKey] = true end
+        rows = #member:Rows("RC_LOOT_COUNCIL", function(data) return keys[data.awardKey] end)
+        equal(rows, 120, "once")
+        check(logged("Local change was not broadcast") > 0, "the failed broadcasts are in the debug log")
+        equal(#member.printed, printed, "and nothing in chat: " .. tostring(member.printed[printed + 1]))
+        NoClock(member)
+        equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+    end
+
+    -- Offline, a late recording writes its BiS outcome without the live notice.
+    do
+        local world, owner, member, profile = Member()
+        local profileId = owner.profileId
+        Hold(member, profileId, world, 6)
+        Grant(owner, profile)
+        member.Sync:_ResetSessionState("test_session_end")
+        local logged = Logged(member)
+        local printed = #member.printed
+        member.Sync:RetryHeldCaptures(profileId)
+        Drain(world, member)
+        equal(HeldCount(member, profileId), 0, "the captures are recorded")
+        check(logged("^Info Late capture") > 0, "the notice a live award raises is in the debug log")
+        equal(#member.printed, printed, "not in chat: " .. tostring(member.printed[printed + 1]))
+        equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+    end
+
+    -- The documented roster-restore notice is said once, also when the
+    -- recalculation that said it is restarted before it publishes.
+    do
+        local world, owner = NewPeer()
+        local profile = owner:Profile()
+        local function Historical(name)
+            local row = owner.SF.LootLog.new(owner.SF.LootLogEventTypes.POINT_CHANGE,
+                { member = MEMBERS[2], change = owner.SF.LootLogPointChangeTypes.INCREMENT, amount = 1 },
+                { profile = profile, author = OWNER, skipPermission = true })
+            local out = Wire(row:ToTable())
+            out._data.member = name
+            out._fingerprint = owner.SF.LootLog.ComputeFingerprintFromTable(out)
+            return out
+        end
+        local function Notices()
+            local n = 0
+            for _, line in ipairs(owner.printed) do
+                if line:find("from historical logs", 1, true) then n = n + 1 end
+            end
+            return n
+        end
+        local rows = {}
+        for i = 1, 60 do
+            world.now = world.now + 1
+            rows[i] = Historical(MEMBERS[2])
+        end
+        rows[#rows + 1] = Historical("Zed-Garona")
+        FakeClock(owner, 0.9)
+        profile:MergeLogTables(rows)
+        local frames = 0
+        while Notices() == 0 and not owner.SF.LootJobs.IsIdle() do
+            Frame(world)
+            frames = frames + 1
+            assert(frames < 10000, "no notice")
+        end
+        check(owner.SF.LootDerivation.IsUpdating(profile), "the notice comes before the result is published")
+        owner.SF.LootDerivation.Supersede(profile)
+        Drain(world, owner)
+        check(profile:getMemberByID("Zed-Garona") ~= nil, "the character is restored")
+        equal(Notices(), 1, "and announced once")
+        NoClock(owner)
     end
 end
 

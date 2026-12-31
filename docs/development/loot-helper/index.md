@@ -117,8 +117,13 @@ Totals, attendance, gear state and BiS assignments are derived from those rows.
 - A held capture is removed only once history holds it, or it can never be
   recorded (filtered by the profile's settings, or invalid). Without the admin
   grant or roster member it needs, it stays saved and is tried again after a data
-  change and at login. There is no cap on held captures. A capture recorded late
-  is numbered after rows written in the meantime.
+  change and at login. A capture recorded late is numbered after rows written in
+  the meantime.
+- There is no cap or expiry on held captures. Retries are bounded work, 25 per job
+  turn, but storage is not bounded: captures that are never recordable stay. The
+  debug log says when a profile's saved captures pass 100, 200, 400 and so on.
+- Recording a held capture says nothing in chat. A BiS notice or a failed
+  broadcast goes to the debug log, and peers get the row by catch-up.
 - Saved captures belong to their profile. They are discarded when its deletion
   completes (a deferred deletion only then), not because the profile is not
   stored yet.
