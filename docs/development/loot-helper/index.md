@@ -118,6 +118,15 @@ Totals, attendance, gear state and BiS assignments are derived from those rows.
   again when applied. Held rows are capped at 2,000. Catch-up requests whatever
   is not held.
 
+Background work is only as good as what it was computed from:
+
+- A new row is applied on top of a pending result. A replaced row (an integrity
+  repair) cannot be, so a running recalculation or award scan is discarded and
+  repeated, and a pending backfill checks the awards of that row again.
+- A new row is applied to the view directly only when no stored row is already
+  waiting on it. Otherwise the view is recalculated.
+- Reset All cancels imports still being built; they are not stored.
+
 The sync summaries, the scan for undecided awards and the Loot Logs list of a
 large history are built the same way. Until its integrity windows are ready a
 client sends none, and peers treat that as no window information. A summary pass

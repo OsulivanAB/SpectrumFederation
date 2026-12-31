@@ -852,6 +852,9 @@ function SF:ResetAllLootHelperSettings()
 	end
 
 	db.heldCaptures = nil
+	if self.LootHelperSync and self.LootHelperSync.CancelProfileImports then
+		self.LootHelperSync:CancelProfileImports()
+	end
 	db.profiles = {}
 	db.activeProfileId = nil
 	db.activeProfile = nil

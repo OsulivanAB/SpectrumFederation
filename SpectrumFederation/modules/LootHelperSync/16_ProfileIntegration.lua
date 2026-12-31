@@ -2042,6 +2042,14 @@ function Sync:ImportSnapshotInSlices(profile, snapshot, opts, done, stillValid)
     end)
 end
 
+-- Function Stored data is being cleared: a profile still being built from before
+-- that is not stored when it finishes.
+function Sync:CancelProfileImports()
+    for _, record in pairs(self.importing or {}) do
+        record.discarded = true
+    end
+end
+
 -- A profile received for the first time is built away from the profile map and
 -- stored whole. Until then live rows and captures for it are held.
 function Sync:IsProfileImporting(profileId)
@@ -2356,6 +2364,11 @@ function Sync:ImportProfileInSlices(profile, snapshot, opts, done, released)
 
     Jobs.Post("import:" .. profileId, build, function(result)
         profile._detached = nil
+        if record.discarded then
+            release()
+            done(false, 0, "cancelled")
+            return
+        end
         if not result.inserted then
             release()
             done(false, 0, result.err)
@@ -2368,7 +2381,7 @@ function Sync:ImportProfileInSlices(profile, snapshot, opts, done, released)
         drain()
     end, function()
         release()
-        done(false, 0, "import failed")
+        done(false, 0, record.discarded and "cancelled" or "import failed")
     end, { background = true })
 end
 

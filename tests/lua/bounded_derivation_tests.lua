@@ -1281,4 +1281,193 @@ do
     equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
 end
 
+-- 7. Results are only as good as what they were computed from ------------------
+
+-- A stored row as an integrity repair would deliver its correction: the same id,
+-- different content.
+local function Corrected(peer, stored, change)
+    local row = Wire(stored)
+    change(row._data, row)
+    row._fingerprint = peer.SF.LootLog.ComputeFingerprintFromTable(row)
+    return row
+end
+
+local function Replace(peer, rows)
+    local _, details = peer:Profile():MergeLogTables(rows, { allowUnknownEventType = true, allowReplaceExisting = true })
+    return details.replaced
+end
+
+local function LastRow(peer)
+    return peer:Profile()._lootLogs[#peer:Profile()._lootLogs]
+end
+
+-- A correction during a recalculation is never published over.
+do
+    local world, peer, profile = Seeded()
+    world.now = world.now + 1
+    AddRow(peer, "ADMIN_ADDED", { member = MEMBERS[3] })
+    local grant = Wire(LastRow(peer):ToTable())
+    world.now = world.now + 1
+    Points(peer, MEMBERS[2], true)
+    local point = Wire(LastRow(peer):ToTable())
+    Drain(world, peer)
+    check(profile:IsAdminMemberId(MEMBERS[3]), "control: the grant applies")
+    Pause(peer)
+    equal(Replace(peer, {
+        Corrected(peer, grant, function(data) data.member = MEMBERS[4] end),
+        Corrected(peer, point, function(data) data.amount = 3 end),
+    }), 2, "both corrections replace their rows")
+    local publications = 0
+    peer.SF.LootDerivation.AddPublishListener(function()
+        publications = publications + 1
+        check(not profile:IsAdminMemberId(MEMBERS[3]) and profile:IsAdminMemberId(MEMBERS[4]),
+            "a publication agrees with the corrected admin row")
+        CheckMatchesReference(peer, "publication after a correction")
+    end)
+    Drain(world, peer)
+    check(publications > 0, "the view is published")
+    equal(peer.SF.LootDerivation.IsStale(profile), false, "and is current")
+    equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+end
+
+-- Coverage follows the stored outcome: a correction that moves an outcome to
+-- another award leaves the first to be decided, during the scan or a paused job.
+for _, phase in ipairs({ "scan", "job" }) do
+    local label = "outcome corrected during the " .. phase
+    local world, peer, profile = Coordinator()
+    local _, _, first = Award(world, peer, MEMBERS[3], 1001)
+    local _, _, second = Award(world, peer, MEMBERS[4], 1002)
+    Drain(world, peer)
+    local one = StoredRow(profile, "BIS_OUTCOME", first)
+    local two = StoredRow(profile, "BIS_OUTCOME", second)
+    local correction = Corrected(peer, one, function(data, row)
+        for key in pairs(data) do data[key] = nil end
+        for key, value in pairs(two._data) do data[key] = Wire(value) end
+        row._eventType = two._eventType
+    end)
+    StripOutcomes(world, peer, profile)
+    if phase == "scan" then
+        peer.SF.LootProfile.AUTO_BIS_SLICE_ROWS = 2
+        FakeClock(peer, 0.9)
+        profile:ReconcileMissingAutomaticBisOutcomes()
+        profile:MergeLogTables({ one }, { allowUnknownEventType = true })
+    else
+        profile:MergeLogTables({ one }, { allowUnknownEventType = true })
+        Drain(world, peer)
+        peer.Sync._AutomaticBisBackfillBlocked = function() return true end
+        profile:ReconcileMissingAutomaticBisOutcomes()
+    end
+    check(phase == "job" and profile._autoBisBackfill ~= nil or not peer.SF.LootJobs.IsIdle(),
+        label .. ": the work is pending")
+    equal(Replace(peer, { correction }), 1, label .. ": the outcome row is replaced")
+    if phase == "job" then
+        peer.Sync._AutomaticBisBackfillBlocked = nil
+        Drain(world, peer)
+        profile:_PumpAutomaticBisBackfill()
+    end
+    Drain(world, peer)
+    local _, firstCount = peer:OutcomeFor(first)
+    local _, secondCount = peer:OutcomeFor(second)
+    equal(firstCount, 1, label .. ": the award that lost its outcome is decided")
+    equal(secondCount, 1, label .. ": the award that gained one is not decided again")
+    CheckMatchesReference(peer, label)
+    equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+end
+
+-- A gear association that arrives before its origin applies when the origin does,
+-- as replay has it, also when the origin's clock is later.
+do
+    local world, peer, profile = Seeded()
+    local history = peer:History("900-1", MEMBERS[3], 30001, { response = "Greed", responseID = 2 })
+    local _, _, awardKey = peer:Award(OWNER, MEMBERS[3], history)
+    Drain(world, peer)
+    world.now = world.now + 100 -- the writer of the origin has a later clock
+    check(profile:getMemberByID(MEMBERS[3]):ToggleEquipment("Ring1", { profile = profile }), "an origin is written")
+    local origin = LastRow(peer)
+    world.now = world.now - 100
+    Drain(world, peer)
+    local ref
+    for _, award in pairs(profile:GetIdentityProjection().bis.state.awards) do
+        if award.id == awardKey or award.id == profile:GetRCAwardLogId(awardKey) then
+            ref = { kind = award.kind, id = award.id }
+        end
+    end
+    check(ref ~= nil, "the award can be associated")
+    check(profile:PlaceGearOverrideAward(MEMBERS[3], "Ring1", ref), "it is associated with the origin")
+    local association -- not the last row: its origin's clock is later
+    for _, row in ipairs(profile._lootLogs) do
+        if row:GetEventType() == "BIS_OVERRIDE" then association = row end
+    end
+    check(association ~= nil, "by an override row")
+    Drain(world, peer)
+    local expected = profile:GetIdentityBisSlots(MEMBERS[3]).Ring1.assignmentId
+    check(expected ~= nil, "control: the slot shows the associated award")
+    for i = #profile._lootLogs, 1, -1 do
+        local row = profile._lootLogs[i]
+        if row == origin or row == association then table.remove(profile._lootLogs, i) end
+    end
+    profile:RebuildLogIndex()
+    peer.SF.LootDerivation.MarkStale(profile)
+    Drain(world, peer)
+    check(profile:AddLootLog(association, { skipPermission = true, skipBroadcast = true }), "the association arrives")
+    Drain(world, peer)
+    check(profile:AddLootLog(origin, { skipPermission = true, skipBroadcast = true }), "then its origin")
+    Drain(world, peer)
+    equal(profile:GetIdentityBisSlots(MEMBERS[3]).Ring1.assignmentId, expected, "the association applies")
+    CheckMatchesReference(peer, "origin after its association")
+    equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+end
+
+-- Reset All during a first import: what was being imported is not stored.
+do
+    local world = H.NewWorld()
+    local a, b = world:Peer(OWNER), world:Peer("Bravo-Garona")
+    a:CreateProfile("Join", MEMBERS)
+    for i = 1, 300 do
+        world.now = world.now + 1
+        Points(a, MEMBERS[i % #MEMBERS + 1], true)
+    end
+    local profileId = a.profileId
+    b.profileId = profileId
+    local state = b.Sync.state
+    state.active, state.sessionId, state.profileId, state.coordinator = true, "s1", profileId, OWNER
+    FakeClock(b, 0.9)
+    local snapshot = Wire(a:Profile():ExportSnapshot())
+    state.requests = { r1 = { id = "r1", kind = "NEED_PROFILE" } }
+    b.Sync:HandleProfileSnapshot(OWNER,
+        { sessionId = "s1", requestId = "r1", profileId = profileId, snapshot = snapshot })
+    check(b.Sync:IsProfileImporting(profileId), "the import spans frames")
+    check(b.Sync:HoldCapture(profileId, "award", Capture(b, "901-1", OWNER, "Charlie-Garona")), "a capture is saved")
+    local retried = 0
+    b.Sync._RetryRequestSoon = function() retried = retried + 1 end
+    check(b.SF:ResetAllLootHelperSettings(), "everything is reset")
+    Drain(world, b)
+    check(b.SF.lootHelperDB.profiles[profileId] == nil, "the import does not restore the profile")
+    equal(b.SF.lootHelperDB.activeProfileId, nil, "or select it")
+    equal(HeldCount(b, profileId), 0, "and no capture is left")
+    check(not b.Sync:IsProfileImporting(profileId), "the import is released")
+    check(state.requests.r1 == nil and retried == 0, "its request is closed, not retried")
+    state.requests = {}
+    b.Sync:HandleProfileSnapshot(OWNER,
+        { sessionId = "s1", profileId = profileId, snapshot = Wire(a:Profile():ExportSnapshot()) })
+    Drain(world, b)
+    check(b.SF.lootHelperDB.profiles[profileId] ~= nil, "a profile received afterwards is stored")
+    equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+end
+
+-- The settings-wide reset cancels pending imports too.
+do
+    local world = H.NewWorld()
+    local peer = world:Peer(OWNER)
+    local store = assert(loadfile("SpectrumFederation/modules/Settings/Store.lua"))
+    setfenv(store, peer.env)
+    store("SpectrumFederation", peer.SF)
+    peer.SF.SettingsSchema = { DEFAULTS = { lootHelper = { profiles = { Default = {} } } } }
+    peer.SF.SettingsStore.db = { lootHelper = { profiles = {} } }
+    peer.SF.SettingsStore.charDb = {}
+    peer.Sync.importing = { p_pending = { rows = {} } }
+    check(peer.SF.SettingsStore:ResetAll(), "all settings are reset")
+    check(peer.Sync.importing.p_pending.discarded, "and a pending import is cancelled")
+end
+
 finish()

@@ -906,7 +906,43 @@ function LootProfile:_ReplaceLogById(logId, replacementLog)
     end
     self:_MarkIntegritySummaryDirty()
     self:_NoteLootLogMutation()
+    self:_InvalidateForReplacedRow(previous, replacementLog)
     return true
+end
+
+-- A replaced row makes what was computed from the old one out of date: a running
+-- derivation or award scan is discarded and repeated, and a backfill job checks
+-- the awards either row names against history again.
+function LootProfile:_InvalidateForReplacedRow(previous, replacement)
+    local Derivation = SF.LootDerivation
+    local Identity = SF.LootHelperIdentity
+    local types = SF.LootLogEventTypes or {}
+    local job, scan = self._autoBisBackfill, self._autoBisScan
+    local rows = { previous, replacement }
+    for i = 1, 2 do
+        local row = rows[i]
+        local eventType = row.GetEventType and row:GetEventType() or row._eventType
+        if Derivation and (Derivation.IsControlType(eventType)
+            or (Identity and Identity.AffectsProjection and Identity.AffectsProjection(eventType)))
+        then
+            Derivation.Supersede(self)
+        end
+        if (job or scan) and (eventType == types.BIS_OUTCOME or eventType == types.RC_LOOT_COUNCIL) then
+            if scan then
+                scan.superseded = true
+            end
+            local data = row.GetEventData and row:GetEventData() or row._data
+            local awardKey = type(data) == "table" and data.awardKey or nil
+            if job and type(awardKey) == "string" then
+                job.covered = job.covered or {}
+                job.unchecked = job.unchecked or {}
+                job.covered[awardKey] = nil
+                job.unchecked[awardKey] = true
+                job.keys[#job.keys + 1] = awardKey -- it may already have been passed
+                job._awardTailDirty = true
+            end
+        end
+    end
 end
 
 -- ========================================================================
@@ -3901,7 +3937,8 @@ end
 -- checked against history instead.
 function LootProfile:_NoteRowForAutomaticBisBackfill(log)
     local job, scan = self._autoBisBackfill, self._autoBisScan
-    if not job and not scan then
+    -- A row replaced again within the same batch no longer answers for anything.
+    if (not job and not scan) or (self._logById and self._logById[log:GetID()] ~= log) then
         return
     end
     local eventType = log.GetEventType and log:GetEventType() or log._eventType
@@ -3976,6 +4013,11 @@ function LootProfile:ReconcileMissingAutomaticBisOutcomes()
         if current and self:IsActiveSessionCoordinator()
             and Sync and Sync.state and Sync.state.sessionId == sessionId
         then
+            if pending.superseded then
+                -- A row the copy was read from was replaced: read history again.
+                self:ReconcileMissingAutomaticBisOutcomes()
+                return
+            end
             -- Outcomes that arrived during the scan outrank what its copy showed.
             for awardKey in pairs(pending.covered or {}) do
                 scan.covered[awardKey] = true
@@ -4865,7 +4907,11 @@ function LootProfile:ApplyRowToView(lootLog, inOrder)
         and (inOrder or eventType == types.RC_LOOT_COUNCIL or eventType == types.MANUAL_AWARD)
     then
         applied = Identity.FanOutItemAware and Identity.FanOutItemAware(self, lootLog) or false
-    elseif eventType == types.ARMOR_CHANGE and inOrder then
+    elseif eventType == types.ARMOR_CHANGE and inOrder
+        -- A stored row can already be waiting on this one, such as a gear
+        -- association that arrived before its origin. Replay applies both.
+        and Identity.ItemAwareFanOutSafe and Identity.ItemAwareFanOutSafe(self, lootLog)
+    then
         applied = Identity.FanOutArmor and Identity.FanOutArmor(self, lootLog) or false
     end
     -- Sums and presence counts leave the causal order of awards alone.
@@ -6344,18 +6390,25 @@ function LootProfile:MergeLogTables(logTables, opts)
                         remoteFingerprint = incomingFingerprint,
                     }
 
+                    local previous = self._logById[id]
                     if opts.allowReplaceExisting and self:_ReplaceLogById(id, log) then
                         replaced = replaced + 1
                         dirtySort = true
                         replacedRows[#replacedRows + 1] = log
-                        local replacedEventType = log.GetEventType and log:GetEventType() or log._eventType
-                        if SF.LootHelperIdentity and SF.LootHelperIdentity.AffectsProjection
-                            and SF.LootHelperIdentity.AffectsProjection(replacedEventType)
-                        then
-                            identityDirty = true
-                        end
-                        if Derivation and Derivation.IsControlType(replacedEventType) then
-                            controlDirty = true
+                        -- The row that went matters as much as the one that came:
+                        -- two writers' rows can share an id and differ in type.
+                        local both = { log, previous }
+                        for i = 1, #both do
+                            local row = both[i]
+                            local rowType = row.GetEventType and row:GetEventType() or row._eventType
+                            if SF.LootHelperIdentity and SF.LootHelperIdentity.AffectsProjection
+                                and SF.LootHelperIdentity.AffectsProjection(rowType)
+                            then
+                                identityDirty = true
+                            end
+                            if Derivation and Derivation.IsControlType(rowType) then
+                                controlDirty = true
+                            end
                         end
                     end
                 end

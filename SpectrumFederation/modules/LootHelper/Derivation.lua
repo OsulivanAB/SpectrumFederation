@@ -264,6 +264,16 @@ end
 -- Swap a computed view into the live profile. No history is read here, so the
 -- cost does not grow with it.
 local function Publish(profile, st, result)
+    if st.superseded then
+        -- Computed from rows that have since been replaced: keep the previous
+        -- view and compute again. Callbacks wait for that result.
+        st.superseded, st.marked = nil, nil
+        st.running = false
+        st.tail = nil
+        profile._derivedStale = true
+        Derivation.Request(profile)
+        return
+    end
     local shadow = result.shadow
     local tail = st.tail or {}
     st.running = false
@@ -416,7 +426,7 @@ function Derivation.Request(profile, opts)
     Jobs.Post("derive:" .. tostring(profile._profileId), function()
         st.queued = false
         st.running = true
-        st.marked = nil
+        st.marked, st.superseded = nil, nil
         st.tail = {}
         return Compute(profile)
     end, function(result)
@@ -425,6 +435,7 @@ function Derivation.Request(profile, opts)
         -- The previous view stays, still marked stale. The next change retries.
         st.running = false
         st.queued = false
+        st.superseded = nil
         st.tail = nil
     end, { urgent = active ~= nil and active == profile._profileId })
     st.inline = false
@@ -437,6 +448,19 @@ function Derivation.MarkStale(profile, opts)
     end
     profile._derivedStale = true
     Derivation.Request(profile, opts)
+end
+
+-- Function A stored row was replaced. Unlike a new row, that cannot be applied on
+-- top of a result computed from the old one.
+function Derivation.Supersede(profile)
+    local st = runtime[profile]
+    if not st then
+        return
+    end
+    st.authority = nil
+    if st.running then
+        st.superseded = true
+    end
 end
 
 -- Function Writers report each new row, so a running job can apply it afterwards.

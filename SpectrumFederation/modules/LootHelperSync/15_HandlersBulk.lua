@@ -717,6 +717,18 @@ function Sync:HandleProfileSnapshot(sender, payload)
         if snapReq then
             snapReq.processing = nil
         end
+        if not okImport and importErr == "cancelled" then
+            -- The data was cleared on purpose, so the request is not retried. A
+            -- live session asks again in its ordinary way.
+            if type(payload.requestId) == "string" and payload.requestId ~= "" then
+                self:CompleteRequest(payload.requestId)
+            end
+            if self.state.sessionId == payload.sessionId then
+                self.state._profileReqInFlight = nil
+                self.state.pendingProfileSnapshot = nil
+            end
+            return
+        end
         if not okImport then
             if SF.Debug then
                 SF.Debug:Warn("SYNC", "PROFILE_SNAPSHOT import failed: %s", tostring(importErr or "unknown"))

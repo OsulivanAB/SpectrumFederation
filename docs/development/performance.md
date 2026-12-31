@@ -390,4 +390,10 @@ after (four runs), while live awards, a path these repairs do not change,
 differed by 10 ms. The difference is not attributed to the change, and these
 runs cannot rule out a small one.
 
+The invalidation repairs after `e17a2034` were measured against it (three runs:
+4,000 rows with equal and skewed clocks, and 21,000 rows with equal clocks and
+the collector paused). No scenario outside login is consistently slower. Login
+at 21,000 rows read 238 ms against 154 ms in one set; measured alone and
+alternating, both versions gave runs near 165 ms and near 262 ms.
+
 No Retail measurements have been recorded yet.
