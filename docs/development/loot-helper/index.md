@@ -126,6 +126,7 @@ Background work is only as good as what it was computed from:
 - A new row is applied to the view directly only when no stored row is already
   waiting on it. Otherwise the view is recalculated.
 - Reset All cancels imports still being built; they are not stored.
+- RC awards and bonus rolls seen while a live session's profile is not stored (before it first arrives, or after Reset All or deletion) are saved and recorded once it is. Reset All and deletion clear only what was saved by then.
 
 The sync summaries, the scan for undecided awards and the Loot Logs list of a
 large history are built the same way. Until its integrity windows are ready a

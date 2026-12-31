@@ -1470,4 +1470,106 @@ do
     check(peer.Sync.importing.p_pending.discarded, "and a pending import is cancelled")
 end
 
+-- 8. Captures seen while the session profile is not here -----------------------
+
+-- Awards and bonus rolls after Reset All, through the RC integration: during the
+-- cancelled build, after it is released, and across a reload.
+do
+    local world = H.NewWorld()
+    local a, b = world:Peer(OWNER), world:Peer(ADMIN)
+    a:CreateProfile("Join", MEMBERS)
+    a:Profile():AddAdminMemberId(ADMIN, {})
+    for i = 1, 300 do
+        world.now = world.now + 1
+        Points(a, MEMBERS[i % #MEMBERS + 1], true)
+    end
+    local profileId = a.profileId
+    local chunk = assert(loadfile("SpectrumFederation_RCLootCouncilIntegration/Integration.lua"))
+    setfenv(chunk, b.env)
+    b.env.SpectrumFederation = b.SF
+    local ns = {}
+    chunk("SpectrumFederation_RCLootCouncilIntegration", ns)
+    local RC = ns.RCLootCouncilIntegration
+
+    local state = b.Sync.state
+    local function Join()
+        b.profileId = profileId
+        state = b.Sync.state
+        state.active, state.sessionId, state.profileId, state.coordinator = true, "s1", profileId, OWNER
+    end
+    local function Receive()
+        b.Sync:HandleProfileSnapshot(OWNER,
+            { sessionId = "s1", profileId = profileId, snapshot = Wire(a:Profile():ExportSnapshot()) })
+    end
+    local serial = 0
+    local function Roll(bonus)
+        serial = serial + 1
+        world.now = world.now + 1
+        local history = b:History(math.floor(world.now) .. "-" .. serial, "Charlie-Garona", 30000 + serial)
+        if bonus then
+            history.responseID = "BONUS_ROLL"
+            return b.SF.LootLog.BuildBonusRollCanonical(ADMIN, "Charlie-Garona", history)
+        end
+        return b.SF.LootLog.BuildRCLootCouncilCanonical(ADMIN, "Charlie-Garona", history)
+    end
+    local function Rows(awardKey)
+        local count = 0
+        local types = b.SF.LootLogEventTypes
+        for _, row in ipairs(b:Profile()._lootLogs) do
+            local kind = row:GetEventType()
+            if (kind == types.RC_LOOT_COUNCIL or kind == types.BONUS_ROLL) and row:GetEventData().awardKey == awardKey then
+                count = count + 1
+            end
+        end
+        return count
+    end
+
+    Join()
+    FakeClock(b, 0.9)
+    Receive()
+    local before = Roll()
+    equal(RC.ProcessCanonicalAward(before, "test"), "held", "a capture during the first import is held")
+    check(b.SF:ResetAllLootHelperSettings(), "everything is reset")
+    equal(HeldCount(b, profileId), 0, "including that capture")
+
+    check(b.Sync:IsProfileImporting(profileId), "the cancelled build is still running")
+    local during, duringBonus = Roll(), Roll(true)
+    equal(RC.ProcessCanonicalAward(during, "test"), "held", "an award during the cancelled build is held")
+    equal(RC.ProcessBonusRoll(duringBonus, "test"), "held", "and a bonus roll")
+    Drain(world, b)
+    check(b:Profile() == nil and not b.Sync:IsProfileImporting(profileId), "the build is released, nothing stored")
+
+    local after, afterBonus = Roll(), Roll(true)
+    equal(RC.ProcessCanonicalAward(after, "test"), "held", "an award before the profile returns is held")
+    equal(RC.ProcessBonusRoll(afterBonus, "test"), "held", "and a bonus roll")
+    equal(RC.ProcessCanonicalAward(during, "again"), "held", "a repeated delivery is taken")
+    equal(HeldCount(b, profileId), 4, "and saved once")
+
+    b:Reload()
+    equal(RC.ProcessCanonicalAward(Roll(), "test"), "no_session", "nothing is taken without a session")
+    equal(HeldCount(b, profileId), 4, "saved captures survive a reload")
+
+    Join()
+    Receive()
+    Drain(world, b)
+    check(b:Profile() ~= nil, "the profile returns")
+    equal(HeldCount(b, profileId), 0, "and the captures are recorded")
+    for _, canonical in ipairs({ during, duringBonus, after, afterBonus }) do
+        equal(Rows(canonical.awardKey), 1, "once each")
+    end
+    equal(Rows(before.awardKey), 0, "what was cleared stays cleared")
+    RC.ProcessCanonicalAward(after, "late")
+    RC.ProcessBonusRoll(afterBonus, "late")
+    equal(Rows(after.awardKey) + Rows(afterBonus.awardKey), 2, "a late repeat adds nothing")
+
+    -- Deleting the session profile: later captures wait for it the same way.
+    check(b.SF:DeleteLootHelperProfile(profileId), "the session profile is deleted")
+    local deleted = Roll()
+    equal(RC.ProcessCanonicalAward(deleted, "test"), "held", "an award after deletion is held")
+    b.Sync:_ResetSessionState("ended")
+    equal(RC.ProcessCanonicalAward(Roll(), "test"), "no_session", "and none once the session has ended")
+    equal(HeldCount(b, profileId), 1, "only the one seen during it")
+    equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+end
+
 finish()

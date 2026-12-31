@@ -2119,14 +2119,19 @@ function Sync:HoldLiveRow(sender, payload)
     return true
 end
 
--- Function Keep an RC award or bonus roll seen while its profile is importing.
+-- Function Keep an RC award or bonus roll seen while its profile cannot take it:
+-- still importing, or the live session's profile is not stored, as after Reset
+-- All until it is received again. A cancelled build does not change this; a
+-- reset or deletion clears only what was saved by then.
 -- Saved, and never dropped for room: only this client may have seen it.
 -- @param kind string "award" or "bonus"
 function Sync:HoldCapture(profileId, kind, canonical)
-    if not self:IsProfileImporting(profileId) or not SF.lootHelperDB then
+    if not SF.lootHelperDB then
         return false
     end
-    if self.importing[profileId].discarded then
+    if not self:IsProfileImporting(profileId)
+        and (self:GetSessionProfileId() ~= profileId or self:FindLocalProfileById(profileId))
+    then
         return false
     end
     SF.lootHelperDB.heldCaptures = SF.lootHelperDB.heldCaptures or {}

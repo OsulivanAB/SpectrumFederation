@@ -1356,8 +1356,10 @@ Sync.state.profileId = "missing-session-profile"
 selectProfile(selectedB)
 assertEq(Integration.GetSessionProfile(), nil, "missing local session profile does not resolve")
 assertEq(Integration.GetSettingsProfile(), nil, "Settings do not fall back to B during an unresolved session")
-assertEq(Integration.HandleHistory(AWARDER, WINNER, historyTable({ id = "1700002600-26" }), "acecomm"), "no_profile", "unresolved session profile fails safely")
+assertEq(Integration.HandleHistory(AWARDER, WINNER, historyTable({ id = "1700002600-26" }), "acecomm"), "held", "a capture waits for the unresolved session profile")
 assertEq(countRCLogs(selectedB), 0, "Case F does not write the selected profile")
+assertEq(#((SF.lootHelperDB.heldCaptures or {})["missing-session-profile"] or {}), 1,
+    "Case F saves it under the session profile")
 
 Sync.state.active = false
 assertEq(Integration.GetSettingsProfile(), selectedB, "Settings use the selected profile when no session is active")
