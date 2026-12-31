@@ -841,13 +841,27 @@ function Sync:HandleProfileSnapshot(sender, payload)
         snapReq.processing = true
     end
     if isNew then
+        -- What admitted the snapshot, checked again before it is stored.
+        local function stillAdmitted()
+            if not (self:ValidateSessionPayload(payload) and self:IsRequesterInGroup(sender)) then
+                return false
+            end
+            if snapReq and not (self.state.requests and self.state.requests[payload.requestId] == snapReq) then
+                return false
+            end
+            return not self:_RouteWasRevoked(sender)
+                and self:_ClassifyPrivilegedResponse(sender, profileId, snapReq, {
+                    coordinatorAcceptsAdmins = acceptAuthorizedAdmins and self.state.isCoordinator,
+                    expectedKinds = { NEED_PROFILE = true },
+                }) == "accept"
+        end
         self:ImportProfileInSlices(profile, payload.snapshot, importOpts, afterImport, function()
             -- Status is withheld while importing, so report it now, to the
             -- session that is current.
             if self.state.active and self.state.profileId == profileId and not self.state.isCoordinator then
                 self:SendJoinStatus()
             end
-        end)
+        end, stillAdmitted)
     else
         self:ImportSnapshotInSlices(profile, payload.snapshot, importOpts, afterImport,
             self:_SenderAuthorityCheck(profileId, sender))

@@ -4896,6 +4896,10 @@ function LootProfile:ApplyRowToView(lootLog, inOrder)
         return false
     end
     local types = SF.LootLogEventTypes or {}
+    -- In order also means that nothing already counted causally follows the row.
+    if inOrder and Identity.LandsBehindView and Identity.LandsBehindView(self, lootLog) then
+        inOrder = false
+    end
     local applied = false
     if Identity.CanFanOutBalance and Identity.CanFanOutBalance(eventType) then
         -- Balances are sums, so their place in history does not change them.

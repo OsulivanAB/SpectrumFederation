@@ -2257,7 +2257,8 @@ end
 -- @param done function done(ok, inserted, err, playerKeptSelection)
 -- @param released function|nil called once held work is applied and the profile
 --   no longer counts as importing
-function Sync:ImportProfileInSlices(profile, snapshot, opts, done, released)
+-- @param stillValid function|nil false at the end: the profile is not stored
+function Sync:ImportProfileInSlices(profile, snapshot, opts, done, released, stillValid)
     local Jobs = SF.LootJobs
     local profileId = profile._profileId
     self.importing = self.importing or {}
@@ -2372,6 +2373,12 @@ function Sync:ImportProfileInSlices(profile, snapshot, opts, done, released)
         if record.discarded then
             release()
             done(false, 0, "cancelled")
+            return
+        end
+        -- The build took frames. Saved captures stay for a later snapshot.
+        if stillValid and not stillValid() then
+            release()
+            done(false, 0, "no longer accepted")
             return
         end
         if not result.inserted then

@@ -126,6 +126,8 @@ Background work is only as good as what it was computed from:
 - A new row is applied to the view directly only when no stored row is already
   waiting on it. Otherwise the view is recalculated.
 - Reset All cancels imports still being built; they are not stored.
+- A first import is stored only if the snapshot would still be accepted when the build ends: same session, sender in the group and still a trusted route, request still pending.
+- A row is applied on top of a view only if nothing the view has counted causally follows it, and only for characters already on the roster. Otherwise the view is replayed, which decides order and membership.
 - RC awards and bonus rolls seen while a live session's profile is not stored (before it first arrives, or after Reset All or deletion) are saved and recorded once it is. Reset All and deletion clear only what was saved by then.
 
 The sync summaries, the scan for undecided awards and the Loot Logs list of a

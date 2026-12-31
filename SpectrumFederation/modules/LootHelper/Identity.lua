@@ -120,6 +120,15 @@ local function CanonicalAuthorKey(author)
     return string.lower(norm)
 end
 
+-- Per author, the highest counter counted so far or named by another row as
+-- already observed.
+local function NoteSeen(seen, author, counter)
+    local key = CanonicalAuthorKey(author)
+    if key and counter and counter > (seen[key] or 0) then
+        seen[key] = counter
+    end
+end
+
 local function SortedUnique(ids)
     local seen = {}
     local out = {}
@@ -241,7 +250,8 @@ end
 -- SameAuthor aliases share one logical counter stream, but every immutable
 -- historical row at a logical counter stays its own node. Observing frontier N
 -- (preOpAuthorMax or logical N+1) depends on all retained rows at that N.
-function Identity.OrderLogs(logs)
+-- @param seen table|nil Filled with each author's highest counted or observed counter.
+function Identity.OrderLogs(logs, seen)
     if type(logs) ~= "table" then
         Identity.lastOrderStats = { n = 0, readyPops = 0, heapOps = 0, edgeInserts = 0, edgeCalls = 0 }
         return {}
@@ -303,6 +313,14 @@ function Identity.OrderLogs(logs)
             end)
         end
         table.sort(sorted)
+    end
+    if seen then
+        for key, bucket in pairs(byAuthor) do
+            local top = bucket.sorted[#bucket.sorted]
+            if top and top > (seen[key] or 0) then
+                seen[key] = top
+            end
+        end
     end
 
     local function rowsAtCounter(bucket, counter)
@@ -421,6 +439,9 @@ function Identity.OrderLogs(logs)
                             predCounter = pCounter - 1
                         end
                         addPreds(logsAtOrBefore(pAuthor, predCounter), log)
+                        if seen then
+                            NoteSeen(seen, pAuthor, predCounter)
+                        end
                     end
                 end
             end
@@ -2065,7 +2086,8 @@ function Identity.Replay(logs, opts)
         end
     end
 
-    local ordered = Identity.OrderLogs(logs)
+    local seen, armorRank = {}, {}
+    local ordered = Identity.OrderLogs(logs, seen)
     local logRank = {}
     for i = 1, #ordered do if lane.running then lane.Step() end
         logRank[ordered[i]] = i
@@ -2246,6 +2268,7 @@ function Identity.Replay(logs, opts)
             elseif eventType == types.ARMOR_CHANGE then
                 local memberId = ensureLocal(data.member)
                 if memberId and type(data.slot) == "string" then
+                    armorRank[log] = i
                     ApplyArmorRow(log, data, memberId, partition, localArmor, localOrigin, identityArmorEvents)
                     invalidateOccupancyInputs()
                 end
@@ -2395,7 +2418,10 @@ function Identity.Replay(logs, opts)
         bisAppendRank = #ordered,
         raidPresence = raidPresence,
     }
-    armorInputs[result] = { localOrigin = localOrigin, events = identityArmorEvents }
+    armorInputs[result] = {
+        localOrigin = localOrigin, events = identityArmorEvents,
+        rank = armorRank, top = #ordered, seen = seen,
+    }
     RefreshBisDerived(result)
     return result
 end
@@ -2490,9 +2516,61 @@ function Identity.SameIdentity(logs, a, b, result)
     return false
 end
 
+-- True when something the view counted causally follows this row. Replay places
+-- such a row earlier, so it cannot be applied on top.
+local function LandsBehind(inputs, lootLog)
+    local counter = tonumber(GetLogCounter(lootLog))
+    if not counter or counter < 1 then
+        return false
+    end
+    local key = CanonicalAuthorKey(GetLogAuthor(lootLog))
+    return key ~= nil and (inputs.seen[key] or 0) >= counter
+end
+
+-- Every row added to a view is noted. One that lands behind may have reordered
+-- the gear rows already there, so their ranks are no longer used.
+local function NoteViewRow(result, lootLog)
+    local inputs = armorInputs[result]
+    if not inputs then
+        return
+    end
+    if LandsBehind(inputs, lootLog) then
+        inputs.reordered = true
+    end
+    local author, counter = GetLogAuthor(lootLog), tonumber(GetLogCounter(lootLog))
+    NoteSeen(inputs.seen, author, counter)
+    local data = GetLogData(lootLog)
+    local pre = type(data) == "table" and data.preOpAuthorMax
+    if type(pre) ~= "table" then
+        return
+    end
+    for i = 1, #pre do
+        local entry = pre[i]
+        local observed = type(entry) == "table" and tonumber(entry.counter)
+        if observed and type(entry.author) == "string" then
+            if counter == observed and Identity.SameAuthor(author, entry.author) then
+                observed = observed - 1
+            end
+            NoteSeen(inputs.seen, entry.author, observed)
+        end
+    end
+end
+
+function Identity.LandsBehindView(profile, lootLog)
+    local result = type(profile) == "table" and profile._identityProjection
+    local inputs = result and armorInputs[result]
+    return inputs ~= nil and LandsBehind(inputs, lootLog)
+end
+
+-- Only replay adds a character to the roster, by the ordinary membership rules.
+local function OnRoster(profile, memberId)
+    return not profile.getMemberByID or profile:getMemberByID(memberId) ~= nil
+end
+
 -- Count a row applied to the view. Sums do not depend on order, so only the
 -- caller knows whether an out-of-order row disturbs causal order.
 local function NoteApplied(result, lootLog)
+    NoteViewRow(result, lootLog)
     if type(result.orderedLogs) == "table" then
         result.orderedLogs[#result.orderedLogs + 1] = lootLog
         result.bisAppendRank = #result.orderedLogs
@@ -2747,6 +2825,9 @@ local function ApplyItemAware(profile, lootLog)
     elseif eventType == types.BIS_OVERRIDE then
         touchId = data and data.viewMember
     end
+    if touchId and not OnRoster(profile, NormalizeId(touchId)) then
+        return false
+    end
     EnsureProjectionMember(result, touchId)
     result.bis = result.bis or {}
     local bisState = result.bis.state
@@ -2797,6 +2878,7 @@ local function ApplyItemAware(profile, lootLog)
     })
     bisState.touched = nil
     result.bisAppendRank = rank
+    NoteViewRow(result, lootLog)
     if type(result.orderedLogs) == "table" then
         result.orderedLogs[#result.orderedLogs + 1] = lootLog
     end
@@ -2850,12 +2932,12 @@ end
 local function ApplyArmor(profile, lootLog)
     local result = profile._identityProjection
     local inputs = result and armorInputs[result]
-    if not (inputs and result.identityOf and result.localArmor and result.partition) then
+    if not (inputs and result.identityOf and result.localArmor and result.partition) or inputs.reordered then
         return false
     end
     local data = GetLogData(lootLog)
     local memberId = NormalizeId(data and data.member)
-    if not memberId or type(data.slot) ~= "string" then
+    if not memberId or type(data.slot) ~= "string" or not OnRoster(profile, memberId) then
         return false
     end
     EnsureProjectionMember(result, memberId)
@@ -2865,9 +2947,16 @@ local function ApplyArmor(profile, lootLog)
     local function occupancy()
         return ProjectIdentityOccupancy(ids, result.localArmor, inputs.localOrigin, inputs.events)
     end
+    -- Stored gear rows compare in the order replay gave them, not by
+    -- CompareLogs, which can disagree within one second.
+    inputs.top = inputs.top + 1
+    inputs.rank[lootLog] = inputs.top
+    local previousRank = causalRank
+    causalRank = inputs.rank
     local before = ExtractOccupancyOrigins(occupancy())
     ApplyArmorRow(lootLog, data, memberId, result.partition, result.localArmor, inputs.localOrigin, inputs.events)
     local occ = occupancy()
+    causalRank = previousRank
     NoteApplied(result, lootLog)
 
     local root = FindRoot(result.partition, memberId)

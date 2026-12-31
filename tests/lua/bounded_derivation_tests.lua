@@ -1572,4 +1572,159 @@ do
     equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
 end
 
+-- 9. Live gear edits keep causal order and the roster -------------------------
+
+-- Two admins and a viewer. The admin's name sorts before the owner's, so within
+-- one second CompareLogs puts the admin's later edit first.
+local function GearRaid()
+    local world = H.NewWorld()
+    local a, b, c = world:Peer(OWNER), world:Peer(ADMIN), world:Peer("Zulu-Garona")
+    a:CreateProfile("Gear", MEMBERS)
+    a:Profile():AddAdminMemberId(ADMIN, {})
+    -- Linked characters: their gear rows record what the writer had seen.
+    assert(a:Profile():LinkCharacters("Charlie-Garona", "Delta-Garona"))
+    b:ImportFrom(a)
+    c:ImportFrom(a)
+    for _, peer in ipairs({ a, b, c }) do
+        Settle(world, peer)
+    end
+    local function Toggle(peer, member, slot)
+        check(peer:Profile():getMemberByID(member):ToggleEquipment(slot, { profile = peer:Profile() }),
+            "gear edit by " .. peer.id .. " on " .. slot)
+        Settle(world, peer)
+        local rows = peer:Profile()._lootLogs
+        for i = #rows, 1, -1 do
+            local row = rows[i]
+            local data = row:GetEventData()
+            if row:GetEventType() == "ARMOR_CHANGE" and data.slot == slot and data.member == member
+                and row:GetAuthor() == peer.id
+            then
+                return row
+            end
+        end
+    end
+    local function Receive(peer, row)
+        peer:Profile():AddLootLog(peer.SF.LootLog.FromTable(Wire(row:ToTable())),
+            { skipPermission = true, skipBroadcast = true })
+        Settle(world, peer)
+    end
+    return world, a, b, c, Toggle, Receive
+end
+
+-- Same-second edits, then a later ordinary one: the earlier order holds.
+do
+    local world, a, b, c, Toggle, Receive = GearRaid()
+    local who = "Charlie-Garona"
+    for _, case in ipairs({ { slot = "Head", state = true }, { slot = "Back", state = false } }) do
+        -- Head: clear, then use. Back: use, then clear.
+        world.now = math.floor(world.now) + 1
+        if case.slot == "Head" then
+            local setup = Toggle(a, who, case.slot)
+            Receive(b, setup)
+            Receive(c, setup)
+            world.now = world.now + 1
+        end
+        local first = Toggle(a, who, case.slot)
+        Receive(b, first)
+        local second = Toggle(b, who, case.slot)
+        equal(second:GetTimestamp(), first:GetTimestamp(), "both are written in one second")
+        Receive(c, first)
+        Receive(c, second)
+        world.now = world.now + 5
+        local later = Toggle(a, who, case.slot == "Head" and "Chest" or "Belt")
+        Receive(c, later)
+        equal(c:Profile():getMemberByID(who).armor[case.slot], case.state, case.slot .. " keeps the later edit")
+        CheckMatchesReference(c, "a later edit keeps the order of same-second " .. case.slot .. " edits")
+    end
+    -- An ordinary edit still applies without a replay.
+    world.now = world.now + 5
+    local row = Toggle(a, who, "Hands")
+    local replays = c.SF.LootHelperIdentity.replayCount
+    Receive(c, row)
+    equal(c.SF.LootHelperIdentity.replayCount, replays, "an ordinary gear edit is applied directly")
+    CheckMatchesReference(c, "and matches replay")
+    equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+end
+
+-- The clear arrives before the same-second use it answered.
+do
+    local world, a, b, c, Toggle, Receive = GearRaid()
+    local who = "Charlie-Garona"
+    world.now = math.floor(world.now) + 1
+    local use = Toggle(a, who, "Neck")
+    Receive(b, use)
+    local clear = Toggle(b, who, "Neck")
+    equal(clear:GetTimestamp(), use:GetTimestamp(), "both are written in one second")
+    Receive(c, clear)
+    Receive(c, use)
+    equal(c:Profile():getMemberByID(who).armor.Neck, false, "the clear is not undone by what it answered")
+    CheckMatchesReference(c, "out of causal order arrival matches replay")
+    equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+end
+
+-- A raider added on the writer: the viewer gets the roster replay would give.
+do
+    local world, a, b, c, Toggle, Receive = GearRaid()
+    local raider, other = "Foxtrot-Garona", "Golf-Garona"
+    for _, id in ipairs({ raider, other }) do
+        assert(a:Profile():AddMember(a.SF.Member.new(id, "member", "WARRIOR")))
+    end
+    Settle(world, a)
+    world.now = world.now + 2
+    Receive(c, Toggle(a, raider, "Head"))
+    local seen = c:Profile():getMemberByID(raider)
+    check(seen ~= nil and seen.armor.Head == true, "the raider and the used slot are shown")
+    assert(a:Profile():SetMemberSpec(other, 71))
+    Settle(world, a)
+    local rows = a:Profile()._lootLogs
+    Receive(c, rows[#rows])
+    check(c:Profile():getMemberByID(other) ~= nil, "as is a raider first named by a specialization")
+    equal(#c:Profile()._members, #a:Profile()._members, "and nobody else is added")
+    CheckMatchesReference(c, "the roster view matches replay")
+    equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+end
+
+-- A first import is published only while its snapshot would still be accepted.
+for _, case in ipairs({
+    { name = "nothing changes", stored = true, change = function() end },
+    { name = "the sender is no longer the coordinator",
+        change = function(state) state.coordinator = "Delta-Garona" end },
+    { name = "the session changes", change = function(state) state.sessionId = "s2" end },
+    { name = "the session ends", change = function(state) state.active = false end },
+    { name = "the request is dropped", change = function(state) state.requests = {} end },
+}) do
+    local world = H.NewWorld()
+    local a, b = world:Peer(OWNER), world:Peer("Bravo-Garona")
+    a:CreateProfile("Join", MEMBERS)
+    for i = 1, 300 do
+        world.now = world.now + 1
+        Points(a, MEMBERS[i % #MEMBERS + 1], true)
+    end
+    local profileId = a.profileId
+    b.profileId = profileId
+    local state = b.Sync.state
+    state.active, state.sessionId, state.profileId, state.coordinator = true, "s1", profileId, OWNER
+    state.requests = { r1 = { id = "r1", kind = "NEED_PROFILE" } }
+    local retried = 0
+    b.Sync._RetryRequestSoon = function() retried = retried + 1 end
+    FakeClock(b, 0.9)
+    b.Sync:HandleProfileSnapshot(OWNER, { sessionId = "s1", requestId = "r1", profileId = profileId,
+        snapshot = Wire(a:Profile():ExportSnapshot()) })
+    check(b.Sync:IsProfileImporting(profileId), case.name .. ": the import spans frames")
+    b.Sync:HoldCapture(profileId, "award", Capture(b, "901-1", OWNER, "Charlie-Garona"))
+    local request = state.requests.r1
+    case.change(state)
+    Drain(world, b)
+    equal(b.SF.lootHelperDB.profiles[profileId] ~= nil, case.stored == true,
+        case.name .. ": published only if still admitted")
+    check(not b.Sync:IsProfileImporting(profileId), case.name .. ": the import is released")
+    if not case.stored then
+        equal(HeldCount(b, profileId), 1, case.name .. ": a saved capture waits for the profile")
+        if state.requests.r1 == request then
+            equal(retried, 1, case.name .. ": the pending request is retried")
+        end
+    end
+    equal(#world.errors, 0, case.name .. ": no errors: " .. tostring(world.errors[1]))
+end
+
 finish()
