@@ -832,6 +832,10 @@ function Sync:StartSession(profileId, opts)
     self.state._bisRestoreBackfillHold = nil
     self.state._suppressedBisOutcomes = nil
     self.state._suppressedBisByLogId = nil
+    self.state.advertisedRcConfigProfileId = nil
+    self.state._unsuppliedRepairs = nil
+    self.state.advertisedRcConfigSeq = nil
+    self.state.advertisedRcConfigEpoch = nil
     self.state.handshake = nil
     self.state.helpers = {}
 
@@ -970,6 +974,10 @@ function Sync:_ResetSessionState(reason)
     self.state._bisBackfillPendingReason = nil
     self.state._suppressedBisOutcomes = nil
     self.state._suppressedBisByLogId = nil
+    self.state.advertisedRcConfigProfileId = nil
+    self.state._unsuppliedRepairs = nil
+    self.state.advertisedRcConfigSeq = nil
+    self.state.advertisedRcConfigEpoch = nil
 
     -- Clear session metadata
     self.state.helpers = {}

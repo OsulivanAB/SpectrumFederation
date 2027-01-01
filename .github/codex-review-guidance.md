@@ -256,8 +256,9 @@ If intent is unclear, use the code, tests, documentation, ticket/issue discussio
 
 ## User-visible chat output
 
-New player-facing chat is prohibited by default unless the owner or an approved
-issue authorizes it. Canonical policy:
+Never output to player-visible WoW chat unless the feature explicitly requires
+it and the product owner has approved that chat behavior; internal warnings,
+errors, retries, status, and diagnostics go only to debug logs. Canonical policy:
 `SpectrumFederation/AGENTS.md` (**User-visible messaging**).
 
 When reviewing addon Lua that emits or moves chat output, also check:

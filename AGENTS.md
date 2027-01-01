@@ -92,7 +92,7 @@ preservation, appropriate testing, or minimal targeted edits.
 
 Addon Lua executes primarily on the game's UI thread. Work does not need to be literally infinite to freeze the client. Feedback loops and high-frequency expensive work can make the client appear frozen even if execution eventually yields.
 
-Canonical runtime guidance lives in `SpectrumFederation/AGENTS.md` and `.cursor/rules/addon-runtime.mdc`. User-facing chat output is opt-in and **prohibited by default** unless the owner or an approved issue explicitly authorizes it; read **User-visible messaging** in `SpectrumFederation/AGENTS.md`. For recurring paths (heartbeats, timers, sync, retries), also read **Anti-spam and repetition** there. New chat-output sites are also gated by `.github/scripts/check_chat_output.py` (via `lint_all.py`) against `.github/chat_output_baseline.json`.
+Canonical runtime guidance lives in `SpectrumFederation/AGENTS.md` and `.cursor/rules/addon-runtime.mdc`. **Never output to player-visible WoW chat** unless the feature explicitly requires it and the product owner has approved that chat behavior; internal diagnostics go to debug logs only. The full rule is in **User-visible messaging** in `SpectrumFederation/AGENTS.md`. For recurring paths (heartbeats, timers, sync, retries), also read **Anti-spam and repetition** there. New chat-output sites are also gated by `.github/scripts/check_chat_output.py` (via `lint_all.py`) against `.github/chat_output_baseline.json`.
 
 When asked for a code review, technical audit, pre-release review, or architecture review that involves runtime addon behavior, treat client stability as a top review dimension by default, even if the prompt does not mention crashes. Report credible failure mechanisms only: trace callers, lifecycle, bounds, and termination. Do not flag every loop, timer, `OnUpdate`, event handler, or large function as dangerous merely because it exists.
 
@@ -218,6 +218,7 @@ their focused suite without re-listing the whole repository map.
 - Mouse Tracer constants or trail engine: also run `python -m pytest tests/test_mouse_tracer.py`
 - TradeSkillMaster adapter: also run `python -m pytest tests/test_tsm_integration.py`
 - Performance probe or synthetic baseline harness: also run `python -m pytest tests/test_perf_probe.py`
+- Loot Helper derived state, background jobs, or row intake (import, catch-up, backfill scan): also run `python -m pytest tests/test_bounded_derivation.py`
 - Live Loot Helper hot paths (BiS slot map, integrity checksums, contiguity scans, deferred backfill turns, Loot Logs hidden rows): also run `python -m pytest tests/test_live_hotpaths.py`
 - Loot Helper window minimize/positioning: also run `python -m pytest tests/test_loot_helper_window.py`
 - Sync protocol NACK/warning throttling: also run `python -m pytest tests/test_sync_protocol.py`

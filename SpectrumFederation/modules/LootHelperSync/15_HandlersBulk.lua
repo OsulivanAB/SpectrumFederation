@@ -38,6 +38,8 @@ function Sync:HandleAuthLogs(sender, payload)
         end
         return
     end
+    -- An earlier answer to this request is still being merged.
+    if req.processing then return end
 
     -- Validate payload matches request metadata (for log requests)
     if req.kind == "NEED_LOGS" or req.kind == "LOG_REQ" or req.kind == "ADMIN_LOG_REQ" then
@@ -331,145 +333,171 @@ function Sync:HandleAuthLogs(sender, payload)
     if self._PartitionRepairBisOutcomes and type(logsToMerge) == "table" and #logsToMerge > 0 then
         logsToMerge = self:_PartitionRepairBisOutcomes(payload.profileId, logsToMerge)
     end
-    local changed, mergeDetails = false, { inserted = 0, replaced = 0, mismatchCount = 0 }
-    if type(logsToMerge) == "table" and #logsToMerge > 0 then
-        changed, mergeDetails = self:MergeLogs(payload.profileId, logsToMerge, {
-            allowReplaceExisting = allowReplaceExisting,
-            allowMainSwapFingerprintNormalize = true,
-        })
-    end
-    if grantChanged then
-        changed = true
-    end
-    if t0 then
-        self:_MObserve("sync.merge.auth_logs.merge_ms", debugprofilestop() - t0)
-    end
+    local mergeOpts = {
+        allowReplaceExisting = allowReplaceExisting,
+        allowMainSwapFingerprintNormalize = true,
+    }
 
-    if mergeDetails and mergeDetails.mismatchCount and mergeDetails.mismatchCount > 0 and SF.Debug then
-        SF.Debug:Warn("SYNC", "AUTH_LOGS merge saw %d fingerprint mismatches for request %s (allowReplace=%s)",
-            mergeDetails.mismatchCount, tostring(payload.requestId), tostring(allowReplaceExisting))
-    end
-
-    if changed or (mergeDetails and (mergeDetails.replaced or 0) > 0) then
-        -- Metrics: measure rebuild duration
-        local t1 = debugprofilestop and debugprofilestop() or nil
-        self:RebuildProfile(payload.profileId, "auth_logs")
-        if t1 then
-            self:_MObserve("sync.merge.auth_logs.rebuild_ms", debugprofilestop() - t1)
+    -- Everything after the merge. A large batch merges over several frames.
+    local function afterMerge(changed, mergeDetails)
+        if grantChanged then
+            changed = true
+        end
+        if t0 then
+            self:_MObserve("sync.merge.auth_logs.merge_ms", debugprofilestop() - t0)
         end
 
-        if self.state.isCoordinator
-            and payload.profileId == self.state.profileId
-            and req.meta
-            and req.meta.integrityRepair == true
-        then
-            self.state.authorWindowSummary = self:ComputeAuthorWindowSummary(payload.profileId)
-            self:BroadcastSessionHeartbeat()
+        if mergeDetails and mergeDetails.mismatchCount and mergeDetails.mismatchCount > 0 and SF.Debug then
+            SF.Debug:Warn("SYNC", "AUTH_LOGS merge saw %d fingerprint mismatches for request %s (allowReplace=%s)",
+                mergeDetails.mismatchCount, tostring(payload.requestId), tostring(allowReplaceExisting))
         end
-    end
 
-    -- Range satisfaction check: only complete request if requested range is satisfied
-    local requestSatisfied = false
-    if req.kind == "NEED_LOGS" or req.kind == "LOG_REQ" or req.kind == "ADMIN_LOG_REQ" then
-        if req.meta and req.meta.author and req.meta.toCounter then
-            local exactRepair = self:_IsExactAuthorRepair(req.meta)
-            if exactRepair then
-                -- A proof-bearing AUTH_LOGS payload can establish that the
-                -- advertiser's filled set is present locally even when the
-                -- receiver also retains extra valid rows in the same window.
-                if self._ProveAdvertisedWindowsFromAuthLogs then
-                    self:_ProveAdvertisedWindowsFromAuthLogs(payload.profileId, req.meta, payload.logs)
-                end
-                -- Empty AUTH_LOGS, SameAuthor siblings, later-window rows,
-                -- and incomplete integrity subsets must not complete
-                -- exact-author repairs. Coordinator fallback has to keep
-                -- running until the requested window is actually filled.
-                -- Members late-bind coordinator-advertised windows onto
-                -- in-flight exact requests that were queued without proof.
-                self:_BindSessionWindowEvidence({ req.meta })
-                requestSatisfied = self:_ExactAuthorRangeSatisfied(
-                    payload.profileId,
-                    req.meta.author,
-                    req.meta.fromCounter or 1,
-                    req.meta.toCounter,
-                    {
-                        integrityRepair = req.meta.integrityRepair == true,
-                        expectedCount = req.meta.expectedCount,
-                        expectedChecksum = req.meta.expectedChecksum,
-                        expectedMaxCounter = req.meta.expectedMaxCounter,
-                        expectedFromCounter = req.meta.expectedFromCounter,
-                        expectedToCounter = req.meta.expectedToCounter,
-                        expectedWindows = req.meta.expectedWindows,
-                    }
-                )
-                if requestSatisfied then
-                    if SF.Debug then
-                        SF.Debug:Info("SYNC", "Request %s satisfied: exact author=%s range=%d-%d present",
-                            tostring(payload.requestId), tostring(req.meta.author),
-                            tonumber(req.meta.fromCounter) or 1, tonumber(req.meta.toCounter) or 0)
+        if changed or (mergeDetails and (mergeDetails.replaced or 0) > 0) then
+            -- Metrics: measure rebuild duration
+            local t1 = debugprofilestop and debugprofilestop() or nil
+            self:RebuildProfile(payload.profileId, "auth_logs")
+            if t1 then
+                self:_MObserve("sync.merge.auth_logs.rebuild_ms", debugprofilestop() - t1)
+            end
+
+            if self.state.isCoordinator
+                and payload.profileId == self.state.profileId
+                and req.meta
+                and req.meta.integrityRepair == true
+            then
+                self.state.authorWindowSummary = self:ComputeAuthorWindowSummary(payload.profileId)
+                self:BroadcastSessionHeartbeat()
+            end
+        end
+
+        -- Range satisfaction check: only complete request if requested range is satisfied
+        local requestSatisfied = false
+        if req.kind == "NEED_LOGS" or req.kind == "LOG_REQ" or req.kind == "ADMIN_LOG_REQ" then
+            if req.meta and req.meta.author and req.meta.toCounter then
+                local exactRepair = self:_IsExactAuthorRepair(req.meta)
+                if exactRepair then
+                    -- A proof-bearing AUTH_LOGS payload can establish that the
+                    -- advertiser's filled set is present locally even when the
+                    -- receiver also retains extra valid rows in the same window.
+                    if self._ProveAdvertisedWindowsFromAuthLogs then
+                        self:_ProveAdvertisedWindowsFromAuthLogs(payload.profileId, req.meta, payload.logs)
+                    end
+                    -- Empty AUTH_LOGS, SameAuthor siblings, later-window rows,
+                    -- and incomplete integrity subsets must not complete
+                    -- exact-author repairs. Coordinator fallback has to keep
+                    -- running until the requested window is actually filled.
+                    -- Members late-bind coordinator-advertised windows onto
+                    -- in-flight exact requests that were queued without proof.
+                    self:_BindSessionWindowEvidence({ req.meta })
+                    requestSatisfied = self:_ExactAuthorRangeSatisfied(
+                        payload.profileId,
+                        req.meta.author,
+                        req.meta.fromCounter or 1,
+                        req.meta.toCounter,
+                        {
+                            integrityRepair = req.meta.integrityRepair == true,
+                            expectedCount = req.meta.expectedCount,
+                            expectedChecksum = req.meta.expectedChecksum,
+                            expectedMaxCounter = req.meta.expectedMaxCounter,
+                            expectedFromCounter = req.meta.expectedFromCounter,
+                            expectedToCounter = req.meta.expectedToCounter,
+                            expectedWindows = req.meta.expectedWindows,
+                        }
+                    )
+                    if requestSatisfied then
+                        if SF.Debug then
+                            SF.Debug:Info("SYNC", "Request %s satisfied: exact author=%s range=%d-%d present",
+                                tostring(payload.requestId), tostring(req.meta.author),
+                                tonumber(req.meta.fromCounter) or 1, tonumber(req.meta.toCounter) or 0)
+                        end
+                    else
+                        if SF.Debug then
+                            SF.Debug:Info("SYNC", "Request %s exact-author incomplete: author=%s range=%d-%d still missing locally",
+                                tostring(payload.requestId), tostring(req.meta.author),
+                                tonumber(req.meta.fromCounter) or 1, tonumber(req.meta.toCounter) or 0)
+                        end
+                        self:_RetryRequestSoon(req)
+                        return
                     end
                 else
-                    if SF.Debug then
-                        SF.Debug:Info("SYNC", "Request %s exact-author incomplete: author=%s range=%d-%d still missing locally",
-                            tostring(payload.requestId), tostring(req.meta.author),
-                            tonumber(req.meta.fromCounter) or 1, tonumber(req.meta.toCounter) or 0)
+                    local contig = self:_ComputeContigCounter(payload.profileId, req.meta.author)
+                    if contig >= req.meta.toCounter then
+                        requestSatisfied = true
+                        if SF.Debug then
+                            SF.Debug:Info("SYNC", "Request %s satisfied: author=%s contig=%d >= requested=%d",
+                                tostring(payload.requestId), tostring(req.meta.author), contig, req.meta.toCounter)
+                        end
+                    else
+                        -- Partial response: adjust request to only ask for missing range (Rec 2)
+                        -- Update fromCounter to contig+1 to avoid requesting already-merged logs
+                        if SF.Debug then
+                            SF.Debug:Info("SYNC", "Request %s partial: author=%s contig=%d < requested=%d, adjusting retry range",
+                                tostring(payload.requestId), tostring(req.meta.author), contig, req.meta.toCounter)
+                        end
+                    
+                        -- Update request metadata to request only remaining logs
+                        req.meta.fromCounter = contig + 1
+                    
+                        self:_RetryRequestSoon(req)
+                        return
                     end
-                    self:_RetryRequestSoon(req)
-                    return
                 end
             else
-                local contig = self:_ComputeContigCounter(payload.profileId, req.meta.author)
-                if contig >= req.meta.toCounter then
-                    requestSatisfied = true
-                    if SF.Debug then
-                        SF.Debug:Info("SYNC", "Request %s satisfied: author=%s contig=%d >= requested=%d",
-                            tostring(payload.requestId), tostring(req.meta.author), contig, req.meta.toCounter)
-                    end
-                else
-                    -- Partial response: adjust request to only ask for missing range (Rec 2)
-                    -- Update fromCounter to contig+1 to avoid requesting already-merged logs
-                    if SF.Debug then
-                        SF.Debug:Info("SYNC", "Request %s partial: author=%s contig=%d < requested=%d, adjusting retry range",
-                            tostring(payload.requestId), tostring(req.meta.author), contig, req.meta.toCounter)
-                    end
-                    
-                    -- Update request metadata to request only remaining logs
-                    req.meta.fromCounter = contig + 1
-                    
-                    self:_RetryRequestSoon(req)
-                    return
-                end
+                -- No meta to validate against; assume satisfied
+                requestSatisfied = true
             end
         else
-            -- No meta to validate against; assume satisfied
+            -- Non-log request types: assume satisfied
             requestSatisfied = true
         end
-    else
-        -- Non-log request types: assume satisfied
-        requestSatisfied = true
-    end
 
-    -- Complete request only if satisfied
-    if requestSatisfied then
-        self:CompleteRequest(payload.requestId)
+        -- Complete request only if satisfied
+        if requestSatisfied then
+            self:CompleteRequest(payload.requestId)
 
-        -- Admin convergence: only decrement if request satisfied
-        if self.state.isCoordinator then
-            local conv = self.state._adminConvergence
-            if conv and payload.adminSyncId == conv.adminSyncId then
-                if conv.pendingReq and conv.pendingReq[payload.requestId] then
-                    conv.pendingReq[payload.requestId] = nil
-                    conv.pendingCount = math.max(0, (conv.pendingCount or 1) - 1)
+            -- Admin convergence: only decrement if request satisfied
+            if self.state.isCoordinator then
+                local conv = self.state._adminConvergence
+                if conv and payload.adminSyncId == conv.adminSyncId then
+                    if conv.pendingReq and conv.pendingReq[payload.requestId] then
+                        conv.pendingReq[payload.requestId] = nil
+                        conv.pendingCount = math.max(0, (conv.pendingCount or 1) - 1)
 
-                    if conv.pendingCount == 0 then
-                        self:_FinishAdminConvergence("complete")
+                        if conv.pendingCount == 0 then
+                            self:_FinishAdminConvergence("complete")
+                        end
                     end
                 end
             end
+            if self._DrainAutomaticBisBackfill then
+                self:_DrainAutomaticBisBackfill()
+            end
         end
-        if self._DrainAutomaticBisBackfill then
-            self:_DrainAutomaticBisBackfill()
-        end
+    end
+
+    if type(logsToMerge) ~= "table" or #logsToMerge == 0 then
+        afterMerge(false, { inserted = 0, replaced = 0, mismatchCount = 0 })
+    elseif not self:ShouldSliceRows(logsToMerge, self:FindLocalProfileById(payload.profileId)) then
+        afterMerge(self:MergeLogs(payload.profileId, logsToMerge, mergeOpts))
+    else
+        req.processing = true
+        -- A sender revoked while its rows merge stops being accepted.
+        self:MergeLogsInSlices(payload.profileId, logsToMerge, mergeOpts,
+            self:_SenderAuthorityCheck(payload.profileId, sender), function(changed, mergeDetails, complete)
+            req.processing = nil
+            local current = self.state.requests and self.state.requests[payload.requestId] == req
+            if current and complete then
+                afterMerge(changed, mergeDetails)
+                return
+            end
+            -- The request ended while merging: keep the view in step only.
+            if changed or mergeDetails.replaced > 0 then
+                self:RebuildProfile(payload.profileId, "auth_logs")
+            end
+            if current then
+                self:_RetryRequestSoon(req)
+            end
+        end)
     end
 end
 
@@ -592,6 +620,8 @@ function Sync:HandleProfileSnapshot(sender, payload)
     end
 
     local profileId = payload.profileId
+    -- This profile is already being built from an earlier snapshot.
+    if self:IsProfileImporting(profileId) then return end
     local profile = self:FindLocalProfileById(profileId)
 
     -- Narrow consumables history recovery: merge stamped ledger/registry only.
@@ -638,6 +668,10 @@ function Sync:HandleProfileSnapshot(sender, payload)
         return
     end
 
+    -- One snapshot merges at a time for a profile. The request it answers, if it
+    -- is a different one, times out and is sent again.
+    if self:IsProfileSnapshotMerging(profileId) then return end
+
     -- Validate snapshot
     if SF.LootProfile and SF.LootProfile.ValidateSnapshot then
         local okSnap, snapErr = SF.LootProfile.ValidateSnapshot(payload.snapshot)
@@ -666,102 +700,170 @@ function Sync:HandleProfileSnapshot(sender, payload)
         isNew = true
     end
 
-    -- Metrics: measure import duration
-    local t0 = debugprofilestop and debugprofilestop() or nil
     local replaceExisting = true
     if self:_ProfileAuthorizationKnown() and not self:IsSenderAuthorized(profileId, sender) then
         replaceExisting = false
     end
     local fromCoordinator = self.state.coordinator and self:_SamePlayer(sender, self.state.coordinator) and true or false
-    local okImport, inserted, importErr = profile:ImportSnapshot(payload.snapshot, {
+    local importOpts = {
         allowUnknownEventType = true,
         allowReplaceExisting = replaceExisting,
         consumablesFromCoordinator = fromCoordinator,
-    })
-    if t0 then
-        self:_MObserve("sync.merge.profile_snapshot.import_ms", debugprofilestop() - t0)
+    }
+
+    -- Everything after the import. A large snapshot is imported over several
+    -- frames first.
+    local function afterImport(okImport, inserted, importErr, keepSelection)
+        if snapReq then
+            snapReq.processing = nil
+        end
+        if not okImport and importErr == "cancelled" then
+            -- The data was cleared on purpose, so the request is not retried. A
+            -- live session asks again in its ordinary way.
+            if type(payload.requestId) == "string" and payload.requestId ~= "" then
+                self:CompleteRequest(payload.requestId)
+            end
+            if self.state.sessionId == payload.sessionId then
+                self.state._profileReqInFlight = nil
+                self.state.pendingProfileSnapshot = nil
+            end
+            return
+        end
+        if not okImport then
+            if SF.Debug then
+                SF.Debug:Warn("SYNC", "PROFILE_SNAPSHOT import failed: %s", tostring(importErr or "unknown"))
+            end
+            if snapReq and self.state.requests and self.state.requests[payload.requestId] == snapReq
+                and self._RetryRequestSoon
+            then
+                self:_RetryRequestSoon(snapReq)
+            end
+            return
+        end
+        if self._NoteConsumablesSnapshot then
+            self:_NoteConsumablesSnapshot(profile, fromCoordinator)
+        end
+        if self._RefreshConsumablesHistoryGate then
+            self:_RefreshConsumablesHistoryGate(profile)
+        end
+
+        -- A sliced import can finish after the session it was requested for.
+        local sameSession = self.state.sessionId == payload.sessionId
+        if sameSession then
+            self.state.rcConfigSeq = tonumber(profile._rcConfigSeq) or 0
+        end
+
+        -- Store new profile in canonical map (keyed by profileId)
+        if isNew then
+            SF.lootHelperDB.profiles[profileId] = profile
+            if SF.Debug then
+                SF.Debug:Info("SYNC", "Imported new profile: %s (ID: %s)",
+                    profile:GetProfileName() or "Unknown", profileId)
+            end
+        else
+            if SF.Debug then
+                SF.Debug:Info("SYNC_PROFILE", "Updated existing profile: %s (ID: %s, %d new logs)",
+                    profile:GetProfileName() or "Unknown", profileId, inserted or 0)
+            end
+        end
+
+        -- Metrics: measure rebuild duration
+        local t1 = debugprofilestop and debugprofilestop() or nil
+        -- The first import is the only local history. A helper snapshot can omit
+        -- the coordinator's grant without a removal. That rebuild must stay on
+        -- catch-up, the same as session start. A later snapshot uses the ordinary
+        -- reason and still revokes when catch-up was never established.
+        self:RebuildProfile(profileId, isNew and "profile_snapshot_new" or "profile_snapshot")
+        -- A catch-up snapshot is admitted only after this rebuild. Refresh the
+        -- takeover clock once the sender is a canonical admin. An unproven import
+        -- still leaves the clock alone.
+        if sameSession and self._NoteCoordinatorTransportActivity then
+            self:_NoteCoordinatorTransportActivity(sender)
+        end
+        self:LogSessionPointsSummary(profileId, "profile_snapshot_import")
+        if t1 then
+            self:_MObserve("sync.merge.profile_snapshot.rebuild_ms", debugprofilestop() - t1)
+        end
+
+        -- Set as active profile (use profileId now). A long import does not
+        -- override a profile the player selected meanwhile.
+        if SF.SetActiveProfileById and keepSelection ~= false then
+            SF:SetActiveProfileById(profileId)
+        end
+
+        if type(payload.requestId) == "string" and payload.requestId ~= "" then
+            self:CompleteRequest(payload.requestId)
+        end
+
+        -- Clear profile request dedupe marker on successful import
+        if sameSession then
+            if self.state._profileReqInFlight == self.state.sessionId then
+                self.state._profileReqInFlight = nil
+            end
+            self.state.pendingProfileSnapshot = nil
+        end
+
+        if SF.Debug then
+            SF.Debug:Info("SYNC", "Imported PROFILE_SNAPSHOT %s (%d new logs)",
+                tostring(profile:GetProfileName() or profileId), inserted or 0)
+        end
+
+        -- Now that we actually have the profile, run the normal sync assessment path:
+        -- - if missing logs, it will Request MissingLogs()
+        -- - if fully synced, it will whisper HAVE_PROFILE to coordinator
+        local earlyPrep = SF.RaidEquipment and SF.RaidEquipment.EarlyPreparation
+        if earlyPrep and earlyPrep.FlushDeferredPrepNotice then
+            earlyPrep:FlushDeferredPrepNotice()
+        end
+
+        self:RunAfter(0, function()
+           if not self.state.active then return end
+           if self.state.sessionId ~= payload.sessionId then return end
+           if self.state.profileId ~= profileId then return end
+           if self.state.isCoordinator then return end
+           self:SendJoinStatus()
+        end)
     end
 
-    if not okImport then
-        if SF.Debug then
-            SF.Debug:Warn("SYNC", "PROFILE_SNAPSHOT import failed: %s", tostring(importErr or "unknown"))
+    local logs = payload.snapshot.lootLogs
+    if not self:ShouldSliceRows(logs, (not isNew) and profile or nil) then
+        -- Metrics: measure import duration
+        local t0 = debugprofilestop and debugprofilestop() or nil
+        local okImport, inserted, importErr = profile:ImportSnapshot(payload.snapshot, importOpts)
+        if t0 then
+            self:_MObserve("sync.merge.profile_snapshot.import_ms", debugprofilestop() - t0)
         end
+        afterImport(okImport, inserted, importErr)
         return
     end
-    if self._NoteConsumablesSnapshot then
-        self:_NoteConsumablesSnapshot(profile, fromCoordinator)
-    end
-    if self._RefreshConsumablesHistoryGate then
-        self:_RefreshConsumablesHistoryGate(profile)
-    end
 
-    self.state.rcConfigSeq = tonumber(profile._rcConfigSeq) or 0
-
-    -- Store new profile in canonical map (keyed by profileId)
+    if snapReq then
+        snapReq.processing = true
+    end
     if isNew then
-        SF.lootHelperDB.profiles[profileId] = profile
-        if SF.Debug then
-            SF.Debug:Info("SYNC", "Imported new profile: %s (ID: %s)", 
-                profile:GetProfileName() or "Unknown", profileId)
+        -- What admitted the snapshot, checked again before it is stored.
+        local function stillAdmitted()
+            if not (self:ValidateSessionPayload(payload) and self:IsRequesterInGroup(sender)) then
+                return false
+            end
+            if snapReq and not (self.state.requests and self.state.requests[payload.requestId] == snapReq) then
+                return false
+            end
+            return not self:_RouteWasRevoked(sender)
+                and self:_ClassifyPrivilegedResponse(sender, profileId, snapReq, {
+                    coordinatorAcceptsAdmins = acceptAuthorizedAdmins and self.state.isCoordinator,
+                    expectedKinds = { NEED_PROFILE = true },
+                }) == "accept"
         end
+        self:ImportProfileInSlices(profile, payload.snapshot, importOpts, afterImport, function()
+            -- Status is withheld while importing, so report it now, to the
+            -- session that is current.
+            if self.state.active and self.state.profileId == profileId and not self.state.isCoordinator then
+                self:SendJoinStatus()
+            end
+        end, stillAdmitted)
     else
-        if SF.Debug then
-            SF.Debug:Info("SYNC_PROFILE", "Updated existing profile: %s (ID: %s, %d new logs)", 
-                profile:GetProfileName() or "Unknown", profileId, inserted or 0)
-        end
+        self:ImportSnapshotInSlices(profile, payload.snapshot, importOpts, afterImport,
+            self:_SenderAuthorityCheck(profileId, sender))
     end
-
-    -- Metrics: measure rebuild duration
-    local t1 = debugprofilestop and debugprofilestop() or nil
-    -- The first import is the only local history. A helper snapshot can omit
-    -- the coordinator's grant without a removal. That rebuild must stay on
-    -- catch-up, the same as session start. A later snapshot uses the ordinary
-    -- reason and still revokes when catch-up was never established.
-    self:RebuildProfile(profileId, isNew and "profile_snapshot_new" or "profile_snapshot")
-    -- A catch-up snapshot is admitted only after this rebuild. Refresh the
-    -- takeover clock once the sender is a canonical admin. An unproven import
-    -- still leaves the clock alone.
-    if self._NoteCoordinatorTransportActivity then
-        self:_NoteCoordinatorTransportActivity(sender)
-    end
-    self:LogSessionPointsSummary(profileId, "profile_snapshot_import")
-    if t1 then
-        self:_MObserve("sync.merge.profile_snapshot.rebuild_ms", debugprofilestop() - t1)
-    end
-
-    -- Set as active profile (use profileId now)
-    if SF.SetActiveProfileById then
-        SF:SetActiveProfileById(profileId)
-    end
-
-    if type(payload.requestId) == "string" and payload.requestId ~= "" then
-        self:CompleteRequest(payload.requestId)
-    end
-
-    -- Clear profile request dedupe marker on successful import
-    if self.state._profileReqInFlight == self.state.sessionId then
-        self.state._profileReqInFlight = nil
-    end
-    self.state.pendingProfileSnapshot = nil
-
-    if SF.Debug then
-        SF.Debug:Info("SYNC", "Imported PROFILE_SNAPSHOT %s (%d new logs)",
-            tostring(profile:GetProfileName() or profileId), inserted or 0)
-    end
-
-    -- Now that we actually have the profile, run the normal sync assessment path:
-    -- - if missing logs, it will Request MissingLogs()
-    -- - if fully synced, it will whisper HAVE_PROFILE to coordinator
-    local earlyPrep = SF.RaidEquipment and SF.RaidEquipment.EarlyPreparation
-    if earlyPrep and earlyPrep.FlushDeferredPrepNotice then
-        earlyPrep:FlushDeferredPrepNotice()
-    end
-
-    self:RunAfter(0, function()
-       if not self.state.active then return end
-       if self.state.sessionId ~= payload.sessionId then return end
-       if self.state.profileId ~= profileId then return end
-       if self.state.isCoordinator then return end
-       self:SendJoinStatus()
-    end)
 end

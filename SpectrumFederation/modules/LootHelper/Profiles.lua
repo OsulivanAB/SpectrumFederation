@@ -10,6 +10,23 @@ local addonName, SF = ...
 local LootProfile = {}
 LootProfile.__index = LootProfile
 
+-- Long loops pause inside a background job. JobLane.lua loads first.
+local lane = SF.LootJobs or {}
+
+local function SortRows(list, less)
+    -- Not tail calls: the caller stays on the stack for error traces.
+    if lane.running then
+        lane.Sort(list, less)
+    else
+        table.sort(list, less)
+    end
+end
+
+local function GearUpdatingText()
+    local fallback = "Gear data is still updating. Try again in a moment."
+    return SF.LocaleText and SF.LocaleText("LOOT_GEAR_UPDATING", fallback) or fallback
+end
+
 local PROFILE_META_VERSION = 1
 local PROFILE_SNAPSHOT_VERSION = 1
 
@@ -572,8 +589,22 @@ function LootProfile:AllocateNextCounter(author)
     return nextCounter
 end
 
+-- Runtime only, so none of it reaches SavedVariables. `rows` holds each
+-- window's checksum inputs; `authorMax` matches history at `maxRevision`.
+local integrityCache = setmetatable({}, { __mode = "k" })
+
+local function IntegrityCache(profile)
+    local cache = integrityCache[profile]
+    if not cache then
+        cache = {}
+        integrityCache[profile] = cache
+    end
+    return cache
+end
+
 function LootProfile:_MarkIntegritySummaryDirty()
     self._authorWindowSummaryDirty = true
+    integrityCache[self] = nil
 end
 
 function LootProfile:_NoteSnapshotMutation()
@@ -587,9 +618,15 @@ function LootProfile:_NoteLootLogMutation()
     self:_NoteSnapshotMutation()
 end
 
-function LootProfile:_RefreshLogPositionIndex()
-    self._logPositionIndex = {}
-    for i, log in ipairs(self._lootLogs or {}) do
+-- @param from number|nil First position that may have moved
+function LootProfile:_RefreshLogPositionIndex(from)
+    if not from or not self._logPositionIndex then
+        from = 1
+        self._logPositionIndex = {}
+    end
+    local logs = self._lootLogs or {}
+    for i = from, #logs do
+        local log = logs[i]
         local id = log.GetID and log:GetID() or log._id
         if type(id) == "string" and id ~= "" then
             self._logPositionIndex[id] = i
@@ -609,6 +646,86 @@ function LootProfile:GetLogById(logId)
     return self._logById[logId]
 end
 
+-- @return string|nil author, number counter, string row
+local function WindowRow(log)
+    local author = log.GetAuthor and log:GetAuthor() or log._author
+    local counter = log.GetCounter and log:GetCounter() or log._counter
+    local id = log.GetID and log:GetID() or log._id
+    local fingerprint = (log.GetFingerprint and log:GetFingerprint()) or log._fingerprint
+    if type(author) == "string"
+        and author ~= ""
+        and type(counter) == "number"
+        and counter >= 1
+        and type(id) == "string"
+        and id ~= ""
+    then
+        return author, math.floor(counter), ("%s=%s"):format(id, tostring(fingerprint or 0))
+    end
+end
+
+local function NewWindow(author, counter, windowSize)
+    local fromCounter = math.floor((counter - 1) / windowSize) * windowSize + 1
+    return {
+        author = author,
+        fromCounter = fromCounter,
+        toCounter = fromCounter + windowSize - 1,
+        count = 0,
+        maxCounter = 0,
+    }
+end
+
+local function CountIntoWindow(window, rows, counter, row)
+    window.count = window.count + 1
+    if counter > window.maxCounter then
+        window.maxCounter = counter
+    end
+    rows[#rows + 1] = row
+end
+
+local function BuildWindowSummary(logs, windowSize)
+    local buckets, windowRows = {}, {}
+    for i = 1, #logs do
+        if lane.running then lane.Step() end
+        local author, counter, row = WindowRow(logs[i])
+        if author then
+            local bucketIndex = math.floor((counter - 1) / windowSize)
+            local authorBuckets = buckets[author]
+            if not authorBuckets then
+                authorBuckets = {}
+                buckets[author] = authorBuckets
+            end
+            local window = authorBuckets[bucketIndex]
+            if not window then
+                window = NewWindow(author, counter, windowSize)
+                authorBuckets[bucketIndex] = window
+                windowRows[window] = {}
+            end
+            CountIntoWindow(window, windowRows[window], counter, row)
+        end
+    end
+
+    local summary = {}
+    for author, authorBuckets in pairs(buckets) do
+        local windows = {}
+        for _, window in pairs(authorBuckets) do
+            if lane.running then lane.Step() end
+            window.checksum = SF.LootLog.RowsChecksum(windowRows[window])
+            windows[#windows + 1] = window
+        end
+        table.sort(windows, function(a, b)
+            return a.fromCounter < b.fromCounter
+        end)
+        summary[author] = windows
+    end
+    return summary, windowRows
+end
+
+local function IsSummaryCurrent(profile, windowSize)
+    return not profile._authorWindowSummaryDirty
+        and profile._authorWindowSummarySize == windowSize
+        and type(profile._authorWindowSummary) == "table"
+end
+
 -- Per raw `_author` integrity windows. `maxCounter` is the highest counter
 -- actually present in the window so protocol-2 peers can compare a partial
 -- final window (for example 1 of 1-25) instead of waiting until it is full.
@@ -618,75 +735,135 @@ function LootProfile:ComputeAuthorWindowSummary(windowSize)
     windowSize = tonumber(windowSize) or _GetIntegrityWindowSize()
     windowSize = math.max(1, math.floor(windowSize))
 
-    if not self._authorWindowSummaryDirty
-        and self._authorWindowSummarySize == windowSize
-        and type(self._authorWindowSummary) == "table"
-    then
+    if IsSummaryCurrent(self, windowSize) then
         return self._authorWindowSummary
     end
 
-    local buckets = {}
-    for _, log in ipairs(self._lootLogs or {}) do
-        local author = log.GetAuthor and log:GetAuthor() or log._author
-        local counter = log.GetCounter and log:GetCounter() or log._counter
-        local id = log.GetID and log:GetID() or log._id
-        local fingerprint = (log.GetFingerprint and log:GetFingerprint()) or log._fingerprint
-
-        if type(author) == "string"
-            and author ~= ""
-            and type(counter) == "number"
-            and counter >= 1
-            and type(id) == "string"
-            and id ~= ""
-        then
-            counter = math.floor(counter)
-            local bucketIndex = math.floor((counter - 1) / windowSize)
-            local authorBuckets = buckets[author]
-            if not authorBuckets then
-                authorBuckets = {}
-                buckets[author] = authorBuckets
-            end
-
-            local bucket = authorBuckets[bucketIndex]
-            if not bucket then
-                local fromCounter = (bucketIndex * windowSize) + 1
-                bucket = {
-                    author = author,
-                    fromCounter = fromCounter,
-                    toCounter = fromCounter + windowSize - 1,
-                    count = 0,
-                    maxCounter = 0,
-                    _rows = {},
-                }
-                authorBuckets[bucketIndex] = bucket
-            end
-
-            bucket.count = bucket.count + 1
-            if counter > bucket.maxCounter then
-                bucket.maxCounter = counter
-            end
-            bucket._rows[#bucket._rows + 1] = ("%s=%s"):format(id, tostring(fingerprint or 0))
+    local cache = IntegrityCache(self)
+    local logs = self._lootLogs or {}
+    local building
+    if lane.running then
+        -- Rows can land while this pauses: read a copy and add those after.
+        local copy = {}
+        for i = 1, #logs do
+            copy[i] = logs[i]
         end
+        logs = copy
+        building = { added = {} }
+        cache.building = building
     end
 
-    local summary = {}
-    for author, authorBuckets in pairs(buckets) do
-        local rows = {}
-        for _, bucket in pairs(authorBuckets) do
-            bucket.checksum = SF.LootLog.RowsChecksum(bucket._rows)
-            bucket._rows = nil
-            rows[#rows + 1] = bucket
-        end
-        table.sort(rows, function(a, b)
-            return a.fromCounter < b.fromCounter
-        end)
-        summary[author] = rows
-    end
+    local summary, windowRows = BuildWindowSummary(logs, windowSize)
 
+    if building and (integrityCache[self] ~= cache or cache.building ~= building) then
+        -- A row changed underneath this pass, or a newer pass replaced it.
+        return nil
+    end
+    -- A pass that ran to completion also supersedes one still paused.
+    cache.building = nil
     self._authorWindowSummary = summary
     self._authorWindowSummaryDirty = false
     self._authorWindowSummarySize = windowSize
-    return summary
+    cache.rows = windowRows
+    if building then
+        self:_AddRowsToWindowSummary(building.added)
+    end
+    return self._authorWindowSummary
+end
+
+-- Recompute only the windows that gained a row.
+function LootProfile:_AddRowsToWindowSummary(logs)
+    if #logs == 0 then
+        return
+    end
+    local cache = IntegrityCache(self)
+    local size = self._authorWindowSummarySize
+    if self._authorWindowSummaryDirty or not (cache.rows and size) then
+        self._authorWindowSummaryDirty = true
+        return
+    end
+    local touched = {}
+    for i = 1, #logs do
+        local author, counter, row = WindowRow(logs[i])
+        if author then
+            local windows = self._authorWindowSummary[author]
+            if not windows then
+                windows = {}
+                self._authorWindowSummary[author] = windows
+            end
+            local fromCounter = math.floor((counter - 1) / size) * size + 1
+            local at = #windows
+            while at > 0 and windows[at].fromCounter > fromCounter do
+                at = at - 1
+            end
+            local window = windows[at]
+            if not window or window.fromCounter ~= fromCounter then
+                window = NewWindow(author, counter, size)
+                table.insert(windows, at + 1, window)
+                cache.rows[window] = {}
+            end
+            if not cache.rows[window] then
+                self._authorWindowSummaryDirty = true
+                return
+            end
+            CountIntoWindow(window, cache.rows[window], counter, row)
+            touched[window] = true
+        end
+    end
+    for window in pairs(touched) do
+        window.checksum = SF.LootLog.RowsChecksum(cache.rows[window])
+    end
+end
+
+-- Keep the sync summaries in step with rows just added to history.
+function LootProfile:_NoteRowsForSyncSummaries(logs)
+    local cache = integrityCache[self]
+    if cache and cache.building then
+        local added = cache.building.added
+        for i = 1, #logs do
+            added[#added + 1] = logs[i]
+        end
+    else
+        self:_AddRowsToWindowSummary(logs)
+    end
+    if cache and cache.authorMax and cache.maxRevision == (self._lootLogRevision or 0)
+        and cache.maxLogs == self._lootLogs
+    then
+        for i = 1, #logs do
+            local log = logs[i]
+            local author = log.GetAuthor and log:GetAuthor() or log._author
+            local counter = log.GetCounter and log:GetCounter() or log._counter
+            if type(author) == "string" and IsSequentialLogCounter(counter)
+                and counter > (cache.authorMax[author] or 0)
+            then
+                cache.authorMax[author] = counter
+            end
+        end
+        -- The caller bumps the revision next.
+        cache.maxRevision = (self._lootLogRevision or 0) + 1
+        cache.maxCount = cache.maxCount + #logs
+    end
+end
+
+-- Function Compute a large history's summaries over several frames, so the next
+-- sync message finds them ready.
+-- @return boolean true when a pass is queued or running
+function LootProfile:WarmSyncSummaries()
+    local Jobs = SF.LootJobs
+    if not (Jobs and Jobs.CanSlice()) or #(self._lootLogs or {}) <= self.SUMMARY_SLICE_ROWS then
+        return false
+    end
+    if IsSummaryCurrent(self, math.max(1, math.floor(_GetIntegrityWindowSize()))) then
+        return false
+    end
+    local key = "summary:" .. tostring(self._profileId)
+    if not Jobs.HasJob(key) then
+        Jobs.Post(key, function()
+            self:ComputeAuthorWindowSummary()
+            self:ComputeAuthorMax()
+        end, nil, nil, { background = true })
+    end
+    return true
 end
 
 function LootProfile:_ReplaceLogById(logId, replacementLog)
@@ -729,7 +906,42 @@ function LootProfile:_ReplaceLogById(logId, replacementLog)
     end
     self:_MarkIntegritySummaryDirty()
     self:_NoteLootLogMutation()
+    self:_InvalidateForReplacedRow(previous, replacementLog)
     return true
+end
+
+-- A replaced row makes what was computed from the old one out of date: a running
+-- derivation or award scan is discarded and repeated, and a backfill job checks
+-- the awards either row names against history again.
+function LootProfile:_InvalidateForReplacedRow(previous, replacement)
+    local Derivation = SF.LootDerivation
+    local Identity = SF.LootHelperIdentity
+    local types = SF.LootLogEventTypes or {}
+    local job, scan = self._autoBisBackfill, self._autoBisScan
+    local rows = { previous, replacement }
+    for i = 1, 2 do
+        local row = rows[i]
+        local eventType = row.GetEventType and row:GetEventType() or row._eventType
+        -- Any swapped row can change the causal order.
+        if Derivation then
+            Derivation.Supersede(self)
+        end
+        if (job or scan) and (eventType == types.BIS_OUTCOME or eventType == types.RC_LOOT_COUNCIL) then
+            if scan then
+                scan.superseded = true
+            end
+            local data = row.GetEventData and row:GetEventData() or row._data
+            local awardKey = type(data) == "table" and data.awardKey or nil
+            if job and type(awardKey) == "string" then
+                job.covered = job.covered or {}
+                job.unchecked = job.unchecked or {}
+                job.covered[awardKey] = nil
+                job.unchecked[awardKey] = true
+                job.keys[#job.keys + 1] = awardKey -- it may already have been passed
+                job._awardTailDirty = true
+            end
+        end
+    end
 end
 
 -- ========================================================================
@@ -836,9 +1048,23 @@ end
 -- @param none
 -- @return table authorMaxCounters
 function LootProfile:ComputeAuthorMax()
-    local authorMax = {}
+    local cache = IntegrityCache(self)
+    local logs = self._lootLogs or {}
+    local revision, count = self._lootLogRevision or 0, #logs
+    if cache.authorMax and cache.maxRevision == revision
+        and cache.maxLogs == logs and cache.maxCount == count
+    then
+        local out = {}
+        for author, counter in pairs(cache.authorMax) do
+            out[author] = counter
+        end
+        return out
+    end
 
-    for _, log in ipairs(self._lootLogs or {}) do
+    local authorMax = {}
+    for i = 1, count do
+        if lane.running then lane.Step() end
+        local log = logs[i]
         local author = log.GetAuthor and log:GetAuthor() or log._author
         local counter = log.GetCounter and log:GetCounter() or log._counter
 
@@ -848,6 +1074,19 @@ function LootProfile:ComputeAuthorMax()
                 authorMax[author] = counter
             end
         end
+    end
+
+    -- Kept only when nothing landed while this paused.
+    if (self._lootLogRevision or 0) == revision and #logs == count then
+        local kept = {}
+        for author, counter in pairs(authorMax) do
+            kept[author] = counter
+        end
+        integrityCache[self] = integrityCache[self] or cache
+        integrityCache[self].authorMax = kept
+        integrityCache[self].maxRevision = revision
+        integrityCache[self].maxLogs = logs
+        integrityCache[self].maxCount = count
     end
 
     return authorMax
@@ -870,19 +1109,20 @@ function LootProfile:ComputeAuthorCounts()
     return counts
 end
 
--- Function Rebuild log index and refresh max counters from the current log list
--- @param opts table|nil { reuseVerifiedFingerprintScan = true } lets login/reload skip the
---   per-log orphan-rewrite fingerprint recheck when this profile already completed it for
---   the identical attributed-member candidate set. Every other caller rescans.
--- @return nil
-function LootProfile:RebuildLogIndex(opts)
-    self._logIndex = {}
-    self._logById = {}
-    self._logPositionIndex = {}
-    self._logFingerprintIndex = {}
-    self._authorCounters = {}
-    self._rcAwardIndex = {}
-    self._causalDependents = nil
+-- Function Bring stored rows' fingerprints up to date after a main swap or a
+-- member rename. Rows the history already agrees with are unchanged.
+-- @param opts table|nil { reuseVerifiedFingerprintScan = true } as in RebuildLogIndex
+-- @return table rows whose fingerprint changed
+function LootProfile:NormalizeStoredFingerprints(opts)
+    local changed = {}
+    local function normalize(fn, log, arg)
+        local before = log._fingerprint
+        fn(log, arg)
+        if log._fingerprint ~= before then
+            changed[#changed + 1] = log
+        end
+        if lane.running then lane.Step() end
+    end
 
     local lineage = nil
     if SF.LootHelperIdentity and SF.LootHelperIdentity.BuildMainSwapLineage then
@@ -890,7 +1130,7 @@ function LootProfile:RebuildLogIndex(opts)
     end
     if lineage and #lineage > 0 and SF.LootLog and SF.LootLog.TryNormalizeMainSwapStaleFingerprint then
         for _, log in ipairs(self._lootLogs or {}) do
-            SF.LootLog.TryNormalizeMainSwapStaleFingerprint(log, lineage)
+            normalize(SF.LootLog.TryNormalizeMainSwapStaleFingerprint, log, lineage)
         end
     end
     if SF.LootLog and SF.LootLog.TryNormalizeOrphanRewriteStaleFingerprint
@@ -907,7 +1147,7 @@ function LootProfile:RebuildLogIndex(opts)
                 and self._orphanFingerprintScanSignature == signature
             if not skip then
                 for _, log in ipairs(self._lootLogs or {}) do
-                    SF.LootLog.TryNormalizeOrphanRewriteStaleFingerprint(log, candidates)
+                    normalize(SF.LootLog.TryNormalizeOrphanRewriteStaleFingerprint, log, candidates)
                 end
                 self._orphanFingerprintScanSignature = signature
             end
@@ -915,8 +1155,27 @@ function LootProfile:RebuildLogIndex(opts)
             self._orphanFingerprintScanSignature = nil
         end
     end
+    return changed
+end
+
+-- Function Rebuild log index and refresh max counters from the current log list
+-- @param opts table|nil { reuseVerifiedFingerprintScan = true } lets login/reload skip the
+--   per-log orphan-rewrite fingerprint recheck when this profile already completed it for
+--   the identical attributed-member candidate set. Every other caller rescans.
+-- @return nil
+function LootProfile:RebuildLogIndex(opts)
+    self._logIndex = {}
+    self._logById = {}
+    self._logPositionIndex = {}
+    self._logFingerprintIndex = {}
+    self._authorCounters = {}
+    self._rcAwardIndex = {}
+    self._causalDependents = nil
+
+    self:NormalizeStoredFingerprints(opts)
 
     for i, log in ipairs(self._lootLogs or {}) do
+        if lane.running then lane.Step() end
         local id = log.GetID and log:GetID() or log._id
         if type(id) == "string" and id ~= "" then
             self._logIndex[id] = true
@@ -1053,7 +1312,12 @@ function LootProfile:GetIdentityProjection()
     if self._identityProjection then
         return self._identityProjection
     end
-    return self:ApplyIdentityProjection({ force = true })
+    local Derivation = SF.LootDerivation
+    if not Derivation.IsBusy(self) then
+        Derivation.MarkStale(self)
+    end
+    -- Until the first replay finishes, only relationships are known.
+    return self._identityProjection or Derivation.Authority(self)
 end
 
 function LootProfile:GetIdentityMembers(memberId)
@@ -1062,7 +1326,7 @@ function LootProfile:GetIdentityMembers(memberId)
     if not memberId then
         return {}
     end
-    local result = self:GetIdentityProjection()
+    local result = self:_IdentityView() or self:GetIdentityProjection()
     if Identity and Identity.ComponentMembers then
         return Identity.ComponentMembers(self._lootLogs, memberId, result)
     end
@@ -1075,7 +1339,7 @@ function LootProfile:AreSameIdentity(memberA, memberB)
         return SameMember(NormalizeMemberId(memberA), NormalizeMemberId(memberB))
     end
     return Identity.SameIdentity(self._lootLogs, ProjectionId(self, memberA), ProjectionId(self, memberB),
-        self:GetIdentityProjection())
+        self:_IdentityView() or self:GetIdentityProjection())
 end
 
 function LootProfile:GetIdentityPoints(memberId)
@@ -1119,6 +1383,20 @@ end
 function LootProfile:HasRaidCheckPresenceOpportunity(opportunityId)
     local Identity = SF.LootHelperIdentity
     if not (Identity and Identity.HasRaidCheckPresenceOpportunity) then
+        return false
+    end
+    if SF.LootDerivation.IsStale(self) then
+        -- The view may not include a recorded check yet, so read the rows.
+        local presence = SF.LootLogEventTypes and SF.LootLogEventTypes.RAID_CHECK_PRESENCE
+        for _, log in ipairs(self._lootLogs or {}) do
+            local eventType = log.GetEventType and log:GetEventType() or log._eventType
+            if eventType == presence then
+                local data = log.GetEventData and log:GetEventData() or log._data
+                if type(data) == "table" and data.opportunityId == opportunityId then
+                    return true
+                end
+            end
+        end
         return false
     end
     return Identity.HasRaidCheckPresenceOpportunity(self:GetIdentityProjection(), opportunityId)
@@ -1297,6 +1575,9 @@ function LootProfile:PlaceGearOverrideAward(memberId, slot, awardRef)
     if type(slot) ~= "string" or type(awardRef) ~= "table" then
         return false, "Select loot for an equipment slot."
     end
+    if SF.LootDerivation.IsUpdating(self) then
+        return false, GearUpdatingText()
+    end
     local result = self:GetIdentityProjection()
     local state = result and result.bis and result.bis.state
     local board = self:GetIdentityBisSlots(memberId)
@@ -1353,6 +1634,9 @@ function LootProfile:SetOpportunityConsumedUnknown(memberId, slot, consumed)
     end
     if not CurrentUserHasEffectiveLocalAdmin(self) then
         return false, "You must be an admin to change Gear Override."
+    end
+    if SF.LootDerivation.IsUpdating(self) then
+        return false, GearUpdatingText()
     end
     local member = self:getMemberByID(memberId)
     if not member or not member.ToggleEquipment or not member.armor or member.armor[slot] == nil then
@@ -2505,11 +2789,28 @@ function LootProfile:IsActiveSessionCoordinator()
 	return SF.LootHelperSync.state.isCoordinator == true
 end
 
-function LootProfile:MayWriteAutomaticBisOutcome()
-	if not self:SessionControlsAutomaticBis() then
-		return true
+-- Awards handled during a session, or saved from one (profileId -> awardKey).
+-- Memory only: every path that could decide one later sets it again.
+local sessionAwards = {}
+
+function LootProfile:_MarkSessionAward(awardKey)
+	if type(awardKey) ~= "string" then
+		return
 	end
-	return self:IsActiveSessionCoordinator()
+	local keys = sessionAwards[self._profileId] or {}
+	sessionAwards[self._profileId] = keys
+	keys[awardKey] = true
+end
+
+-- During a session only its coordinator decides. With no session the recording
+-- admin does, but never for an award that came from a session: deferred or
+-- queued work keeps the award and leaves the outcome to the next coordinator.
+function LootProfile:MayWriteAutomaticBisOutcome(awardKey)
+	if self:SessionControlsAutomaticBis() then
+		return self:IsActiveSessionCoordinator()
+	end
+	local keys = sessionAwards[self._profileId]
+	return not (keys and keys[awardKey])
 end
 
 function LootProfile:_CanonicalFromRCAwardLog(rcLog)
@@ -2545,13 +2846,15 @@ end
 
 -- One linear pass. Bulk reconcile must not call HasSourceConsistentBisOutcome
 -- once per award; that rescans the whole log for every missing key.
-function LootProfile:_IndexSourceConsistentBisOutcomes()
+-- @param rows table|nil history to read; defaults to the stored one
+function LootProfile:_IndexSourceConsistentBisOutcomes(rows)
 	local types = SF.LootLogEventTypes or {}
 	local Bis = SF.LootHelperBis
-	local logs = self._lootLogs or {}
+	local logs = rows or self._lootLogs or {}
 	local covered = {}
 	local rcByKey = {}
 	for i = 1, #logs do
+		if lane.running then lane.Step() end
 		local log = logs[i]
 		local eventType = log.GetEventType and log:GetEventType() or log._eventType
 		local data = log.GetEventData and log:GetEventData() or log._data
@@ -2560,6 +2863,7 @@ function LootProfile:_IndexSourceConsistentBisOutcomes()
 		end
 	end
 	for i = 1, #logs do
+		if lane.running then lane.Step() end
 		local log = logs[i]
 		local eventType = log.GetEventType and log:GetEventType() or log._eventType
 		if eventType == types.BIS_OUTCOME then
@@ -2604,7 +2908,6 @@ end
 -- rebuilt once for this pass. NOT_BIS winners stay stored and hidden.
 -- Historical rows are left in place.
 function LootProfile:_AutomaticBisDisplayWinners()
-	local logs = self._lootLogs or {}
 	local function winnersOf(result)
 		local state = result and result.bis and result.bis.state
 		if state and type(state.outcomeWinner) == "table" then
@@ -2612,23 +2915,21 @@ function LootProfile:_AutomaticBisDisplayWinners()
 		end
 		return nil
 	end
+	local Derivation = SF.LootDerivation
 	local projection = self._identityProjection
-	local ordered = projection and projection.orderedLogs
-	if type(ordered) == "table" and #ordered + (tonumber(projection.unprojected) or 0) == #logs then
-		local winners = winnersOf(projection)
-		if winners then
-			return winners
-		end
+	if not projection then
+		return winnersOf(self:GetIdentityProjection()), Derivation.IsUpdating(self)
 	end
-	if self.ApplyIdentityProjection then
-		return winnersOf(self:ApplyIdentityProjection({ force = true }))
+	if not self:IsIdentityViewCurrent() and not Derivation.IsStale(self) then
+		Derivation.MarkStale(self)
+		projection = self._identityProjection
 	end
-	return nil
+	return winnersOf(projection), Derivation.IsUpdating(self)
 end
 
 function LootProfile:HiddenLootLogIds()
 	local hidden = {}
-	local winners = self:_AutomaticBisDisplayWinners()
+	local winners, updating = self:_AutomaticBisDisplayWinners()
 	local useReplayWinners = type(winners) == "table"
 	if not useReplayWinners then
 		winners = {}
@@ -2640,16 +2941,28 @@ function LootProfile:HiddenLootLogIds()
 	local types = SF.LootLogEventTypes or {}
 	local notBis = Bis and Bis.OUTCOME and Bis.OUTCOME.NOT_BIS or "NOT_BIS"
 	local logs = self._lootLogs or {}
+	if lane.running then
+		-- Rows written while this pauses are picked up by the next pass.
+		local copy = {}
+		for i = 1, #logs do
+			copy[i] = logs[i]
+		end
+		logs = copy
+	end
 	local Identity = SF.LootHelperIdentity
 	local LootLog = SF.LootLog
-	-- Causal order only picks the winner when replay has none to offer.
+	-- Causal order only picks the winner when replay has none to offer. While
+	-- the view is updating, history order stands in until it publishes.
 	local ordered = logs
-	if not useReplayWinners and Identity and Identity.OrderLogs then
+	if not useReplayWinners and not updating and Identity and Identity.OrderLogs then
 		ordered = Identity.OrderLogs(logs)
 	end
+	-- Awards newer than an updating view show their first consistent outcome.
+	local shown = {}
 	-- Index every RC source first. Outcome timestamps can sort ahead of the
 	-- history timestamp, and source consistency still has to see that RC row.
 	for i = 1, #logs do
+		if lane.running then lane.Step() end
 		local log = logs[i]
 		local eventType = log.GetEventType and log:GetEventType() or log._eventType
 		local id = log.GetID and log:GetID() or log._id
@@ -2658,6 +2971,7 @@ function LootProfile:HiddenLootLogIds()
 		end
 	end
 	for i = 1, #logs do
+		if lane.running then lane.Step() end
 		local log = logs[i]
 		local eventType = log.GetEventType and log:GetEventType() or log._eventType
 		local data = log.GetEventData and log:GetEventData() or log._data
@@ -2680,6 +2994,7 @@ function LootProfile:HiddenLootLogIds()
 		end
 	end
 	for i = 1, #ordered do
+		if lane.running then lane.Step() end
 		local log = ordered[i]
 		local eventType = log.GetEventType and log:GetEventType() or log._eventType
 		if eventType == types.BIS_OUTCOME then
@@ -2696,16 +3011,19 @@ function LootProfile:HiddenLootLogIds()
 					local consistent = Bis and Bis.IsOutcomeSourceConsistent
 						and type(awardKey) == "string"
 						and Bis.IsOutcomeSourceConsistent(data, rcLog)
-					if useReplayWinners then
+					if useReplayWinners and not (updating and winners[awardKey] == nil) then
 						-- Only the replay winner is visible. An earlier
 						-- ASSIGNED that lost the slot stays in history.
 						if not consistent or winners[awardKey] ~= id or data.outcome == notBis then
 							hidden[id] = true
 						end
-					elseif not consistent or winners[awardKey] then
+					elseif not consistent or winners[awardKey] or shown[awardKey] then
 						hidden[id] = true
 					else
-						winners[awardKey] = id
+						shown[awardKey] = true
+						if not useReplayWinners then
+							winners[awardKey] = id
+						end
 						if data.outcome == notBis then
 							hidden[id] = true
 						end
@@ -2848,8 +3166,43 @@ function LootProfile:TryAddBonusRoll(canonical)
 	return true, nil
 end
 
+-- Held captures recorded late, by profile. Session memory only: after a reload
+-- the backfill scan that finds their undecided awards is silent anyway.
+local lateCaptures = {}
+
+local function IsLateCapture(self, awardKey)
+    local keys = lateCaptures[self._profileId]
+    return keys ~= nil and keys[awardKey] == true
+end
+
+-- A late recording is a retry, not a live award. Whatever is written for it,
+-- now or after the view settles, stays out of chat.
+function LootProfile:MarkLateCapture(awardKey)
+    if type(awardKey) ~= "string" or awardKey == "" or not self._profileId then
+        return
+    end
+    self:_MarkSessionAward(awardKey)
+    local keys = lateCaptures[self._profileId]
+    if not keys then
+        keys = { notices = 0, mark = 1 }
+        lateCaptures[self._profileId] = keys
+    end
+    keys[awardKey] = true
+end
+
 local function WarnLiveBisConflict(self, awardKey, message)
     if type(awardKey) ~= "string" or awardKey == "" then
+        return
+    end
+    if IsLateCapture(self, awardKey) then
+        -- The first, then the 2nd, 4th, 8th: a backlog must not fill the log.
+        local late = lateCaptures[self._profileId]
+        late.notices = late.notices + 1
+        if late.notices == late.mark and SF.Debug then
+            late.mark = late.mark * 2
+            SF.Debug:Info("LootProfile", "BiS notices for late captures: %d. Latest (%s): %s",
+                late.notices, awardKey, message)
+        end
         return
     end
     self._warnedBisKeys = self._warnedBisKeys or {}
@@ -2868,6 +3221,10 @@ end
 -- a win is not compared against itself.
 function LootProfile:EvaluateRCBisConflict(opts)
     opts = type(opts) == "table" and opts or {}
+    -- Occupancy from an unfinished view would decide from incomplete history.
+    if SF.LootDerivation.IsUpdating(self) then
+        return nil, "updating"
+    end
     local Bis = SF.LootHelperBis
     if not (Bis and Bis.DecideAutomaticOutcome and Bis.ClassifyItem) then
         return nil, "unavailable"
@@ -3077,8 +3434,9 @@ function LootProfile:NormalizePersistedLegacyBonusRolls()
             rcLogs[#rcLogs + 1] = log
         end
     end
-    local inserted = self:_InsertLegacyBonusRollLogs(self:_CollectLegacyBonusRollLogs(rcLogs))
+    -- Drop a wrong saved view first, so the new rows are not judged against it.
     self:_DropProjectionThatKeepsBonusRollOutcome()
+    local inserted = self:_InsertLegacyBonusRollLogs(self:_CollectLegacyBonusRollLogs(rcLogs))
     return inserted
 end
 
@@ -3105,7 +3463,10 @@ function LootProfile:_DropProjectionThatKeepsBonusRollOutcome()
         end
         local sourceData = source and ((source.GetEventData and source:GetEventData()) or source._data)
         if type(sourceData) == "table" and sourceData.responseId == "BONUS_ROLL" then
+            -- The saved view is wrong, not merely old: drop it. The next
+            -- reader or rebuild replays it.
             self._identityProjection = nil
+            self._derivedStale = true
             return true
         end
     end
@@ -3118,6 +3479,7 @@ function LootProfile:ClearTransientAutomaticBisBackfill()
     self._autoBisBackfill = nil
     self._autoBisBackfillArmed = nil
     self._autoBisBackfillPumping = nil
+    self._autoBisScan = nil
     self._autoBisFrontierPending = nil
     self._writingAutoBis = nil
 end
@@ -3142,7 +3504,7 @@ function LootProfile:_QueueAwardBehindAutomaticBisBackfill(awardKey)
         return false
     end
     if not self:_AutomaticBisBackfillJobIsCurrent() then
-        return false
+        return self:_HoldAwardsForAutomaticBisScan({ awardKey })
     end
     local job = self._autoBisBackfill
     local keys = job.keys
@@ -3160,6 +3522,37 @@ function LootProfile:_QueueAwardBehindAutomaticBisBackfill(awardKey)
     return true
 end
 
+-- The scan for undecided awards is owed or still running. It decides older
+-- awards first, so a newer one waits for it.
+-- @return boolean true when the scan will decide these awards
+function LootProfile:_HoldAwardsForAutomaticBisScan(awardKeys)
+    local Sync = SF.LootHelperSync
+    local state = Sync and Sync.state
+    if not (state and state.isCoordinator == true and self:IsActiveSessionCoordinator())
+        or state.profileId ~= self:GetProfileId()
+    then
+        return false
+    end
+    local owed = type(state._bisBackfillPendingReason) == "string"
+    if owed then
+        -- Starts the scan unless repairs are still open. It reads history, so
+        -- it finds these awards either way.
+        Sync:_DrainAutomaticBisBackfill()
+    end
+    local scan = self._autoBisScan
+    if scan and scan.sessionId == state.sessionId then
+        for i = 1, #awardKeys do
+            local awardKey = awardKeys[i]
+            if type(awardKey) == "string" and not scan.seen[awardKey] then
+                scan.seen[awardKey] = true
+                scan.keys[#scan.keys + 1] = awardKey
+            end
+        end
+        return true
+    end
+    return owed
+end
+
 function LootProfile:_MaybeWriteAutomaticBisOutcome(rcLog, opts)
     if self._writingAutoBis then
         return false, "reentrant"
@@ -3172,12 +3565,20 @@ function LootProfile:_MaybeWriteAutomaticBisOutcome(rcLog, opts)
     if type(rcData) == "table" and rcData.responseId == "BONUS_ROLL" then
         return self:NormalizeLegacyBonusRollRC(rcLog)
     end
-    if not self:MayWriteAutomaticBisOutcome() then
+    local awardKey = type(rcData) == "table" and rcData.awardKey or nil
+    if self:SessionControlsAutomaticBis() then
+        self:_MarkSessionAward(awardKey)
+    end
+    if not self:MayWriteAutomaticBisOutcome(awardKey) then
         return false, "not_coordinator"
     end
     local canonical = self:_CanonicalFromRCAwardLog(rcLog)
     if not canonical then
         return false, "invalid_award"
+    end
+    if SF.LootDerivation.IsUpdating(self) then
+        SF.LootDerivation.DeferOutcome(self, canonical.awardKey)
+        return false, "updating"
     end
     local covered = opts and opts.covered
     if type(covered) == "table" then
@@ -3204,10 +3605,37 @@ function LootProfile:_RCLogForAutomaticBisAwardKey(awardKey)
     return self._logById[rcId]
 end
 
+-- Awards whose outcome waited for the view, in history order.
+function LootProfile:WriteDeferredBisOutcomes(keys)
+    if self:IsActiveSessionCoordinator() then
+        return self:ReconcileInsertedRCAwards(keys)
+    end
+    self:_OrderUnprocessedAutomaticBisAwardKeys(keys, 1)
+    local wrote = 0
+    for i = 1, #keys do
+        local rcLog = self:_RCLogForAutomaticBisAwardKey(keys[i])
+        if rcLog and self:_MaybeWriteAutomaticBisOutcome(rcLog) then
+            wrote = wrote + 1
+        end
+    end
+    return wrote
+end
+
+-- The rows in causal order, when the current view holds exactly that order.
+function LootProfile:_CausalHistory()
+    local projection = self._identityProjection
+    if projection and not projection.unordered and self:IsIdentityViewCurrent()
+        and not SF.LootDerivation.IsStale(self)
+    then
+        return projection.orderedLogs
+    end
+    return nil
+end
+
 -- Orders only the unprocessed tail. Keys before startIndex were already
 -- evaluated and must stay put. Called once after a new key is appended,
 -- using the same timestamp, author, counter, and id order as Identity.CompareLogs.
-function LootProfile:_OrderUnprocessedAutomaticBisAwardKeys(keys, startIndex)
+function LootProfile:_OrderUnprocessedAutomaticBisAwardKeys(keys, startIndex, byHistory)
     local n = type(keys) == "table" and #keys or 0
     startIndex = tonumber(startIndex) or 1
     if startIndex < 1 or startIndex >= n then
@@ -3223,7 +3651,25 @@ function LootProfile:_OrderUnprocessedAutomaticBisAwardKeys(keys, startIndex)
         tail[#tail + 1] = keys[i]
     end
     local profile = self
+    -- A job that has written nothing yet follows the order replay gives history.
+    local position = {}
+    local ordered = byHistory and self:_CausalHistory() or nil
+    if ordered then
+        local rcType = SF.LootLogEventTypes and SF.LootLogEventTypes.RC_LOOT_COUNCIL
+        for i = 1, #ordered do
+            local log = ordered[i]
+            local eventType = log.GetEventType and log:GetEventType() or log._eventType
+            local data = log.GetEventData and log:GetEventData() or log._data
+            local awardKey = eventType == rcType and type(data) == "table" and data.awardKey or nil
+            if awardKey and not position[awardKey] then
+                position[awardKey] = i
+            end
+        end
+    end
     table.sort(tail, function(a, b)
+        if position[a] and position[b] then
+            return position[a] < position[b]
+        end
         return compare(
             profile:_RCLogForAutomaticBisAwardKey(a),
             profile:_RCLogForAutomaticBisAwardKey(b)
@@ -3240,7 +3686,26 @@ end
 -- a timer the rest of the backlog still finishes in this call, bounded by the
 -- key list.
 LootProfile.AUTO_BIS_BACKFILL_BATCH = 25
-LootProfile.AUTO_BIS_BACKFILL_BUDGET_MS = 8
+LootProfile.AUTO_BIS_BACKFILL_BUDGET_MS = 2
+-- Above this many awards, existing outcomes are indexed once.
+LootProfile.AUTO_BIS_UNINDEXED_MAX = 5
+-- Above this many rows, the scan for undecided awards runs over several frames.
+LootProfile.AUTO_BIS_SLICE_ROWS = 500
+-- Above this many rows, sync summaries are computed ahead of use.
+LootProfile.SUMMARY_SLICE_ROWS = 500
+
+function LootProfile:_ResumeAutomaticBisBackfillWhenCurrent()
+    SF.LootDerivation.WhenCurrent(self, "bisbackfill", function(profile)
+        if not profile._autoBisBackfill then
+            return
+        end
+        if profile:_AutomaticBisBackfillCanYield() then
+            profile:_ArmAutomaticBisBackfill()
+        else
+            profile:_PumpAutomaticBisBackfill()
+        end
+    end)
+end
 
 function LootProfile:_AutomaticBisBackfillCanYield()
     return C_Timer ~= nil and type(C_Timer.NewTimer) == "function"
@@ -3303,26 +3768,21 @@ function LootProfile:_PumpAutomaticBisBackfill()
             end
             break
         end
+        -- No award is decided from a view that lacks rows already received.
+        -- The job keeps its place and resumes when the view is current.
+        if SF.LootDerivation.IsUpdating(self) then
+            self:_ResumeAutomaticBisBackfillWhenCurrent()
+            break
+        end
         local keys = job.keys or {}
         local covered = job.covered or {}
-        -- A yielded batch must see outcomes that arrived while this client waited.
-        -- At most one index pass per turn, not one full-log scan per award, and
-        -- none when no log changed since the previous turn ended.
-        if job.index > 1 then
-            if job.revision == nil or job.revision ~= self._lootLogRevision then
-                local fresh = self:_IndexSourceConsistentBisOutcomes()
-                for awardKey, present in pairs(fresh) do
-                    if present then
-                        covered[awardKey] = true
-                    end
-                end
-            end
-            -- A delayed award is appended at the end. Order that tail once,
-            -- then leave later batches alone until another key is appended.
-            if job._awardTailDirty then
-                self:_OrderUnprocessedAutomaticBisAwardKeys(keys, job.index)
-                job._awardTailDirty = nil
-            end
+        -- A yielded batch must see outcomes that arrived while this client waited:
+        -- each one marks its award as unchecked, so history is read for it.
+        -- A delayed award is appended at the end. Order that tail once, then
+        -- leave later batches alone until another key is appended.
+        if job._awardTailDirty then
+            self:_OrderUnprocessedAutomaticBisAwardKeys(keys, job.index, job.index == 1)
+            job._awardTailDirty = nil
         end
         job.covered = covered
         local opts = job.opts or {}
@@ -3335,7 +3795,7 @@ function LootProfile:_PumpAutomaticBisBackfill()
         local started = self:_AutomaticBisBackfillCanYield() and type(debugprofilestop) == "function"
             and debugprofilestop() or nil
         local budget = tonumber(self.AUTO_BIS_BACKFILL_BUDGET_MS) or 8
-        while job.index <= #keys and processed < batch do
+        while job.index <= #keys and processed < batch and not SF.LootDerivation.IsUpdating(self) do
             -- Every turn makes progress. A turn with legacy bonus rows keeps its
             -- batch: they are merged once per turn, and each merge replays history.
             if started and processed > 0 and #bonusLogs == 0 and debugprofilestop() - started >= budget then
@@ -3356,7 +3816,7 @@ function LootProfile:_PumpAutomaticBisBackfill()
                 local quiet = opts.silent == true or #keys > 1
                 local writeOpts = {
                     silent = quiet,
-                    covered = covered,
+                    covered = (job.indexed and not (job.unchecked and job.unchecked[awardKey])) and covered or nil,
                     skipBroadcast = quiet,
                 }
                 local ok = self:_MaybeWriteAutomaticBisOutcome(rcLog, writeOpts)
@@ -3370,7 +3830,6 @@ function LootProfile:_PumpAutomaticBisBackfill()
         if #bonusLogs > 0 then
             self:_InsertLegacyBonusRollLogs(bonusLogs)
         end
-        job.revision = self._lootLogRevision
         if job.index > #keys then
             self._autoBisBackfill = nil
             break
@@ -3440,13 +3899,17 @@ function LootProfile:ReconcileInsertedRCAwards(awardKeys, opts)
         local job = self._autoBisBackfill
         local seen = {}
         job.keys = job.keys or {}
-        for i = 1, #job.keys do
+        job.unchecked = job.unchecked or {}
+        -- Only keys still to run count: one already passed may have no outcome,
+        -- and history is checked again before writing.
+        for i = job.index, #job.keys do
             seen[job.keys[i]] = true
         end
         for i = 1, #awardKeys do
             local awardKey = awardKeys[i]
             if type(awardKey) == "string" and not seen[awardKey] then
                 job.keys[#job.keys + 1] = awardKey
+                job.unchecked[awardKey] = true
                 seen[awardKey] = true
                 job._awardTailDirty = true
             end
@@ -3454,17 +3917,29 @@ function LootProfile:ReconcileInsertedRCAwards(awardKeys, opts)
         return self:_PumpAutomaticBisBackfill()
     end
     opts = type(opts) == "table" and opts or {}
+    if not opts.scanned and self:_HoldAwardsForAutomaticBisScan(awardKeys) then
+        return 0
+    end
+    -- With a complete index of existing outcomes, a key is checked by lookup.
+    -- A few awards are cheaper to check one at a time than indexing history.
     local covered = opts.covered
-    if type(covered) ~= "table" then
+    local indexed = type(covered) == "table"
+    if not indexed and #awardKeys > self.AUTO_BIS_UNINDEXED_MAX then
         covered = self:_IndexSourceConsistentBisOutcomes()
+        indexed = true
     end
     local Sync = SF.LootHelperSync
     self._autoBisBackfill = {
         keys = awardKeys,
-        covered = covered,
+        covered = covered or {},
+        indexed = indexed,
+        -- Keys the index cannot answer for; each is checked against history.
+        unchecked = opts.unchecked or {},
         opts = opts,
         index = 1,
         wrote = 0,
+        -- Keys from the scan arrive already ordered.
+        _awardTailDirty = not opts.scanned and #awardKeys > 1 or nil,
         sessionId = Sync and Sync.state and Sync.state.sessionId,
         profileId = self.GetProfileId and self:GetProfileId() or nil,
     }
@@ -3473,18 +3948,21 @@ end
 
 -- Awards that arrived after a backfill batch started are not in that job yet.
 -- One pass appends them before the next pump. Covered awards stay out.
-function LootProfile:_AppendMissingAwardsToAutomaticBisBackfill()
+function LootProfile:_AppendMissingAwardsToAutomaticBisBackfill(scanned)
     local job = self._autoBisBackfill
     if not job then
         return
     end
     job.keys = job.keys or {}
+    job.covered = job.covered or {}
+    job.unchecked = job.unchecked or {}
     local seen = {}
     for i = 1, #job.keys do
         seen[job.keys[i]] = true
     end
     local types = SF.LootLogEventTypes or {}
-    local covered = self:_IndexSourceConsistentBisOutcomes()
+    -- A job without a full index takes the caller's scan as its index.
+    local covered = job.indexed and job.covered or scanned or self:_IndexSourceConsistentBisOutcomes()
     local logs = self._lootLogs or {}
     for i = 1, #logs do
         local log = logs[i]
@@ -3496,17 +3974,47 @@ function LootProfile:_AppendMissingAwardsToAutomaticBisBackfill()
             and (isLegacyBonus or not covered[awardKey]) then
             seen[awardKey] = true
             job.keys[#job.keys + 1] = awardKey
+            job.unchecked[awardKey] = true
             job._awardTailDirty = true
         end
     end
-    if type(job.covered) ~= "table" then
-        job.covered = covered
-    else
+    if not job.indexed then
         for awardKey, present in pairs(covered) do
             if present then
                 job.covered[awardKey] = true
             end
         end
+        job.indexed = true
+    end
+end
+
+-- An outcome that reaches history during a backfill, or during the scan that will
+-- create one, answers for its award. One that does not match its award here is
+-- checked against history instead.
+function LootProfile:_NoteRowForAutomaticBisBackfill(log)
+    local job, scan = self._autoBisBackfill, self._autoBisScan
+    -- A row replaced again within the same batch no longer answers for anything.
+    if (not job and not scan) or (self._logById and self._logById[log:GetID()] ~= log) then
+        return
+    end
+    local eventType = log.GetEventType and log:GetEventType() or log._eventType
+    local data = log.GetEventData and log:GetEventData() or log._data
+    if eventType ~= (SF.LootLogEventTypes and SF.LootLogEventTypes.BIS_OUTCOME)
+        or type(data) ~= "table" or type(data.awardKey) ~= "string"
+    then
+        return
+    end
+    local Bis = SF.LootHelperBis
+    local rcLog = self:_RCLogForAutomaticBisAwardKey(data.awardKey)
+    local set = rcLog and Bis and Bis.IsOutcomeSourceConsistent and Bis.IsOutcomeSourceConsistent(data, rcLog)
+        and "covered" or "unchecked"
+    if job then
+        job[set] = job[set] or {}
+        job[set][data.awardKey] = true
+    end
+    if scan then
+        scan[set] = scan[set] or {}
+        scan[set][data.awardKey] = true
     end
 end
 
@@ -3518,38 +4026,143 @@ function LootProfile:ReconcileMissingAutomaticBisOutcomes()
         return 0
     end
     self:_ClearStaleAutomaticBisBackfill()
-    if self._autoBisBackfill then
+    if self._autoBisBackfill and self._autoBisBackfill.indexed then
+        self._autoBisScan = nil
         self:_AppendMissingAwardsToAutomaticBisBackfill()
         return self:_PumpAutomaticBisBackfill()
     end
-    local types = SF.LootLogEventTypes or {}
+    local Jobs = SF.LootJobs
     local logs = self._lootLogs or {}
-    local covered = self:_IndexSourceConsistentBisOutcomes()
+    if not (Jobs and Jobs.CanSlice() and not Jobs.InJob() and #logs > self.AUTO_BIS_SLICE_ROWS) then
+        self._autoBisScan = nil
+        return self:_StartMissingAutomaticBisBackfill(self:_ScanMissingAutomaticBisOutcomes(logs))
+    end
+    local key = "bisscan:" .. tostring(self._profileId)
+    -- Only the scan that still holds the record counts; a replaced or cleared one
+    -- is discarded when it finishes.
+    if self._autoBisScan and self._autoBisScan.posted and Jobs.HasJob(key) then
+        return 0
+    end
+    local Sync = SF.LootHelperSync
+    local sessionId = Sync and Sync.state and Sync.state.sessionId
+    -- Live awards wait behind the scan from now on.
+    local pending = { sessionId = sessionId, keys = {}, seen = {}, posted = true }
+    self._autoBisScan = pending
+    local function release()
+        if self._autoBisScan == pending then
+            self._autoBisScan = nil
+        end
+    end
+    Jobs.Post(key, function()
+        -- Rows that arrive during the scan are handled as they are merged.
+        local rows = {}
+        local stored = self._lootLogs or {}
+        for i = 1, #stored do
+            rows[i] = stored[i]
+        end
+        return self:_ScanMissingAutomaticBisOutcomes(rows)
+    end, function(scan)
+        -- A later reconcile or a session end replaces the record; what this scan
+        -- read is then out of date.
+        local current = self._autoBisScan == pending
+        release()
+        if current and self:IsActiveSessionCoordinator()
+            and Sync and Sync.state and Sync.state.sessionId == sessionId
+        then
+            if pending.superseded then
+                -- A row the copy was read from was replaced: read history again.
+                self:ReconcileMissingAutomaticBisOutcomes()
+                return
+            end
+            -- Outcomes that arrived during the scan outrank what its copy showed.
+            for awardKey in pairs(pending.covered or {}) do
+                scan.covered[awardKey] = true
+            end
+            scan.unchecked = pending.unchecked
+            local queued = {}
+            for i = 1, #scan.keys do
+                queued[scan.keys[i]] = true
+            end
+            for i = 1, #pending.keys do
+                local awardKey = pending.keys[i]
+                if not queued[awardKey] and not scan.covered[awardKey] then
+                    scan.keys[#scan.keys + 1] = awardKey
+                end
+            end
+            self:_StartMissingAutomaticBisBackfill(scan)
+        end
+    end, release, { background = true })
+    return 0
+end
+
+-- @return table { covered, keys }
+function LootProfile:_ScanMissingAutomaticBisOutcomes(logs)
+    local types = SF.LootLogEventTypes or {}
+    local covered = self:_IndexSourceConsistentBisOutcomes(logs)
     local keys = {}
     local queued = {}
-    local function collect(rows)
-        for i = 1, #rows do
-            local log = rows[i]
+    for i = 1, #logs do
+        if lane.running then lane.Step() end
+        local log = logs[i]
+        local eventType = log.GetEventType and log:GetEventType() or log._eventType
+        local data = log.GetEventData and log:GetEventData() or log._data
+        local awardKey = type(data) == "table" and data.awardKey or nil
+        local isLegacyBonus = eventType == types.RC_LOOT_COUNCIL and type(data) == "table" and data.responseId == "BONUS_ROLL"
+        if eventType == types.RC_LOOT_COUNCIL and type(awardKey) == "string" and not queued[awardKey]
+            and (isLegacyBonus or not covered[awardKey]) then
+            queued[awardKey] = true
+            keys[#keys + 1] = awardKey
+        end
+    end
+    return { covered = covered, keys = keys }
+end
+
+function LootProfile:_StartMissingAutomaticBisBackfill(scan)
+    local covered, keys = scan.covered, scan.keys
+    if self._autoBisBackfill then
+        self:_AppendMissingAwardsToAutomaticBisBackfill(covered)
+        local job = self._autoBisBackfill
+        for awardKey in pairs(scan.unchecked or {}) do
+            job.unchecked[awardKey] = true
+        end
+        return self:_PumpAutomaticBisBackfill()
+    end
+    -- Causal order only matters between two or more awards, and usually there
+    -- are none. The current view already holds it, so no extra sort runs.
+    if #keys > 1 then
+        local ordered = self:_CausalHistory()
+        if not ordered then
+            SF.LootDerivation.MarkStale(self)
+            ordered = self:_CausalHistory()
+        end
+        if not ordered then
+            local Sync = SF.LootHelperSync
+            self._autoBisScan = { sessionId = Sync and Sync.state and Sync.state.sessionId, keys = {}, seen = {} }
+            SF.LootDerivation.Request(self, { onPublished = function(profile)
+                profile:ReconcileMissingAutomaticBisOutcomes()
+            end })
+            return 0
+        end
+        local wanted = {}
+        for i = 1, #keys do
+            wanted[keys[i]] = true
+        end
+        local types = SF.LootLogEventTypes or {}
+        local sorted = {}
+        for i = 1, #ordered do
+            local log = ordered[i]
             local eventType = log.GetEventType and log:GetEventType() or log._eventType
             local data = log.GetEventData and log:GetEventData() or log._data
             local awardKey = type(data) == "table" and data.awardKey or nil
-            local isLegacyBonus = eventType == types.RC_LOOT_COUNCIL and type(data) == "table" and data.responseId == "BONUS_ROLL"
-            if eventType == types.RC_LOOT_COUNCIL and type(awardKey) == "string" and not queued[awardKey]
-                and (isLegacyBonus or not covered[awardKey]) then
-                queued[awardKey] = true
-                keys[#keys + 1] = awardKey
+            if eventType == types.RC_LOOT_COUNCIL and awardKey and wanted[awardKey] then
+                wanted[awardKey] = nil
+                sorted[#sorted + 1] = awardKey
             end
         end
+        keys = sorted
     end
-    collect(logs)
-    -- Causal ordering walks the whole history. It only matters between two or
-    -- more awards, and usually there are none.
-    local Identity = SF.LootHelperIdentity
-    if #keys > 1 and Identity and Identity.OrderLogs then
-        keys, queued = {}, {}
-        collect(Identity.OrderLogs(logs))
-    end
-    return self:ReconcileInsertedRCAwards(keys, { silent = true, covered = covered })
+    return self:ReconcileInsertedRCAwards(keys,
+        { silent = true, covered = covered, unchecked = scan.unchecked, scanned = true })
 end
 
 function LootProfile:ApplyRCAutoBisOutcome(rcLog, canonical, opts)
@@ -3559,7 +4172,7 @@ function LootProfile:ApplyRCAutoBisOutcome(rcLog, canonical, opts)
     if not CurrentUserHasEffectiveLocalAdmin(self) then
         return false, "not_admin"
     end
-    if not self:MayWriteAutomaticBisOutcome() then
+    if not self:MayWriteAutomaticBisOutcome(canonical.awardKey) then
         return false, "not_coordinator"
     end
     local Bis = SF.LootHelperBis
@@ -3788,6 +4401,9 @@ function LootProfile:ApplyBisOverride(action, opts)
     if action ~= actions.ASSIGN and action ~= actions.CLEAR
         and action ~= actions.REPLACE and action ~= actions.ASSOCIATE_LEGACY then
         return false, "Invalid Gear Override action."
+    end
+    if SF.LootDerivation.IsUpdating(self) then
+        return false, GearUpdatingText()
     end
     local eventType = SF.LootLogEventTypes.BIS_OVERRIDE
     local eventData = SF.LootLog.GetEventDataTemplate(eventType)
@@ -4178,6 +4794,253 @@ end
 -- Runtime-only notice latch. Kept off the profile table so it is not saved.
 local unsyncedChangeNoted = {}
 
+-- Function Apply admins and member roles from the relationship and admin rows.
+-- Only those rows are replayed, so this stays small on a long history.
+-- @param controlRows table|nil Derivation.ControlRows of this history, if the caller has them
+-- @return nil
+function LootProfile:ApplyControlRows(controlRows)
+    local Identity = SF.LootHelperIdentity
+    local Derivation = SF.LootDerivation
+    if not (Identity and Identity.ApplyCanonicalAdmins and Derivation) then
+        return
+    end
+    Identity.ApplyCanonicalAdmins(self, Derivation.Authority(self, controlRows))
+end
+
+-- Function Apply role, admin, loot mode and Reward Pot rows in history order,
+-- keeping admins already listed. Members named by those rows are added.
+-- @return nil
+function LootProfile:ApplyRowRoles()
+    local Derivation = SF.LootDerivation
+    local types = SF.LootLogEventTypes or {}
+    local roles = SF.MemberRoles
+    local rows = Derivation.ControlRows(self._lootLogs)
+
+    local adminSet = {}
+    for _, admin in ipairs(self._adminUsers or {}) do
+        local norm = NormalizeMemberId(admin)
+        if norm then adminSet[norm] = true end
+    end
+
+    local members = {}
+    for _, member in ipairs(self._members or {}) do
+        local id = NormalizeMemberId((member.GetFullIdentifier and member:GetFullIdentifier()) or member.identifier)
+        if id then members[id] = member end
+    end
+    local added = false
+    local function ensureMember(id)
+        local norm = NormalizeMemberId(id)
+        if not norm then return nil end
+        if not members[norm] and SF.Member and SF.Member.new then
+            local member = SF.Member.new(norm)
+            if member then
+                members[norm] = member
+                self._members = self._members or {}
+                self._members[#self._members + 1] = member
+                added = true
+            end
+        end
+        return members[norm]
+    end
+
+    local lootMode = self._lootMode
+    local startingPot = tonumber(self._rewardPotStartingCopper) or 0
+    local deductionType = self._rewardPotDeductionType
+    local deductionValue = tonumber(self._rewardPotDeductionValue) or 0
+
+    for i = 1, #rows do
+        local log = rows[i]
+        local eventType = (log.GetEventType and log:GetEventType()) or log._eventType
+        local data = (log.GetEventData and log:GetEventData()) or log._data
+        if type(data) == "table" then
+            if eventType == types.LOOT_MODE_CHANGE then
+                if type(data.newMode) == "string" then
+                    lootMode = data.newMode
+                end
+            elseif eventType == types.REWARD_POT_CONFIG_CHANGE then
+                if data.startingPotCopper ~= nil then
+                    startingPot = math.max(0, math.floor(tonumber(data.startingPotCopper) or 0))
+                end
+                if type(data.deductionType) == "string" then
+                    deductionType = data.deductionType
+                end
+                if data.deductionValue ~= nil then
+                    deductionValue = math.max(0, tonumber(data.deductionValue) or 0)
+                end
+            elseif eventType == types.ROLE_CHANGE then
+                local member = ensureMember(data.member)
+                if member and data.newRole and roles then
+                    if data.newRole == roles.ADMIN then
+                        adminSet[NormalizeMemberId(data.member)] = true
+                    elseif data.newRole == roles.MEMBER then
+                        adminSet[NormalizeMemberId(data.member)] = nil
+                    end
+                end
+            elseif eventType == types.ADMIN_ADDED then
+                ensureMember(data.member)
+                adminSet[NormalizeMemberId(data.member) or data.member] = true
+            elseif eventType == types.ADMIN_REMOVED then
+                adminSet[NormalizeMemberId(data.member) or data.member] = nil
+            elseif eventType == types.MAIN_SWAP then
+                ensureMember(data.member)
+                ensureMember(data.sourceMember)
+            elseif eventType == types.CHARACTER_LINK then
+                ensureMember(data.memberA)
+                ensureMember(data.memberB)
+            elseif eventType == types.CHARACTER_UNLINK then
+                ensureMember(data.member)
+            end
+        end
+    end
+
+    if added then
+        table.sort(self._members, function(a, b)
+            local aid = (a.GetFullIdentifier and a:GetFullIdentifier()) or a.identifier or ""
+            local bid = (b.GetFullIdentifier and b:GetFullIdentifier()) or b.identifier or ""
+            return aid < bid
+        end)
+        self._memberById = nil
+    end
+
+    self._adminUsers = {}
+    for adminId in pairs(adminSet) do
+        self._adminUsers[#self._adminUsers + 1] = adminId
+    end
+    table.sort(self._adminUsers)
+
+    if roles then
+        for _, member in ipairs(self._members or {}) do
+            local id = NormalizeMemberId((member.GetFullIdentifier and member:GetFullIdentifier()) or member.identifier)
+            member.role = (id and adminSet[id]) and roles.ADMIN or roles.MEMBER
+        end
+    end
+
+    if self._EnsureOwnerIsAdmin then
+        self:_EnsureOwnerIsAdmin()
+    end
+    -- A grant tied to a link that no longer holds does not count. The admin and
+    -- relationship replay has the last word.
+    if Derivation.InvalidateAuthority then
+        Derivation.InvalidateAuthority(self)
+        self:ApplyControlRows(rows)
+    end
+
+    self._lootMode = lootMode
+    self._rewardPotStartingCopper = startingPot
+    self._rewardPotDeductionType = deductionType
+    self._rewardPotDeductionValue = deductionValue
+    if self._EnsureRewardPotConfig then
+        self:_EnsureRewardPotConfig()
+    end
+end
+
+-- Function Account for one newly stored row in the current view, without
+-- replaying history. Every inserted row comes through here, whatever its type:
+-- any row can change the causal order of the others.
+-- @param lootLog table The stored row
+-- @param inOrder boolean True when no stored row sorts after it
+-- @return boolean True when the view still matches a full replay
+function LootProfile:ApplyRowToView(lootLog, inOrder)
+    local Identity = SF.LootHelperIdentity
+    if not (Identity and Identity.AffectsProjection) then
+        return true
+    end
+    -- False when something already counted causally follows the row, or the
+    -- view cannot tell. Only sums and award pool entries still go on top.
+    local absorbs = Identity.NoteRowOrder(self, lootLog)
+    local eventType = lootLog.GetEventType and lootLog:GetEventType() or lootLog._eventType
+    local projection = self._identityProjection
+    if not Identity.AffectsProjection(eventType) then
+        -- A row replay never reads (a bonus roll, say) is only counted, so it
+        -- is not mistaken for a row the view missed.
+        if projection then
+            projection.unprojected = (tonumber(projection.unprojected) or 0) + 1
+        end
+        return absorbs
+    end
+    if not projection then
+        return false
+    end
+    local types = SF.LootLogEventTypes or {}
+    if not absorbs then
+        inOrder = false
+    end
+    local applied = false
+    if Identity.CanFanOutBalance and Identity.CanFanOutBalance(eventType) then
+        -- Balances are sums, so their place in history does not change them.
+        applied = Identity.FanOutBalance and Identity.FanOutBalance(self, lootLog) or false
+    elseif eventType == types.RAID_CHECK_PRESENCE then
+        applied = Identity.FanOutPresence and Identity.FanOutPresence(self, lootLog, inOrder) or false
+    elseif Identity.CanFanOutItemAware and Identity.CanFanOutItemAware(eventType)
+        -- An award only joins its member's pool, wherever it sorts. Without the
+        -- dependency index that would take a scan of history: leave it to replay.
+        and (inOrder or ((eventType == types.RC_LOOT_COUNCIL or eventType == types.MANUAL_AWARD)
+            and type(self._causalDependents) == "table"))
+    then
+        applied = Identity.FanOutItemAware and Identity.FanOutItemAware(self, lootLog) or false
+    elseif eventType == types.ARMOR_CHANGE and inOrder
+        -- A stored row can already be waiting on this one, such as a gear
+        -- association that arrived before its origin. Replay applies both.
+        and Identity.ItemAwareFanOutSafe and Identity.ItemAwareFanOutSafe(self, lootLog)
+    then
+        applied = Identity.FanOutArmor and Identity.FanOutArmor(self, lootLog) or false
+    end
+    -- Sums and presence counts leave the causal order of awards alone.
+    if applied and not inOrder and Identity.CanFanOutItemAware and Identity.CanFanOutItemAware(eventType) then
+        projection.unordered = true
+    end
+    if not (applied and absorbs) then
+        Identity.MarkViewBehind(self)
+        return false
+    end
+    return true
+end
+
+-- True when the index describes the stored rows.
+function LootProfile:HasCurrentLogIndex()
+    local logs = self._lootLogs or {}
+    local n = #logs
+    if n == 0 then
+        return true
+    end
+    local last = logs[n]
+    local id = last.GetID and last:GetID() or last._id
+    return self._logIndex ~= nil and self._logPositionIndex ~= nil and self._logPositionIndex[id] == n
+end
+
+-- True when every stored row is counted in the identity view.
+function LootProfile:IsIdentityViewCurrent()
+    local projection = self._identityProjection
+    return projection ~= nil and type(projection.orderedLogs) == "table"
+        and #projection.orderedLogs + (tonumber(projection.unprojected) or 0) == #(self._lootLogs or {})
+end
+
+-- The view for relationship questions: the current one, or the relationship
+-- rows alone while the full view is catching up.
+function LootProfile:_IdentityView()
+    local projection = self._identityProjection
+    local Derivation = SF.LootDerivation
+    if not Derivation or (projection and not Derivation.IsStale(self)) then
+        return projection
+    end
+    return Derivation.Authority(self)
+end
+
+-- Where a row belongs in an ordered history.
+function LootProfile:_InsertionIndex(lootLog)
+    local logs = self._lootLogs
+    local low, high = 1, #logs + 1
+    while low < high do
+        local mid = math.floor((low + high) / 2)
+        if self:_CompareLogs(lootLog, logs[mid]) then
+            high = mid
+        else
+            low = mid + 1
+        end
+    end
+    return low
+end
+
 -- Function to add a loot log entry to this profile
 -- @param LootLog lootLog Instance of LootLog to add
 -- @return boolean success
@@ -4190,7 +5053,14 @@ function LootProfile:AddLootLog(lootLog, opts)
         -- Sync will no-op unless there is an active session AND the profileId matches.
         -- Callers that already know sync is ineligible (mismatch, unannounced
         -- Yes-path session) pass skipBroadcast so we do not hit the wrong-profile path.
+        local data = lootLog and (lootLog.GetEventData and lootLog:GetEventData() or lootLog._data)
+        local late = type(data) == "table" and IsLateCapture(self, data.awardKey)
+        -- Without a session for this profile there is nothing to send a late
+        -- capture to, and a backlog would log one refusal per row.
+        local state = SF and SF.LootHelperSync and SF.LootHelperSync.state
+        local unsendable = late and not (state and state.active == true and state.profileId == self._profileId)
         if not opts.skipBroadcast
+            and not unsendable
             and SF
             and SF.LootHelperSync
             and SF.LootHelperSync.BroadcastNewLog
@@ -4218,7 +5088,8 @@ function LootProfile:AddLootLog(lootLog, opts)
                         expectedOffline and " (expected offline; no chat warning)" or ""
                     )
                 end
-                if not expectedOffline then
+                -- A held capture recorded late reaches peers by catch-up.
+                if not expectedOffline and not late then
                     unsyncedChangeNoted[profileId] = unsyncedChangeNoted[profileId] or false
                     if not unsyncedChangeNoted[profileId] and SF.PrintWarning then
                         unsyncedChangeNoted[profileId] = true
@@ -4288,8 +5159,10 @@ function LootProfile:_InsertLog(lootLog, opts)
     self._logById[id] = lootLog
     self._logFingerprintIndex[id] = lootLog:GetFingerprint()
     local previousLast = self._lootLogs[#self._lootLogs]
-    table.insert(self._lootLogs, lootLog)
-    
+    local appendedInOrder = not previousLast or self:_CompareLogs(previousLast, lootLog)
+    local position = appendedInOrder and #self._lootLogs + 1 or self:_InsertionIndex(lootLog)
+    table.insert(self._lootLogs, position, lootLog)
+    self:_NoteRowForAutomaticBisBackfill(lootLog)
     -- Keep authorCounters synced to max seen
     local author = lootLog:GetAuthor()
     local counter = lootLog:GetCounter()
@@ -4317,53 +5190,32 @@ function LootProfile:_InsertLog(lootLog, opts)
     if type(self._causalDependents) == "table" and Identity and Identity.NoteLogCausalDependents then
         Identity.NoteLogCausalDependents(self, lootLog)
     end
-    self:_NoteUnprojectedLog(eventType)
 
-    -- Fan-out is only valid for an in-order append. An out-of-order insert is
-    -- sorted back into history, and Attendance floors at zero, so a live delta
-    -- on the cached total can diverge from a full chronological replay.
-    local appendedInOrder = not previousLast or self:_CompareLogs(previousLast, lootLog)
     if appendedInOrder then
-        self._logPositionIndex = self._logPositionIndex or {}
         self._logPositionIndex[id] = #self._lootLogs
     else
-        table.sort(self._lootLogs, function(a, b)
-            return self:_CompareLogs(a, b)
-        end)
-        self:_RefreshLogPositionIndex()
+        self:_RefreshLogPositionIndex(position)
     end
-    self:_MarkIntegritySummaryDirty()
+    self:_NoteRowsForSyncSummaries({ lootLog })
     self:_NoteLootLogMutation()
-    if Identity and Identity.AffectsProjection and Identity.AffectsProjection(eventType) then
-        if appendedInOrder
-            and Identity.CanFanOutBalance and Identity.CanFanOutBalance(eventType)
-            and Identity.FanOutBalance and Identity.FanOutBalance(self, lootLog)
-        then
-            -- Cached identity totals were updated in O(identity size).
-        elseif appendedInOrder
-            and Identity.CanFanOutItemAware and Identity.CanFanOutItemAware(eventType)
-            and Identity.FanOutItemAware and Identity.FanOutItemAware(self, lootLog)
-        then
-            -- Cached item-aware projection was updated from the appended log.
-        else
-            self:ApplyIdentityProjection({ force = true })
+
+    local Derivation = SF.LootDerivation
+    local isControl = Derivation and Derivation.IsControlType(eventType)
+    if Derivation then
+        if isControl then
+            Derivation.InvalidateAuthority(self)
         end
+        Derivation.NoteRow(self, lootLog, appendedInOrder)
+    end
+    if not self:ApplyRowToView(lootLog, appendedInOrder) then
+        -- Admin and relationship changes take effect now; totals follow.
+        if isControl and Identity.AffectsProjection(eventType) then
+            self:ApplyControlRows()
+        end
+        Derivation.MarkStale(self, { covered = true })
     end
 
     return true
-end
-
--- A row replay never reads (a bonus roll, say) leaves the cached projection
--- current. Count it, so it is not mistaken for a row the projection missed.
-function LootProfile:_NoteUnprojectedLog(eventType)
-    local projection = self._identityProjection
-    local Identity = SF.LootHelperIdentity
-    if type(projection) ~= "table" or not (Identity and Identity.RequiresProfileRebuild) then
-        return
-    end
-    if not Identity.AffectsProjection(eventType) and not Identity.RequiresProfileRebuild(eventType) then
-        projection.unprojected = (tonumber(projection.unprojected) or 0) + 1
-    end
 end
 
 -- True when this profile already recorded an admin grant or removal for memberId.
@@ -4765,13 +5617,23 @@ function LootProfile:ApplyIdentityProjection(opts)
     if not Identity or not Identity.ApplyToProfileMembers then
         return nil
     end
-    if not opts.force and self._identityProjection then
+    -- force replays now, on this thread. Production code leaves it to the job.
+    if opts.force then
+        return Identity.ApplyToProfileMembers(self)
+    end
+    if self._identityProjection then
         if Identity.WriteProjection then
             Identity.WriteProjection(self, self._identityProjection)
         end
+        -- A view saved without its order record cannot judge later rows.
+        -- Recalculate it once.
+        if SF.LootDerivation and Identity.ViewHasOrderProof and not Identity.ViewHasOrderProof(self) then
+            Identity.MarkViewBehind(self)
+            SF.LootDerivation.MarkStale(self, { covered = true })
+        end
         return self._identityProjection
     end
-    return Identity.ApplyToProfileMembers(self)
+    return self:GetIdentityProjection()
 end
 
 local function TouchesOwnerIdentity(profile, memberA, memberB)
@@ -4838,18 +5700,27 @@ function LootProfile:LinkCharacters(memberA, memberB, opts)
         return false, "Failed to record character link."
     end
 
-    local result = self._identityProjection
-    if result and Identity and Identity.IntroducedNewConflict
-        and Identity.IntroducedNewConflict(
-            conflictCountsA,
-            conflictCountsB,
-            Identity.ComponentConflictCounts and Identity.ComponentConflictCounts(result, memberA)
-        )
-        and SF.PrintWarning
-    then
-        SF:PrintWarning("Linked characters share equipment history with overlapping slot usage.")
+    -- Equipment overlap needs the full view, which may still be updating.
+    local function warnOverlap(profile)
+        local view = profile._identityProjection
+        if view and Identity and Identity.IntroducedNewConflict
+            and Identity.IntroducedNewConflict(
+                conflictCountsA,
+                conflictCountsB,
+                Identity.ComponentConflictCounts and Identity.ComponentConflictCounts(view, memberA)
+            )
+            and SF.PrintWarning
+        then
+            SF:PrintWarning("Linked characters share equipment history with overlapping slot usage.")
+        end
+    end
+    if SF.LootDerivation.IsStale(self) then
+        SF.LootDerivation.Request(self, { onPublished = warnOverlap })
+    else
+        warnOverlap(self)
     end
 
+    local result = SF.LootDerivation.Authority(self)
     local linkedIds = (Identity and Identity.ComponentMembers)
         and Identity.ComponentMembers(self._lootLogs, memberA, result)
         or { memberA, memberB }
@@ -4924,8 +5795,7 @@ function LootProfile:ReconcileIdentityAdmins(opts)
     if not Identity or not Identity.Replay then
         return 0
     end
-    local legacyAdmins = Identity.EnsureLegacyCanonicalAdmins and Identity.EnsureLegacyCanonicalAdmins(self) or nil
-    local result = Identity.Replay(self._lootLogs, { owner = self._owner, legacyAdmins = legacyAdmins })
+    local result = SF.LootDerivation.Authority(self)
     local added = 0
     for memberId in pairs(result.simulatedAdmins or {}) do
         if memberId and not self:IsAdminMemberId(memberId) then
@@ -4948,9 +5818,6 @@ function LootProfile:ReconcileIdentityAdmins(opts)
                 end
             end
         end
-    end
-    if added > 0 then
-        self:ApplyIdentityProjection({ force = true })
     end
     return added
 end
@@ -5411,14 +6278,60 @@ function LootProfile:ImportSnapshot(snapshot, opts)
 	return true, inserted, nil
 end
 
--- Function Merge a list of LootLog wire tables into this profile
--- Dedupe by logId; stable sort at the end; update logIndex + authorCounters.
--- @param logTables table array of LootLog wire tables
--- @param opts table|nil passed to LootLog.FromTable/ValidateTable
--- @return number insertedLogs Number of logs newly inserted
-function LootProfile:MergeLogTables(logTables, opts)
-    if type(logTables) ~= "table" then return 0 end
+-- Add new rows to an ordered history. A replaced row may now belong somewhere
+-- else, so it is taken out and merged back with the new ones.
+-- @return number|nil first position that moved; nil means all of them
+function LootProfile:_MergeOrdered(rows, compare, replacedRows, sorted)
+    local logs = self._lootLogs
+    local incoming = rows
+    if #replacedRows > 0 then
+        local moving = {}
+        incoming = {}
+        for i = 1, #replacedRows do
+            moving[replacedRows[i]] = true
+            incoming[#incoming + 1] = replacedRows[i]
+        end
+        for i = 1, #rows do
+            incoming[#incoming + 1] = rows[i]
+        end
+        local kept = 0
+        for i = 1, #logs do
+            local row = logs[i]
+            logs[i] = nil
+            if not moving[row] then
+                kept = kept + 1
+                logs[kept] = row
+            end
+        end
+        sorted = false
+    end
+    if not sorted then
+        SortRows(incoming, compare)
+    end
+    local i, j = #logs, #incoming
+    local k = i + j
+    for n = i + 1, k do
+        logs[n] = false
+    end
+    while j > 0 do
+        if i > 0 and compare(incoming[j], logs[i]) then
+            logs[k] = logs[i]
+            i = i - 1
+        else
+            logs[k] = incoming[j]
+            j = j - 1
+        end
+        k = k - 1
+    end
+    if #replacedRows > 0 then
+        return nil
+    end
+    return i + 1
+end
 
+-- Function Options for parsing wire rows into this profile: the rename and
+-- main swap history that lets an older fingerprint be recognised.
+function LootProfile:PrepareMergeOptions(logTables, opts)
     opts = opts or {}
     if opts.profile == nil then
         opts = CopyTableShallow(opts)
@@ -5448,6 +6361,24 @@ function LootProfile:MergeLogTables(logTables, opts)
             end
         end
     end
+    return opts
+end
+
+-- Function Merge a list of LootLog wire tables into this profile
+-- Dedupe by logId; stable sort at the end; update logIndex + authorCounters.
+-- @param logTables table array of LootLog wire tables
+-- @param opts table|nil passed to LootLog.FromTable/ValidateTable.
+--     parsed = rows already built from logTables, in history order.
+-- @return number insertedLogs Number of logs newly inserted
+function LootProfile:MergeLogTables(logTables, opts)
+    if type(logTables) ~= "table" then return 0 end
+
+    opts = opts or {}
+    -- A background job may have parsed and sorted the rows already.
+    local parsed = opts.parsed
+    if not parsed then
+        opts = self:PrepareMergeOptions(logTables, opts)
+    end
     self._lootLogs = self._lootLogs or {}
     self._logIndex = self._logIndex or {}
     self._logById = self._logById or {}
@@ -5459,14 +6390,22 @@ function LootProfile:MergeLogTables(logTables, opts)
     local replaced = 0
     local dirtySort = false
     local identityDirty = false
+    local controlDirty = false
     local mismatches = {}
     local insertedRcAwardKeys = {}
-    -- The batch sort below replaces per-row ordering. Drop the reverse
-    -- index so the next in-order fan-out rebuilds it once from the result.
-    self._causalDependents = nil
+    local newRows = {}
+    local Identity = SF.LootHelperIdentity
+    local Derivation = SF.LootDerivation
+    local replacedRows = {}
+    local authorMax = {}
 
-    for _, t in ipairs(logTables) do
-        local log, err = SF.LootLog.FromTable(t, opts)
+    for index, t in ipairs(logTables) do
+        local log, err
+        if parsed then
+            log = parsed[index]
+        else
+            log, err = SF.LootLog.FromTable(t, opts)
+        end
         if log then
             local id = log:GetID()
             local incomingFingerprint = log:GetFingerprint()
@@ -5474,7 +6413,7 @@ function LootProfile:MergeLogTables(logTables, opts)
                 self._logIndex[id] = true
                 self._logById[id] = log
                 self._logFingerprintIndex[id] = incomingFingerprint
-                table.insert(self._lootLogs, log)
+                newRows[#newRows + 1] = log
                 inserted = inserted + 1
                 dirtySort = true
                 local incomingEventType = log.GetEventType and log:GetEventType() or log._eventType
@@ -5488,7 +6427,9 @@ function LootProfile:MergeLogTables(logTables, opts)
                 local author = log:GetAuthor()
                 local counter = log:GetCounter()
                 if type(author) == "string" and IsSequentialLogCounter(counter) then
-                    local prev = self:_LogicalAuthorCounterMax(author)
+                    -- Once per author in this batch: it compares every author.
+                    local prev = authorMax[author] or self:_LogicalAuthorCounterMax(author)
+                    authorMax[author] = math.max(prev, counter)
                     if counter > prev then
                         self._authorCounters[author] = counter
                     elseif (self._authorCounters[author] or 0) < prev then
@@ -5498,7 +6439,9 @@ function LootProfile:MergeLogTables(logTables, opts)
 
                 local eventType = log.GetEventType and log:GetEventType() or log._eventType
                 local data = log.GetEventData and log:GetEventData() or log._data
-                self:_NoteUnprojectedLog(eventType)
+                if Derivation and Derivation.IsControlType(eventType) then
+                    controlDirty = true
+                end
                 if eventType == (SF.LootLogEventTypes and SF.LootLogEventTypes.RC_LOOT_COUNCIL)
                     and type(data) == "table"
                     and type(data.awardKey) == "string"
@@ -5519,14 +6462,25 @@ function LootProfile:MergeLogTables(logTables, opts)
                         remoteFingerprint = incomingFingerprint,
                     }
 
+                    local previous = self._logById[id]
                     if opts.allowReplaceExisting and self:_ReplaceLogById(id, log) then
                         replaced = replaced + 1
                         dirtySort = true
-                        local replacedEventType = log.GetEventType and log:GetEventType() or log._eventType
-                        if SF.LootHelperIdentity and SF.LootHelperIdentity.AffectsProjection
-                            and SF.LootHelperIdentity.AffectsProjection(replacedEventType)
-                        then
-                            identityDirty = true
+                        replacedRows[#replacedRows + 1] = log
+                        -- The row that went matters as much as the one that came:
+                        -- two writers' rows can share an id and differ in type.
+                        local both = { log, previous }
+                        for i = 1, #both do
+                            local row = both[i]
+                            local rowType = row.GetEventType and row:GetEventType() or row._eventType
+                            if SF.LootHelperIdentity and SF.LootHelperIdentity.AffectsProjection
+                                and SF.LootHelperIdentity.AffectsProjection(rowType)
+                            then
+                                identityDirty = true
+                            end
+                            if Derivation and Derivation.IsControlType(rowType) then
+                                controlDirty = true
+                            end
                         end
                     end
                 end
@@ -5538,13 +6492,64 @@ function LootProfile:MergeLogTables(logTables, opts)
         end
     end
 
+    if self._autoBisBackfill or self._autoBisScan then
+        for i = 1, #newRows do
+            self:_NoteRowForAutomaticBisBackfill(newRows[i])
+        end
+        for i = 1, #replacedRows do
+            self:_NoteRowForAutomaticBisBackfill(replacedRows[i])
+        end
+    end
     if dirtySort then
-        table.sort(self._lootLogs, function(a, b) return self:_CompareLogs(a, b) end)
-        self:_RefreshLogPositionIndex()
-        self:_MarkIntegritySummaryDirty()
+        local function compare(a, b) return self:_CompareLogs(a, b) end
+        self:_RefreshLogPositionIndex(self:_MergeOrdered(newRows, compare, replacedRows, parsed ~= nil))
+        if #replacedRows > 0 then
+            self:_MarkIntegritySummaryDirty()
+        else
+            self:_NoteRowsForSyncSummaries(newRows)
+        end
         self:_NoteLootLogMutation()
-        if identityDirty then
-            self:ApplyIdentityProjection({ force = true })
+        if type(self._causalDependents) == "table" and Identity and Identity.NoteLogCausalDependents then
+            for i = 1, #newRows do
+                Identity.NoteLogCausalDependents(self, newRows[i])
+            end
+        end
+        if Derivation then
+            if controlDirty then
+                Derivation.InvalidateAuthority(self)
+            end
+            for i = 1, #newRows do
+                Derivation.NoteRow(self, newRows[i], false)
+            end
+        end
+        if Derivation then
+            -- A small batch of sums and awards applies to the current view.
+            -- Rows that change nothing by themselves are only judged for order,
+            -- however many there are. Anything else is replayed in the
+            -- background, as is any swapped row.
+            local current = replaced == 0 and (not identityDirty
+                or (self._identityProjection ~= nil and #newRows <= Derivation.MAX_TAIL_ROWS))
+            if current then
+                for i = 1, #newRows do
+                    if not self:ApplyRowToView(newRows[i], false) then
+                        current = false
+                        break
+                    end
+                end
+            end
+            if not current then
+                if Identity and Identity.MarkViewBehind then
+                    Identity.MarkViewBehind(self)
+                end
+                if controlDirty and identityDirty then
+                    self:ApplyControlRows()
+                end
+                if replaced > 0 then
+                    Derivation.MarkStale(self)
+                else
+                    Derivation.MarkStale(self, { covered = true })
+                end
+            end
         end
     end
 

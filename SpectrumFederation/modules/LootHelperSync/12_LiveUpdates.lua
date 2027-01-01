@@ -38,6 +38,8 @@ function Sync:LiveRelationshipTouchesOwnerIdentity(profile, eventType, eventData
     local owner = (profile.GetOwnerId and profile:GetOwnerId()) or profile._owner
     if Identity and Identity.PreOpTouchesOwner then
         local prefix = incomingLog and Identity.LogsBefore and Identity.LogsBefore(logs, incomingLog) or logs
+        -- Only relationship and role rows decide this.
+        prefix = SF.LootDerivation.ControlRows(prefix)
         return Identity.PreOpTouchesOwner(prefix, eventType, eventData, owner)
     end
     local types = SF.LootLogEventTypes or {}
@@ -277,6 +279,7 @@ function Sync:_LiveRelationshipDomainValid(profile, eventType, eventData, incomi
         local Identity = SF.LootHelperIdentity
         local logs = profile.GetLootLogs and profile:GetLootLogs() or profile._lootLogs or {}
         local prefix = (Identity and Identity.LogsBefore and incomingLog) and Identity.LogsBefore(logs, incomingLog) or logs
+        prefix = SF.LootDerivation.ControlRows(prefix)
         local group = Identity and Identity.ComponentMembers and Identity.ComponentMembers(prefix, eventData.member) or nil
         return type(group) == "table" and #group >= 2
     end
@@ -481,6 +484,11 @@ function Sync:HandleNewLog(sender, payload)
 
     local profileId = payload.profileId
     local logTable = payload.log
+    -- A first import applies rows in arrival order: until its queue is empty,
+    -- later rows join the back of it, whether or not the profile is stored yet.
+    if self.HoldLiveRow and self:HoldLiveRow(sender, payload) then
+        return
+    end
     local eventData = GetLogEventData(logTable)
     local memberId = eventData.member
     local profileBefore = self:FindLocalProfileById(profileId)

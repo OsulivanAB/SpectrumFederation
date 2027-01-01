@@ -165,8 +165,9 @@ Check whether unchanged state can repeatedly emit the same warning, message, or
 notification.
 
 Prefer output tied to meaningful state transitions or appropriate
-deduplication/rate limiting. Do not recommend suppressing useful errors merely
-to make output quiet.
+deduplication/rate limiting. Internal warnings, errors, and diagnostics belong
+in debug logs, never in player chat; do not recommend adding chat output that
+the product owner has not approved.
 
 ## Optional integrations
 

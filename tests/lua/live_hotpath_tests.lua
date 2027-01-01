@@ -325,7 +325,7 @@ do
     local rcLog = profile:GetLogById(profile:GetRCAwardLogId(waiting))
     assert(profile:ApplyRCAutoBisOutcome(rcLog, profile:_CanonicalFromRCAwardLog(rcLog), { silent = true }))
     w:Run(5)
-    equal(scans, 1, "a changed log is scanned once")
+    equal(scans, 0, "an arriving outcome is noted without rescanning history")
     equal(profile._autoBisBackfill, nil, "the backfill finishes")
     local single = 0
     for i = 1, #keys do

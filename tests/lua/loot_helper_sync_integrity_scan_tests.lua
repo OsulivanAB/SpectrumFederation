@@ -101,10 +101,12 @@ loadModule("SpectrumFederation/modules/core.lua")
 loadModule("SpectrumFederation/modules/LootHelper/Members.lua")
 loadModule("SpectrumFederation/modules/LootHelper/LootLogValidators.lua")
 loadModule("SpectrumFederation/modules/LootHelper/LootLogs.lua")
+loadModule("SpectrumFederation/modules/LootHelper/JobLane.lua")
 loadModule("SpectrumFederation/modules/LootHelper/Identity.lua")
 loadModule("SpectrumFederation/modules/LootHelper/SpecWeapons.lua")
 loadModule("SpectrumFederation/modules/LootHelper/Bis.lua")
 loadModule("SpectrumFederation/modules/LootHelper/Profiles.lua")
+loadModule("SpectrumFederation/modules/LootHelper/Derivation.lua")
 loadModule("SpectrumFederation/modules/LootHelper/LootHelper.lua")
 loadModule("SpectrumFederation/modules/LootHelper/SyncProtocol.lua")
 loadModule("SpectrumFederation/modules/LootHelperSync/00_Namespace.lua")
@@ -401,7 +403,15 @@ end
 
 local productionScan = Sync._ScanExactAuthorRange
 local function withOracle(fn)
-    Sync._ScanExactAuthorRange = function(self, pid, a, f, t) return OracleScan(self, pid, a, f, t) end
+    Sync._ScanExactAuthorRange = function(self, pid, a, f, t, _, storedOnly)
+        if not storedOnly then return OracleScan(self, pid, a, f, t) end
+        -- Stored rows only: the original scan with no ignored BiS rows.
+        local kept = self.state._suppressedBisOutcomes
+        self.state._suppressedBisOutcomes = nil
+        local c, m, ck = OracleScan(self, pid, a, f, t)
+        self.state._suppressedBisOutcomes = kept
+        return c, m, ck
+    end
     local ok, a, b, c = pcall(fn)
     Sync._ScanExactAuthorRange = productionScan
     if not ok then error(a, 0) end
@@ -494,6 +504,14 @@ do
                 local nc, nm, nck = Sync:_ScanExactAuthorRange(PROFILE_ID, author, from, to, idx)
                 local lc, lm, lck = Sync:_ScanExactAuthorRange(PROFILE_ID, author, from, to)
                 if oc ~= nc or om ~= nm or ock ~= nck or oc ~= lc or om ~= lm or ock ~= lck then
+                    mismatches = mismatches + 1
+                end
+                local kept = Sync.state._suppressedBisOutcomes
+                Sync.state._suppressedBisOutcomes = nil
+                local sc, sm, sck = OracleScan(Sync, PROFILE_ID, author, from, to)
+                Sync.state._suppressedBisOutcomes = kept
+                local ic, im, ick = Sync:_ScanExactAuthorRange(PROFILE_ID, author, from, to, idx, true)
+                if sc ~= ic or sm ~= im or sck ~= ick then
                     mismatches = mismatches + 1
                 end
             end

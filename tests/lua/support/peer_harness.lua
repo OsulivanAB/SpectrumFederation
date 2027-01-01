@@ -46,10 +46,12 @@ local MODULES = {
     "SpectrumFederation/modules/LootHelper/Members.lua",
     "SpectrumFederation/modules/LootHelper/LootLogValidators.lua",
     "SpectrumFederation/modules/LootHelper/LootLogs.lua",
+    "SpectrumFederation/modules/LootHelper/JobLane.lua",
     "SpectrumFederation/modules/LootHelper/Identity.lua",
     "SpectrumFederation/modules/LootHelper/SpecWeapons.lua",
     "SpectrumFederation/modules/LootHelper/Bis.lua",
     "SpectrumFederation/modules/LootHelper/Profiles.lua",
+    "SpectrumFederation/modules/LootHelper/Derivation.lua",
     "SpectrumFederation/modules/LootHelper/LootHelper.lua",
     "SpectrumFederation/modules/LootHelper/Impersonation.lua",
 }

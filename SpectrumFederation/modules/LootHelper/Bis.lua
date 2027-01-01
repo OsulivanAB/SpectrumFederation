@@ -113,6 +113,19 @@ local AMBIGUOUS_SPECIAL_ITEM = {
     [270909] = true, -- Slumbering Coil Curio
 }
 
+-- Long loops check lane.running so a background import can pause between items.
+-- Outside a job that costs one table read per item. JobLane.lua loads first.
+local lane = SF.LootJobs or {}
+
+local function SortRows(list, less)
+    -- Not tail calls: the caller stays on the stack for error traces.
+    if lane.running then
+        lane.Sort(list, less)
+    else
+        table.sort(list, less)
+    end
+end
+
 local VALID_SLOT = {}
 for i = 1, #Bis.SLOTS do
     VALID_SLOT[Bis.SLOTS[i]] = true
@@ -470,6 +483,10 @@ local function DeactivateAssignment(state, assignmentId)
     local asg = state.assignments[assignmentId]
     if not asg or asg.active ~= true then
         return
+    end
+    -- An incremental caller refreshes the owners it finds here.
+    if state.touched and asg.awardOwner then
+        state.touched[asg.awardOwner] = true
     end
     asg.active = false
     local key = AwardKeyFromRef(asg.awardRef)
@@ -1024,8 +1041,8 @@ end
 
 local function PackPending(board, pending, reserved)
     reserved = reserved or {}
-    table.sort(pending, AssignmentCausal)
-    for i = 1, #pending do
+    SortRows(pending, AssignmentCausal)
+    for i = 1, #pending do if lane.running then lane.Step() end
         local asg = pending[i]
         if board.cells[1] == nil and not reserved[1] then
             board.cells[1] = asg
@@ -1042,8 +1059,8 @@ local function ProjectScopeFamily(assignments, family, reserved)
     local pending = {}
     local names = family == "ring" and RING_SLOTS or TRINKET_SLOTS
     local indexOf = family == "ring" and RING_INDEX or TRINKET_INDEX
-    table.sort(assignments, AssignmentCausal)
-    for i = 1, #assignments do
+    SortRows(assignments, AssignmentCausal)
+    for i = 1, #assignments do if lane.running then lane.Step() end
         local asg = assignments[i]
         if asg.slotBinding == Bis.BINDING.BOUND then
             local idx
@@ -1096,7 +1113,7 @@ local function MergeFamilyBoards(dst, src, reserved)
 end
 
 local function ProjectOrdinarySlot(assignments)
-    table.sort(assignments, AssignmentCausal)
+    SortRows(assignments, AssignmentCausal)
     local occupant = assignments[1]
     local overflow = {}
     for i = 2, #assignments do
@@ -1106,6 +1123,9 @@ local function ProjectOrdinarySlot(assignments)
 end
 
 function Bis.ProjectComponent(state, memberIds, opts)
+    -- One check per call: this runs once per character, and a check on every
+    -- award and assignment costs more than the loops' own work.
+    if lane.running then lane.Step() end
     memberIds = SortedCopy(memberIds)
     local componentSet = ListSet(memberIds)
     local slotsOnly = type(opts) == "table" and opts.slotsOnly == true
@@ -1196,10 +1216,10 @@ function Bis.ProjectComponent(state, memberIds, opts)
     local reservedRing = ReservedFamilyIndices(state, memberIds, "ring")
     local reservedTrinket = ReservedFamilyIndices(state, memberIds, "trinket")
 
-    for gi = 1, #groupOrder do
+    for gi = 1, #groupOrder do if lane.running then lane.Step() end
         local group = grouped[groupOrder[gi]]
         local byFamily = { ring = {}, trinket = {}, ordinary = {}, weapon = {} }
-        for i = 1, #group.assignments do
+        for i = 1, #group.assignments do if lane.running then lane.Step() end
             local asg = group.assignments[i]
             local family = asg.family
             if family == "ring" then
@@ -1280,7 +1300,7 @@ function Bis.ProjectComponent(state, memberIds, opts)
 
     table.sort(weaponOccupants, AssignmentCausal)
     local usedWeapon = {}
-    for i = 1, #weaponOccupants do
+    for i = 1, #weaponOccupants do if lane.running then lane.Step() end
         local asg = weaponOccupants[i]
         local ok = true
         for s = 1, #asg.assignedSlots do
@@ -1398,6 +1418,9 @@ local function CreateAssignment(state, opts)
         active = true,
         rank = opts.rank or 0,
     }
+    if state.touched and asg.awardOwner then
+        state.touched[asg.awardOwner] = true
+    end
     state.assignments[asg.id] = asg
     state.activeByAward[key] = asg.id
     if asg.legacyOriginLogId then
@@ -1754,6 +1777,9 @@ function Bis.ApplyLog(state, log, ctx)
         if not award then
             return
         end
+        if state.touched and award.member then
+            state.touched[award.member] = true
+        end
         award.reversed = true
         state.reversedManual[sourceId] = true
         local activeId = state.activeByAward[key]
@@ -2097,7 +2123,7 @@ function Bis.BuildMemberSlotMap(state, identityOf)
         processed[key] = view
         return view
     end
-    for memberId, group in pairs(identityOf) do
+    for memberId, group in pairs(identityOf) do if lane.running then lane.Step() end
         local view = projectFor(memberId)
         slotsByMember[memberId] = view.slots
         poolByMember[memberId] = view.pool
@@ -2283,7 +2309,7 @@ function Bis.LegacyOriginsForDisplay(state, memberId, identityOf)
     if type(origins) ~= "table" then
         return out
     end
-    for originId, rec in pairs(origins) do
+    for originId, rec in pairs(origins) do if lane.running then lane.Step() end
         if type(rec) == "table" then
             local include = false
             if rec.kind == "local" and rec.member and set[rec.member] then

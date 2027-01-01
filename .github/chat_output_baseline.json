@@ -58,15 +58,6 @@
       "note": ""
     },
     {
-      "path": "SpectrumFederation/modules/LootHelper/Identity.lua",
-      "line": 2810,
-      "kind": "PrintWarning",
-      "signature": "PrintWarning|SF:PrintWarning((\"Loot Helper restored %s from historical logs with no Main Swap lineage. Link it manually if it should share an identity.\"):format(tostring(sou",
-      "enclosing": "Identity.ApplyToProfileMembers",
-      "hotpath_ok": false,
-      "note": ""
-    },
-    {
       "path": "SpectrumFederation/modules/LootHelper/Impersonation.lua",
       "line": 36,
       "kind": "PrintInfo",

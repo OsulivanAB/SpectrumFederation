@@ -113,10 +113,12 @@ loadModule("SpectrumFederation/modules/core.lua")
 loadModule("SpectrumFederation/modules/LootHelper/Members.lua")
 loadModule("SpectrumFederation/modules/LootHelper/LootLogValidators.lua")
 loadModule("SpectrumFederation/modules/LootHelper/LootLogs.lua")
+loadModule("SpectrumFederation/modules/LootHelper/JobLane.lua")
 loadModule("SpectrumFederation/modules/LootHelper/Identity.lua")
 loadModule("SpectrumFederation/modules/LootHelper/SpecWeapons.lua")
 loadModule("SpectrumFederation/modules/LootHelper/Bis.lua")
 loadModule("SpectrumFederation/modules/LootHelper/Profiles.lua")
+loadModule("SpectrumFederation/modules/LootHelper/Derivation.lua")
 loadModule("SpectrumFederation/modules/LootHelper/LootHelper.lua")
 loadModule("SpectrumFederation/modules/LootHelper/Impersonation.lua")
 loadModule("SpectrumFederation/modules/LootHelperSync/00_Namespace.lua")
@@ -1354,8 +1356,10 @@ Sync.state.profileId = "missing-session-profile"
 selectProfile(selectedB)
 assertEq(Integration.GetSessionProfile(), nil, "missing local session profile does not resolve")
 assertEq(Integration.GetSettingsProfile(), nil, "Settings do not fall back to B during an unresolved session")
-assertEq(Integration.HandleHistory(AWARDER, WINNER, historyTable({ id = "1700002600-26" }), "acecomm"), "no_profile", "unresolved session profile fails safely")
+assertEq(Integration.HandleHistory(AWARDER, WINNER, historyTable({ id = "1700002600-26" }), "acecomm"), "held", "a capture waits for the unresolved session profile")
 assertEq(countRCLogs(selectedB), 0, "Case F does not write the selected profile")
+assertEq(#((SF.lootHelperDB.heldCaptures or {})["missing-session-profile"] or {}), 1,
+    "Case F saves it under the session profile")
 
 Sync.state.active = false
 assertEq(Integration.GetSettingsProfile(), selectedB, "Settings use the selected profile when no session is active")
@@ -8138,8 +8142,11 @@ function testStaleBonusProjectionIsDropped()
     local rebuilt = profile:ApplyIdentityProjection()
     local occupied = SF.LootHelperBis.LiveOccupancyFromProjection(rebuilt, WINNER)
     assertEq(occupied.Head, nil, "the rebuilt projection does not keep the bonus helm")
+    local replays = SF.LootHelperIdentity.replayCount
     assertEq(profile:NormalizePersistedLegacyBonusRolls(), 0, "a second normalization does not append")
     assertTrue(type(profile._identityProjection) == "table", "the rebuilt projection stays cached")
+    assertTrue(profile:ApplyIdentityProjection() == rebuilt, "a valid saved projection is reused as it is")
+    assertEq(SF.LootHelperIdentity.replayCount, replays, "reusing it replays nothing")
     local unrelated = makeProfile("UnrelatedProjection")
     unrelated._identityProjection = {
         bis = {

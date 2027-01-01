@@ -34,9 +34,20 @@ end
 -- Get unique authors from logs
 -- @param logs table Array of LootLog objects
 -- @return table Array of {value, label} for dropdown
+-- Histories above this size are filtered over several frames.
+local SLICE_ROWS = 500
+
+local function Pause()
+	local Jobs = SF.LootJobs
+	if Jobs and Jobs.running then
+		Jobs.Step()
+	end
+end
+
 local function GetUniqueAuthors(logs)
 	local authorsSet = {}
 	for _, log in ipairs(logs) do
+		Pause()
 		-- A BiS outcome is shown under its writer or under its source award's
 		-- author, and that award is listed for its own row. Only a writer that
 		-- is not listed yet needs the lookup.
@@ -90,6 +101,7 @@ end
 local function GetUniqueMembers(logs)
 	local membersSet = {}
 	for _, log in ipairs(logs) do
+		Pause()
 		if type(log.GetEventData) == "function" then
 			CollectLogMemberIds(log:GetEventData(), membersSet)
 		end
@@ -606,13 +618,30 @@ function Page:Build(panel)
 	panel.__sfSelectedAuthor = panel.__sfSelectedAuthor or nil
 	panel.__sfSelectedMember = panel.__sfSelectedMember or nil
 
-	local function GetFilteredLogs()
-		local logs = GetAllLogs()
+	local function Selection()
+		return {
+			eventType = panel.__sfSelectedEventType,
+			author = panel.__sfSelectedAuthor,
+			member = panel.__sfSelectedMember,
+		}
+	end
+
+	-- A copy, so rows written while a background pass pauses do not move under it.
+	local function CopyAllLogs()
+		local copy = {}
+		for i, log in ipairs(GetAllLogs()) do
+			copy[i] = log
+		end
+		return copy
+	end
+
+	local function GetFilteredLogs(logs, selection)
 		local filtered = {}
 		
 		local profile = SF:GetActiveProfile()
 		local hidden = (profile and profile.HiddenLootLogIds and profile:HiddenLootLogIds()) or {}
 		for _, log in ipairs(logs) do
+			Pause()
 			-- Safety check: ensure log is a valid object with required methods
 			if type(log) == "table" and 
 			   type(log.GetEventType) == "function" and
@@ -627,20 +656,20 @@ function Page:Build(panel)
 				
 				-- RC Loot Council also includes visible BIS_OUTCOME rows.
 				-- Hidden NOT_BIS and duplicate outcomes are already excluded.
-				if not LogMatchesEventTypeFilter(log:GetEventType(), panel.__sfSelectedEventType) then
+				if not LogMatchesEventTypeFilter(log:GetEventType(), selection.eventType) then
 					include = false
 				end
 				
 				-- Filter by the author shown in the table.
-				if include and panel.__sfSelectedAuthor and DisplayAuthor(log) ~= panel.__sfSelectedAuthor then
+				if include and selection.author and DisplayAuthor(log) ~= selection.author then
 					include = false
 				end
 				
 				-- Filter by member
-					if panel.__sfSelectedMember then
+					if selection.member then
 					local data = type(log.GetEventData) == "function" and (log:GetEventData() or {}) or {}
 					local ids = CollectLogMemberIds(data)
-					if not ids[panel.__sfSelectedMember] then
+					if not ids[selection.member] then
 						include = false
 					end
 				end
@@ -697,25 +726,101 @@ function Page:Build(panel)
 
 	-- Opening the page and resizing it refresh the table several times; the
 	-- filtered list is kept until one of its inputs changes.
-	local lastInputs, lastFiltered
-	local function FilteredLogsForTable()
-		local inputs = FilterInputs()
-		if lastInputs then
-			local same = true
-			for i = 1, #inputs do
-				if inputs[i] ~= lastInputs[i] then
-					same = false
-					break
-				end
-			end
-			if same then
-				return lastFiltered
+	local lastInputs, lastFiltered, lastContext
+	-- Filter lists from the last background pass, and the profile they describe.
+	local options
+	local preparing, updating
+
+	local function InputsMatch(inputs)
+		if not lastInputs then
+			return false
+		end
+		for i = 1, #inputs do
+			if inputs[i] ~= lastInputs[i] then
+				return false
 			end
 		end
-		lastFiltered = GetFilteredLogs()
+		return true
+	end
+
+	local function ShouldSlice()
+		local Jobs = SF.LootJobs
+		return Jobs ~= nil and Jobs.CanSlice() and not Jobs.InJob() and #GetAllLogs() > SLICE_ROWS
+	end
+
+	-- Filter the history and collect the filter choices over several frames,
+	-- then refresh the page once.
+	local function Prepare()
+		local Jobs = SF.LootJobs
+		if preparing or Jobs.HasJob("lootlogs") then
+			return
+		end
+		preparing = true
+		Jobs.Post("lootlogs", function()
+			local profile = SF:GetActiveProfile()
+			local inputs, context, selection = FilterInputs(), ScrollContextKey(), Selection()
+			local logs = CopyAllLogs()
+			return {
+				inputs = inputs,
+				context = context,
+				rows = GetFilteredLogs(logs, selection),
+				options = {
+					profile = profile,
+					authors = GetUniqueAuthors(logs),
+					members = GetUniqueMembers(logs),
+				},
+			}
+		end, function(result)
+			lastInputs, lastContext, lastFiltered = result.inputs, result.context, result.rows
+			options = result.options
+			-- A pass that finished within the call that started it is used there.
+			if not preparing and panel.__sfPageBuilder and (not panel.IsShown or panel:IsShown()) then
+				panel.__sfPageBuilder:Refresh()
+			end
+		end, nil, { urgent = true })
+		preparing = false
+	end
+
+	local function FilterOptions(name, build)
+		if not ShouldSlice() then
+			return build(GetAllLogs())
+		end
+		local profile = SF:GetActiveProfile()
+		if not (options and options.profile == profile) then
+			Prepare()
+		end
+		return options and options.profile == profile and options[name] or {}
+	end
+
+	local function FilteredLogsForTable()
+		updating = false
+		local inputs = FilterInputs()
+		if InputsMatch(inputs) then
+			return lastFiltered
+		end
+		if ShouldSlice() then
+			Prepare()
+			if InputsMatch(FilterInputs()) then
+				return lastFiltered
+			end
+			-- The same filters keep their list until the new one is ready.
+			if lastContext == ScrollContextKey() then
+				return lastFiltered
+			end
+			updating = true
+			return {}
+		end
+		lastFiltered = GetFilteredLogs(GetAllLogs(), Selection())
 		-- Read again: filtering can rebuild a stale projection.
-		lastInputs = FilterInputs()
+		lastInputs, lastContext = FilterInputs(), ScrollContextKey()
 		return lastFiltered
+	end
+
+	local function EmptyText()
+		if updating then
+			return SF.LocaleText and SF.LocaleText("LOOT_VIEW_UPDATING") or "Updating"
+		end
+		return "No logs found matching the selected filters.\n\nCreate a profile and perform actions to see logs here."
 	end
 
 	-- The history is filtered and ordered up front, and a row is formatted the
@@ -777,7 +882,7 @@ function Page:Build(panel)
 								defaultText = "All Authors",
 								width = 190,
 								options = function()
-									return GetUniqueAuthors(GetAllLogs())
+									return FilterOptions("authors", GetUniqueAuthors)
 								end,
 								get = function()
 									return panel.__sfSelectedAuthor
@@ -797,7 +902,7 @@ function Page:Build(panel)
 								defaultText = "All Members",
 								width = 190,
 								options = function()
-									return GetUniqueMembers(GetAllLogs())
+									return FilterOptions("members", GetUniqueMembers)
 								end,
 								get = function()
 									return panel.__sfSelectedMember
@@ -840,7 +945,7 @@ function Page:Build(panel)
 							{ key = "action", label = "Action" },
 							{ key = "author", label = "Author", width = 165 },
 						},
-						emptyText = "No logs found matching the selected filters.\n\nCreate a profile and perform actions to see logs here.",
+						emptyText = EmptyText,
 						getScrollContextKey = ScrollContextKey,
 						getRowSource = GetRowSource,
 					},

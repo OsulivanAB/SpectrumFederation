@@ -313,6 +313,7 @@ function SF:RegisterLootHelperSlashCommands()
         
         -- Delete
         SF.lootHelperDB.profiles[profileId] = nil
+        SF:DiscardHeldProfileWork(profileId)
 	        SF:PrintSuccess(string.format("Deleted profile: %s (ID: %s)", profileName, profileId))
 	        
 	    end, "Delete a loot profile (by name or ID)")

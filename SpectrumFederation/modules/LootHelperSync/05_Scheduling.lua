@@ -129,6 +129,10 @@ function Sync:_ScheduleQueuedRepairRetry(entry, reason)
     if type(entry) ~= "table" then return false end
     entry.queueAttempts = math.max(0, tonumber(entry.queueAttempts) or 0) + 1
     entry.lastQueueFailure = reason
+    -- Twice there was nobody to ask.
+    if reason == "no_targets" and entry.queueAttempts >= 2 and self._NoteUnsuppliedRepair then
+        self:_NoteUnsuppliedRepair(entry.author, entry.fromCounter, entry.toCounter, entry.mode == "integrity")
+    end
     entry.nextAttemptAt = self:_Now() + self:_ComputeQueuedRepairBackoffSec(entry.queueAttempts)
     entry.lastQueuedAt = self:_Now()
     if SF.Debug then
@@ -140,7 +144,7 @@ function Sync:_ScheduleQueuedRepairRetry(entry, reason)
     return true
 end
 
-function Sync:_RemoveQueuedRepair(key)
+function Sync:_RemoveQueuedRepair(key, quiet)
     local queue = self.state and self.state.repairQueue
     if type(queue) ~= "table" or type(key) ~= "string" or key == "" then return false end
     if not queue.items or not queue.items[key] then return false end
@@ -154,13 +158,100 @@ function Sync:_RemoveQueuedRepair(key)
             end
         end
     end
-    if type(self.ConsiderIdentityAdminSideEffects) == "function" then
+    if not quiet and type(self.ConsiderIdentityAdminSideEffects) == "function" then
         local profileId = self.state and self.state.profileId
         if type(profileId) == "string" and profileId ~= "" then
             self:ConsiderIdentityAdminSideEffects(profileId)
         end
     end
     return true
+end
+
+-- Function Drop queued repairs whose rows have since arrived another way, by the
+-- rule that completes a request. Each is looked at again only after history
+-- changes. The history is read on the job lane, and a reading that history or
+-- the entry's evidence moved under is dropped.
+function Sync:_RetireSatisfiedRepairs()
+    if self._retiringRepairs then return end
+    local queue = self.state.repairQueue
+    local profileId, sessionId = self.state.profileId, self.state.sessionId
+    local profile = self:FindLocalProfileById(profileId)
+    if not profile then return end
+    -- Added and replaced rows move the revision. Ignored BiS rows count too.
+    local function historyMark()
+        local mark = tonumber(profile._lootLogRevision) or 0
+        for _ in pairs(self:_SuppressedBisRows(profileId) or {}) do
+            mark = mark + 1
+        end
+        return mark
+    end
+    local read = historyMark()
+    local due, exactAuthors = {}, {}
+    for _, key in ipairs(queue.order) do
+        local entry = queue.items[key]
+        if entry and entry.profileId == profileId and entry.checkedMark ~= read then
+            entry.checkedMark = read
+            due[#due + 1] = entry
+            if entry.mode == "integrity" or entry.exactAuthor then
+                exactAuthors[entry.author] = true
+            end
+        end
+    end
+    if #due == 0 then return end
+
+    local Jobs = SF.LootJobs
+    local function run()
+        local memo, done = {}, {}
+        local index = next(exactAuthors)
+            and self:_BuildExactAuthorIndexInSteps(profileId, exactAuthors, Jobs.Step)
+        for _, entry in ipairs(due) do
+            Jobs.Step()
+            local satisfied
+            if entry.mode == "integrity" or entry.exactAuthor then
+                local proof = { index = index }
+                self:_CopyExpectedWindowEvidence(entry, proof)
+                satisfied = self:_ExactAuthorRangeSatisfied(profileId, entry.author,
+                    entry.fromCounter, entry.toCounter, proof)
+            else
+                local present = self:_PresentCounters(profileId, entry.author, false, memo, Jobs.Step)
+                local counter = entry.fromCounter
+                while counter <= entry.toCounter and present[counter] do
+                    counter = counter + 1
+                end
+                satisfied = counter > entry.toCounter
+            end
+            if satisfied then done[#done + 1] = entry end
+        end
+        return done
+    end
+    local function finish(done)
+        self._retiringRepairs = nil
+        if self.state.sessionId ~= sessionId or self.state.repairQueue ~= queue then return end
+        if self:FindLocalProfileById(profileId) ~= profile or historyMark() ~= read then return end
+        local removed = 0
+        for _, entry in ipairs(done) do
+            -- The mark is cleared when the entry gains evidence.
+            if queue.items[entry.key] == entry and entry.checkedMark == read then
+                self:_RemoveQueuedRepair(entry.key, true)
+                removed = removed + 1
+            end
+        end
+        if removed == 0 then return end
+        if SF.Debug then
+            SF.Debug:Verbose("SYNC", "%d queued repairs are already satisfied", removed)
+        end
+        if type(self.ConsiderIdentityAdminSideEffects) == "function" then
+            self:ConsiderIdentityAdminSideEffects(profileId)
+        end
+        self:_DrainAutomaticBisBackfill()
+    end
+    if not Jobs.CanSlice() then
+        return finish(run())
+    end
+    self._retiringRepairs = true
+    Jobs.Post("retirerepairs:" .. profileId, run, finish, function()
+        self._retiringRepairs = nil
+    end, { background = true })
 end
 
 function Sync:QueueRepairRanges(profileId, ranges, opts)
@@ -253,6 +344,8 @@ function Sync:QueueRepairRanges(profileId, ranges, opts)
                         entry.exactAuthor = true
                     end
                     self:_CopyExpectedWindowEvidence(range, entry)
+                    -- New evidence can be what shows it satisfied.
+                    entry.checkedMark = nil
                     if opts.delaySec then
                         local requestedAt = now + math.max(0, tonumber(opts.delaySec) or 0)
                         if type(entry.nextAttemptAt) ~= "number" or requestedAt < entry.nextAttemptAt then
@@ -435,6 +528,9 @@ function Sync:_ProcessRepairConvergenceTick(trigger)
     if self._ProcessPendingProfileSnapshot then
         self:_ProcessPendingProfileSnapshot()
     end
+    if self._RetireSatisfiedRepairs then
+        self:_RetireSatisfiedRepairs()
+    end
     local processed = 0
     local batchSize = tonumber(self.cfg and self.cfg.convergenceBatchSize) or 2
     local idx = 1
@@ -473,7 +569,8 @@ function Sync:_ProcessRepairConvergenceTick(trigger)
         SF.Debug:Verbose("SYNC", "Repair convergence tick processed %d queued ranges (trigger=%s)", processed, tostring(trigger or "ticker"))
     end
 
-    if (type(queue.order) ~= "table" or #queue.order == 0) and self._DrainAutomaticBisBackfill then
+    -- Does nothing unless a backfill is owed and nothing it waits for is open.
+    if self._DrainAutomaticBisBackfill then
         self:_DrainAutomaticBisBackfill()
     end
 

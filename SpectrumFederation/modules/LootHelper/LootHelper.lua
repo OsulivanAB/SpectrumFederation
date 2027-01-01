@@ -316,14 +316,27 @@ function SF:RehydrateLootHelperDB()
 			if profile.RebuildLogIndex then
 				profile:RebuildLogIndex({ reuseVerifiedFingerprintScan = true })
 			end
+			-- A saved view judges later rows by the dependency index too, which
+			-- the call above drops: restore it while still loading.
+			if profile._identityProjection and self.LootHelperIdentity
+				and self.LootHelperIdentity.RebuildCausalDependents
+			then
+				self.LootHelperIdentity.RebuildCausalDependents(profile)
+			end
 			-- Upgrade path: a 1.5.4 bonus row is already stored, so merge
 			-- dedupe will never insert it again. Followers scan here too.
 			if profile.NormalizePersistedLegacyBonusRolls then
 				profile:NormalizePersistedLegacyBonusRolls()
 			end
+			-- A missing or unfinished view is replayed in the background.
 			if profile.ApplyIdentityProjection then
 				profile:ApplyIdentityProjection()
 			end
+			if profile._derivedStale and self.LootDerivation then
+				-- Not a new change: a job started just above is not restarted.
+				self.LootDerivation.Request(profile, { covered = true })
+			end
+			profile:WarmSyncSummaries()
 
 			-- Ensure owner is admin if you added that helper
 			if profile._EnsureOwnerIsAdmin then
@@ -625,6 +638,20 @@ function SF:DuplicateLootHelperProfile(newName)
 	return true
 end
 
+-- Function Forget what is kept outside a profile for it, once its deletion is
+-- final: captures saved during its import, and rows an import still holds.
+function SF:DiscardHeldProfileWork(profileId)
+	local db = self.lootHelperDB
+	if db and db.heldCaptures then
+		db.heldCaptures[profileId] = nil
+	end
+	local sync = self.LootHelperSync
+	local record = sync and sync.importing and sync.importing[profileId]
+	if record then
+		record.discarded = true
+	end
+end
+
 -- Delete a loot helper profile by ID
 -- @param profileId (string) - Profile ID to delete
 -- @return (boolean, string|nil) - Success status and optional error message
@@ -662,6 +689,7 @@ function SF:DeleteLootHelperProfile(profileId)
 
 	local profileName = profile:GetProfileName()
 	db.profiles[profileId] = nil
+	self:DiscardHeldProfileWork(profileId)
 
 	if SF.Debug then
 		SF.Debug:Info("DATABASE", "Deleted profile: %s (ID: %s)", profileName or "Unknown", profileId)
@@ -827,6 +855,10 @@ function SF:ResetAllLootHelperSettings()
 		profileCount = profileCount + 1
 	end
 
+	db.heldCaptures = nil
+	if self.LootHelperSync and self.LootHelperSync.CancelProfileImports then
+		self.LootHelperSync:CancelProfileImports()
+	end
 	db.profiles = {}
 	db.activeProfileId = nil
 	db.activeProfile = nil

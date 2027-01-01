@@ -33,7 +33,7 @@ These instructions guide GitHub Copilot coding agent and VS Code Agent Mode for 
   - Schema/Store/Apply: `SpectrumFederation/modules/Settings/`
   - Settings UI: `SpectrumFederation/modules/UI/Settings/`
 - Use the built-in debug logger (`SpectrumFederation/modules/debug.lua`) instead of chat spam.
-- User-facing chat output is opt-in and prohibited by default: do not add new normal WoW chat messages unless the task/issue explicitly asks for them or the user explicitly approves. Authorized sites must update `.github/chat_output_baseline.json` via `check_chat_output.py --write-baseline`. See `SpectrumFederation/AGENTS.md` (User-visible messaging).
+- Never output to player-visible WoW chat unless the feature explicitly requires it and the product owner has approved that chat behavior; internal warnings, errors, retries, status, and diagnostics go only to debug logs. Authorized sites must update `.github/chat_output_baseline.json` via `check_chat_output.py --write-baseline`. See `SpectrumFederation/AGENTS.md` (User-visible messaging).
 - Proactively evaluate user-visible output for repetition/spam risk on recurring paths (heartbeats, timers, sync, retries), including duplicate caller/callee reporting. See `SpectrumFederation/AGENTS.md` (User-visible messaging → Anti-spam and repetition).
 - Prefer reusing existing settings controls and renderers; don’t introduce a second settings framework.
 

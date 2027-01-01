@@ -127,6 +127,7 @@ end
 for n, itemId in ipairs({ 19001, 30001, 40001 }) do
     assert(a:Award("Alpha-Garona", "M5-Garona", a:History((at - 5) .. "-" .. n, "M5-Garona", itemId)))
 end
+w:Run(1) -- outcomes are written once any background recalculation publishes
 local templates = {}
 for _, log in ipairs(profile._lootLogs) do
     if log:GetEventType() == "BIS_OUTCOME" then
@@ -175,6 +176,11 @@ while #rows < ROWS do
     end
 end
 profile:MergeLogTables(rows)
+if SF.LootDerivation then
+    SF.LootDerivation.Request(profile)
+    w:Run(1)
+    assert(not SF.LootDerivation.IsStale(profile), "dataset view is not current")
+end
 
 local types = {}
 for _, log in ipairs(profile._lootLogs) do
@@ -219,6 +225,7 @@ local function Give(peer, snapshot)
     peer.SF.lootHelperDB.profiles[pid] = copy
     peer.SF:SetActiveProfileById(pid)
     peer.Sync:RebuildProfile(pid, "baseline_setup")
+    w:Run(1) -- finish any background recalculation the setup started
     return peer
 end
 
@@ -247,6 +254,7 @@ Measure("login", function()
     Watch(peer)
     peer.SF.LootHelperComm.Init = function() end -- no transport to register here
     Unit(peer.SF.InitializeLootHelperDatabase, peer.SF)
+    w:Run(1) -- work that login hands to later frames
     assert(peer.SF.lootHelperDB.profiles[pid]._lootLogs[1].GetID, "not loaded")
     Retire(peer)
 end, "database load and rebuild")
@@ -282,7 +290,11 @@ do
             logTable.getRows()
         end
     end
-    Measure("first UI data", function() Unit(Open) end, "Loot Logs filter lists and table rows; no widgets")
+    Measure("first UI data", function()
+        Unit(Open)
+        w:Run(1) -- a large list is built over later frames
+        Unit(Open)
+    end, "Loot Logs filter lists and table rows; no widgets")
     Measure("repeat UI data", function() Unit(Open) end)
 end
 

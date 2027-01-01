@@ -361,6 +361,11 @@ function Sync:RequestProfileSnapshot(reason, opts)
     if type(self.state.profileId) ~= "string" or self.state.profileId == "" then return false end
     opts = type(opts) == "table" and opts or {}
 
+    -- The profile arrived and is still being imported.
+    if self.IsProfileImporting and self:IsProfileImporting(self.state.profileId) then
+        return false
+    end
+
     -- Lightweight dedupe: don't spam profile requests for same session
     if self.state._profileReqInFlight == self.state.sessionId then
         return false
@@ -650,6 +655,8 @@ function Sync:SendJoinStatus()
     local profileId = self.state.profileId
     if type(profileId) ~= "string" or profileId == "" then return end
     if type(coord) ~= "string" or coord == "" then return end
+    -- Status is sent once the import is stored.
+    if self.IsProfileImporting and self:IsProfileImporting(profileId) then return end
 
     local payloadBase = {
         sessionId       = sid,

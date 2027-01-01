@@ -202,6 +202,10 @@ function Sync:StartHeartbeatSender(reason)
         end
 
         self:BroadcastSessionHeartbeat()
+        -- Still coordinator: broadcasting can relinquish an unauthorized role.
+        if self.state.isCoordinator and self.ReplayHeldWhenCurrent then
+            self:ReplayHeldWhenCurrent(self.state.profileId)
+        end
     end
 
     -- Send one immediately so reconnecting players catch up faster

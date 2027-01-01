@@ -69,9 +69,148 @@ Identity-wide points and Attendance are sums of retained character logs. Attenda
 
 `LootProfile` owns a cached identity projection. Rebuild it when identity-affecting history changes. Profile helpers such as `GetIdentityMembers`, `AreSameIdentity`, `GetIdentityPoints`, `GetIdentityAttendance`, and `GetIdentityArmor` read that cache. Live point and Attendance writes may fan out across the current identity instead of replaying all logs. Full replay remains the convergence path for relationship changes, migration, import, and sync rebuild. Automatic BiS combat assignment keeps class proficiency, spec combat-weapon subclass, and slot occupancy flags distinct. Frozen `BIS_OUTCOME ASSIGNED` rows must stay source-bound to the immutable RC item (`itemString` and `equipLoc` when present) without consulting later `GetItemInfoInstant` or `SpecWeapons` tables. During an active session, automatic `BIS_OUTCOME` writes are coordinator-authoritative, wait for admin-convergence log repairs on start and takeover, and stop once a source-consistent outcome exists for that `awardKey`. Live `BIS_OUTCOME` `NEW_LOG` traffic from anyone except the coordinator is ignored. If that ignored row sits above the local counter prefix, the missing earlier counters are still requested. Repair `AUTH_LOGS` drops a current-session non-coordinator `BIS_OUTCOME` (timestamp at or after `coordEpoch`) and remembers the counter, id, and fingerprint so gap repair and exact-window proof can finish even when other rows in that window were kept; earlier rows and direct snapshot import stay stored. That memory is not advertised. Bulk import still retains historical duplicates. Loot Logs shows the replay `outcomeWinner` under the RC Loot Council category and omits `NOT_BIS`. The displayed author is the source RC awarder when that award resolves; the stored outcome author stays the Spectrum writer. RCLC history with `responseID == "BONUS_ROLL"` is a separate external `BONUS_ROLL` event and does not create `RC_LOOT_COUNCIL` or an automatic BiS row. A legacy `RC_LOOT_COUNCIL` row with that `responseId`, and any `BIS_OUTCOME` sourced from it, is ignored by replay so it does not consume a slot. Gear Override legacy association uses the projected `displayedSlot` when it exists. Live RC integration edits do not push a full `PROFILE_SNAPSHOT`. An ordinary admin proposes `RC_CONFIG_REQ` (RC integration fields only) to the coordinator; the coordinator serializes a monotonic session `seq`, stamps accepted `(rcConfigEpoch, seq)`, and RAID-broadcasts `RC_CONFIG_SET`. Live SET keeps `coordEpoch` as the live session epoch so control admission still works; catch-up replay restates the stored accepted generation instead of rewriting it as `(liveCoordEpoch, seq)`. Peers apply a SET when that accepted generation is newer, or when they must converge an unpublished/dirty equal generation. A non-coordinator edit remains a proposal until that SET; award-time recording, BiS qualification, advertised descriptors, and helper snapshots use accepted configuration only. Unaccepted in-session proposals are discarded when that session ends and do not become `_rcConfigDirty` drafts. Out-of-session edits on an already-accepted generation stay unpublished so they cannot impersonate that generation; the next starter's accepted blob is canonical unless that starter minted their own unpublished edit. Full snapshots stay coordinator/helper-trusted (`NEED_PROFILE` / `PROFILE_SNAPSHOT`) and still carry `rcLootCouncilIntegration`, `rcConfigSeq`, and `rcConfigEpoch` for joiners.
 
-Admin missing-grant reconciliation is coordinator-only, outside silent rebuild, and writes `ADMIN_ADDED` history that records `sourceLogId` of the LINK that implied the grant. Manual Add Admin grants have no `sourceLogId` and are independent of relationships. Replay applies a sourced grant only while that LINK was effective; a skipped/invalid LINK records rejected sourced-grant provenance so a later `adminMembersAtLink` cannot treat that member as legacy/unlogged admin evidence. Unlink does not revoke a previously valid sourced grant. Live `NEW_LOG` rebuilds do not persist unsourced implied grants. Writer-side `LinkCharacters` eager-grants with `sourceLogId`. AUTH_LOGS / snapshot / session-start rebuilds still reconcile sourced grants after advertised history is present. Legacy canonical admins that exist only in profile/snapshot `_adminUsers` (no `ADMIN_ADDED` / `ROLE_CHANGE` grant log) are frozen once as `_legacyCanonicalAdmins` so Replay can authorize their later LINKs without letting a genuinely later `ADMIN_ADDED` authorize older events. Live LINK canonical-admin implication crosses only the pre-link boundary: members joining from a non-admin side receive implied admin, and a later LINK must not blanket-grant a MAIN_SWAP-restored non-admin already on the admin side. Overflow warnings compare per-slot/family conflict counts and fire once when a live LINK increases any count. Effective owner follows the canonical owner's current identity for LINK/UNLINK and loot-mode authorization. `IsCurrentUserOwner` remains canonical. Local `CHARACTER_LINK` / `CHARACTER_UNLINK` creation still requires canonical admin, plus effective owner when the operation touches the owner's identity. Remote live relationship `NEW_LOG` requires the network sender to be the log `_author`; bulk/snapshot/`AUTH_LOGS` repair may relay history authored by other characters. `Identity.Replay` then applies or skips the stored event from the causal prefix so live receipt, bulk repair, and reload converge. Deferred live relationship work is scoped to the session that queued it and is discarded on EndSession, group leave, new session, and persisted-session restore. Same-session coordinator failover may flush that pending work. Historical awards that still name a character missing from the roster (for example RC Loot Council rows after a Main Swap whose `MAIN_SWAP` log never wrote) restore that character as an unlinked shell and warn; they do not invent a target relationship.
+Admin missing-grant reconciliation is coordinator-only, outside silent rebuild, and writes `ADMIN_ADDED` history that records `sourceLogId` of the LINK that implied the grant. Manual Add Admin grants have no `sourceLogId` and are independent of relationships. Replay applies a sourced grant only while that LINK was effective; a skipped/invalid LINK records rejected sourced-grant provenance so a later `adminMembersAtLink` cannot treat that member as legacy/unlogged admin evidence. Unlink does not revoke a previously valid sourced grant. Live `NEW_LOG` rebuilds do not persist unsourced implied grants. Writer-side `LinkCharacters` eager-grants with `sourceLogId`. AUTH_LOGS / snapshot / session-start rebuilds still reconcile sourced grants after advertised history is present. Legacy canonical admins that exist only in profile/snapshot `_adminUsers` (no `ADMIN_ADDED` / `ROLE_CHANGE` grant log) are frozen once as `_legacyCanonicalAdmins` so Replay can authorize their later LINKs without letting a genuinely later `ADMIN_ADDED` authorize older events. Live LINK canonical-admin implication crosses only the pre-link boundary: members joining from a non-admin side receive implied admin, and a later LINK must not blanket-grant a MAIN_SWAP-restored non-admin already on the admin side. Overflow warnings compare per-slot/family conflict counts and fire once when a live LINK increases any count. Effective owner follows the canonical owner's current identity for LINK/UNLINK and loot-mode authorization. `IsCurrentUserOwner` remains canonical. Local `CHARACTER_LINK` / `CHARACTER_UNLINK` creation still requires canonical admin, plus effective owner when the operation touches the owner's identity. Remote live relationship `NEW_LOG` requires the network sender to be the log `_author`; bulk/snapshot/`AUTH_LOGS` repair may relay history authored by other characters. `Identity.Replay` then applies or skips the stored event from the causal prefix so live receipt, bulk repair, and reload converge. Deferred live relationship work is scoped to the session that queued it and is discarded on EndSession, group leave, new session, and persisted-session restore. Same-session coordinator failover may flush that pending work. Historical awards that still name a character missing from the roster (for example RC Loot Council rows after a Main Swap whose `MAIN_SWAP` log never wrote) restore that character as an unlinked shell and note it once in the debug log (never in chat); they do not invent a target relationship.
 
 Fingerprint repair may normalize a sequential log only when a batch/import/snapshot/`AUTH_LOGS` caller opts in. MAIN_SWAP lineage plus ancestor substitution proves the known rewrite bug. When that lineage is missing, an unrostered historical source candidate (for example an RC recipient) may prove the same stale-fingerprint rewrite by reproducing the stored fingerprint from the rewritten payload; the fingerprint is then recomputed for current content and no LINK is invented. Incoming single `NEW_LOG` validation stays strict. Unrelated mismatches and ambiguous candidates are rejected.
+
+### Derived state and background work
+
+Stored log rows are facts. Every writer stores its row before it returns.
+Totals, attendance, gear state and BiS assignments are derived from those rows.
+
+- A row that can be applied exactly is fanned out to the current view at once.
+  Every stored row is judged, whatever its type, because any row can change the
+  causal order of the others. The view records what it counted (`frontier`, saved
+  with it, beside `_causalDependents`). A row that something counted depends on
+  cannot be applied exactly, and neither can anything order-sensitive after it
+  until a replay. Sums and award pool entries still go on at once. A saved view
+  without that record is recalculated once when it is loaded.
+- Anything else marks the view as updating (`_derivedStale`, saved with the
+  profile). `Derivation.lua` replays a copy of the history in a background job
+  and publishes the whole result in one step, then applies rows written
+  meanwhile. Login finishes a recalculation that a reload interrupted.
+- While updating, the last published totals stay visible. No automatic BiS
+  outcome is decided, and gear overrides and manual slot toggles are refused.
+  Admin, relationship and role rows apply at once, so a revocation takes effect
+  before the replay does. A rebuild ends with the canonical admin replay, so a
+  grant tied to a link that does not apply stays off.
+- Automatic BiS outcomes follow history order. A new award waits behind a pending
+  or running backfill, the backfill pauses while the view is updating, and it
+  never moves past an award it could not decide.
+- `JobLane.lua` runs jobs about 2 ms per frame (1 ms in combat). A job pauses
+  only at `Step` points. Use `Jobs.Atomic` around changes other code can see.
+  Never pause inside `pcall`, a sort comparator or a secure hook; Lua 5.1 cannot
+  resume there.
+- Large catch-up batches merge admin and relationship rows first, then the rest
+  in steps of 100 rows, each a complete merge. A sender who loses authority stops
+  the remaining steps, and a snapshot header is then not applied. One snapshot of
+  a profile merges at a time. Until the last step the view counts as updating
+  (`Derivation.IsUpdating`), though no replay is owed.
+- A profile received for the first time is built apart and stored whole. Live
+  rows are held, and RC awards and bonus rolls seen meanwhile are saved in
+  `heldCaptures`. Once it is stored, the held rows are applied, a few per frame.
+  Rows arriving during that join the back of the queue, so they are applied in
+  arrival order. Until it is empty the profile counts as updating, and the
+  coordinator's grants implied by links wait. Then the join status is sent.
+- The queue is only in memory. A session that ends, or a `/reload`, leaves the
+  numbered rows not yet applied to catch-up, which compares numbered rows only.
+  Received RC awards and bonus rolls (counter 0) are therefore also saved in
+  `heldCaptures` until history holds them.
+- The same holds with no queue to join: while the session profile is not stored
+  (after Reset All, or before its snapshot arrives) received awards and bonus
+  rolls are saved, as this client's own captures are. Reset All or deleting the
+  profile clears what was saved until then, not what arrives afterwards.
+- While the session holds, the ordinary checks have the last word on a queued
+  row, and its saved copy is done with.
+- Everything else saved waits until this client's data is current
+  (`ReplayHeldWhenCurrent`). A member checks after a session heartbeat shows
+  nothing missing against what the coordinator advertised. The coordinator
+  checks on its heartbeat tick and when a BiS backfill is due, and must pass
+  `IsIdentityAdminReconcileReady`, which gates its other history-dependent
+  decisions. Either way nothing may be importing or merging, no log request or
+  repair may be open, the view must be current and, for a member, the recording
+  settings advertised for this profile up to date. A login, a reload or a data
+  change records nothing, and neither does anything while there is no session.
+  So an award can appear a heartbeat or more after it was saved, or only at the
+  next session.
+- The same session, coordinator, open-work and settings conditions are checked
+  again before each record, since frames pass between them. A view that is only
+  recalculating does not pause a pass: recording a row often causes that.
+- The coordinator holds its BiS backfill, and so the decision on new awards,
+  until each saved record has been tried once in the session, so that outcomes
+  follow history order. Records saved on other clients are not known to the
+  coordinator, so a newer award can still be decided before them.
+- A missing row that cannot be supplied does not stop automatic BiS for the
+  session. Decisions stop waiting for it once every peer asked has failed to
+  send it, or twice there was nobody to ask (13 to 19 seconds in the test
+  fixtures; longer with more peers to try). This covers the counter ranges that
+  were asked for: a row found missing later, outside them, gets the same
+  attempts first. The rows are still requested, and the saved records keep waiting for complete history.
+  New awards are decided without them, and those decisions stand. A recovered
+  older award for the same slot is then decided after the newer one (overflow),
+  the reverse of what complete history would give. A new coordinator
+  term asks again first. Decisions still wait for the first attempts, admin
+  convergence and imports.
+- A queued repair whose rows arrive another way is dropped on the next repair
+  tick, by the rule that completes a request (a checksum or exact-author repair
+  needs its advertised proof). The check runs on the job lane, and only after
+  history changes or the repair gains evidence. If either happens while it is
+  paused, that reading is not used and the next tick checks again.
+- An ignored BiS outcome from an older peer counts for that peer's advertised
+  history but not for the coordinator's, which does not include it. Either form
+  of an advertised window is accepted as present.
+- A saved record is then judged by the data as it stands: a received row is
+  added only if its sender is still an admin, and this client's own capture only
+  if it is still permitted. A crash, or a client that closes without writing
+  SavedVariables, can still lose saved records.
+- An award handled during a session gets an automatic BiS outcome only from an
+  active session coordinator, silently when it was saved. If the session ends
+  before the view is ready for the decision, the next coordinator of the profile
+  decides.
+- A held capture is removed only once history holds it, or it can never be
+  recorded (filtered by the profile's settings, or invalid). Without the admin
+  grant or roster member it needs, it stays saved and is tried again on a later
+  heartbeat. A capture recorded late is numbered after rows written in the
+  meantime.
+- There is no cap or expiry on held captures. Retries are bounded work, 25 per job
+  turn, but storage is not bounded: captures that are never recordable stay. The
+  debug log says when a profile's saved captures pass 100, 200, 400 and so on.
+- Recording a held capture says nothing in chat, also when its BiS outcome is
+  written later (after a merge or recalculation, or behind a backfill). BiS
+  notices for late captures are debug lines at the 1st, 2nd, 4th and so on. A
+  failed broadcast goes to the debug log.
+- Saved captures belong to their profile. They are discarded when its deletion
+  completes (a deferred deletion only then), not because the profile is not
+  stored yet.
+- A live row is held only if it is a valid row from the session's coordinator or
+  a helper, or from an admin of the incoming profile (including one granted by an
+  earlier held row), or, once the profile is stored, from one of its admins.
+  Only the row is kept, and it passes the ordinary checks again when applied.
+  Rows still waiting are capped at 2,000. Catch-up requests whatever numbered
+  row is not held; an award past the cap is still saved.
+
+Background work is only as good as what it was computed from:
+
+- A new row is applied on top of a pending result. A replaced row (an integrity
+  repair) cannot be, so a running recalculation or award scan is discarded and
+  repeated, and a pending backfill checks the awards of that row again.
+- Reset All cancels imports still being built; they are not stored.
+- A first import is stored only if the snapshot would still be accepted when the
+  build ends: same session, sender in the group and still a trusted route,
+  request still pending.
+- A new row does not restart a queued or running recalculation: the job copies it
+  or applies it to its own result. A replaced row, or a changed header, does.
+- Gear edits and other order-sensitive rows are applied directly only when they
+  also sort after every stored row and name a character already on the roster.
+  Otherwise replay decides order and membership.
+- RC awards and bonus rolls seen while a live session's profile is not stored (before it first arrives, or after Reset All or deletion) are saved and recorded once it is. Reset All and deletion clear only what was saved by then.
+
+The sync summaries, the scan for undecided awards and the Loot Logs list of a
+large history are built the same way. Until its integrity windows are ready a
+client sends none, and peers treat that as no window information. A summary pass
+overtaken by a history change publishes nothing. A BiS outcome that reaches
+history while the award scan runs counts for that scan, so the award is not
+decided twice.
 
 ## Persistence and restoration
 

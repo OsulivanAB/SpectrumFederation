@@ -522,6 +522,10 @@ function Store:ResetAll()
 	local characterDefaults = SF.SettingsSchema and SF.SettingsSchema.CHARACTER_DEFAULTS
 	if not defaults then return false, "No defaults available" end
 
+	if SF.LootHelperSync and SF.LootHelperSync.CancelProfileImports then
+		SF.LootHelperSync:CancelProfileImports()
+	end
+
 	-- Clear current DB but keep the same table reference
 	for k in pairs(self.db) do
 		self.db[k] = nil

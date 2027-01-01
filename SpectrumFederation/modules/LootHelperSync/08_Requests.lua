@@ -408,6 +408,14 @@ function Sync:_FailRequest(req, reason)
         end)
     end
 
+    -- Nobody asked supplied these rows: BiS decisions stop waiting for them.
+    if (reason == "max attempts reached" or reason == "no more targets")
+        and req.meta and self._NoteUnsuppliedRepair
+    then
+        self:_NoteUnsuppliedRepair(req.meta.author, req.meta.fromCounter, req.meta.toCounter,
+            req.meta.integrityRepair)
+    end
+
     local requeued = false
     if req.meta
         and req.meta.backgroundRepair == true
@@ -639,6 +647,12 @@ function Sync:OnRequestTimeout(requestId)
     if type(requestId) ~= "string" or requestId == "" then return end
     local req = self.state.requests and self.state.requests[requestId]
     if not req then return end
+
+    -- The response arrived and is still being merged.
+    if req.processing then
+        self:_ArmRequestTimer(req)
+        return
+    end
 
     self:_MInc("sync.req.timeout.total", 1)
     self:_MInc("sync.req.timeout.kind." .. tostring(req.kind or "UNKNOWN"), 1)

@@ -335,12 +335,16 @@ When you need a new toggle/option:
 
 ## User-visible messaging
 
-User-facing chat output is opt-in.
-**New user-visible chat output is prohibited by default** unless explicitly
-authorized by the owner or requested by an approved issue.
-Do not add new output to normal WoW chat unless:
-1. The task/issue explicitly asks for that message or behavior to be shown in chat; or
-2. The user has explicitly approved adding it.
+**Addon-wide owner rule** (this wording governs where another file is looser):
+
+> Never output to player-visible WoW chat unless the feature explicitly requires
+> it and the product owner has approved that chat behavior. Internal warnings,
+> errors, retries, status, and diagnostic output must go exclusively to debug
+> logs, never to the player's chat window or public/group/guild/whisper
+> messages. Keep diagnostics concise and avoid repeated spam. Preserve
+> explicitly requested user-facing chat features and the invisible addon
+> protocol transport; no new chat behavior without explicit direction.
+
 Do not infer permission because a message seems useful, actionable, important, or error-related.
 If an implementation would benefit from new chat output but the request does not authorize it, ask the user before adding it. If interactive clarification is not possible, do not add the chat output; note the proposed message for the user instead.
 If the information is useful for diagnostics, troubleshooting, or development, use `SF.Debug` rather than normal chat. If it has no diagnostic value, it does not need replacement output at all.
@@ -382,14 +386,14 @@ Pay particular attention when output is reachable from recurring execution: hear
 
 **Choose protection appropriate to the behavior** (not an arbitrary cooldown on every message):
 
-- **State-transition messaging:** notify when a condition *becomes* true, not every time it is observed. Example: compatible → incompatible warns once; subsequent heartbeats while still incompatible stay silent; if compatibility is restored and later breaks again, a new warning is appropriate.
+- **State-transition messaging:** notify when a condition *becomes* true, not every time it is observed. Example: compatible → incompatible is recorded once; subsequent heartbeats while still incompatible stay silent; if compatibility is restored and later breaks again, a new entry is appropriate.
 - **Deduplication:** suppress identical repeats until something meaningful changes. Key by relevant context (player, warning type, protocol/version, item, feature, session, etc.). Do not deduplicate globally when separate occurrences genuinely matter.
 - **Meaningful-change detection:** if repeated processing discovers no new information, do not re-inform the user.
 - **Rate limiting:** use when repeated reminders are useful but should not fire at the underlying event frequency. Prefer state/dedup design first.
 
 Recurring processing (heartbeats, sync ticks, retries) should continue as needed. Suppress **redundant user-visible output**, not necessary processing.
 
-**This does not mean:** hide useful errors, eliminate warnings, make failures silent, suppress genuinely new information, apply long cooldowns to everything, or remove diagnostic logging for development. Distinguish `SF.Debug` diagnostics from normal user-facing output.
+**This does not mean:** lose the record of a failure, suppress genuinely new information in an approved chat feature, apply long cooldowns to everything, or remove diagnostic logging for development. Internal warnings and errors are still recorded, in `SF.Debug` rather than chat.
 
 **Review checklist** (treat obvious uncontrolled spam paths as implementation-quality issues):
 

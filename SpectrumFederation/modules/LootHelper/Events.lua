@@ -41,6 +41,10 @@ function E:Fire(eventName, ...)
 end
 
 function E:NotifyDataChanged(reason, payload)
+    -- A background job changes data over many frames and notifies once at the end.
+    if SF.LootJobs and SF.LootJobs.InJob() then
+        return
+    end
     self:Fire("DATA_CHANGED", reason, payload)
 end
 

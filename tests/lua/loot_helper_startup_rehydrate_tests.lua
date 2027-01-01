@@ -25,7 +25,8 @@ SpectrumFederationDebugDB = { enabled = false, logs = {} }
 local SF = {}
 for _, m in ipairs({
     "NameUtil", "core", "LootHelper/Members", "LootHelper/LootLogValidators", "LootHelper/LootLogs",
-    "LootHelper/Identity", "LootHelper/SpecWeapons", "LootHelper/Bis", "LootHelper/Profiles", "LootHelper/LootHelper", "LootHelper/SyncProtocol",
+    "LootHelper/JobLane", "LootHelper/Identity", "LootHelper/SpecWeapons", "LootHelper/Bis", "LootHelper/Profiles",
+    "LootHelper/Derivation", "LootHelper/LootHelper", "LootHelper/SyncProtocol",
     "LootHelperSync/00_Namespace", "LootHelperSync/01_Constants", "LootHelperSync/02_State",
     "LootHelperSync/05_Scheduling", "LootHelperSync/16_ProfileIntegration",
 }) do

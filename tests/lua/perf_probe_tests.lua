@@ -491,6 +491,32 @@ do
     Probe:Stop()
 end
 
+-- Background jobs are reported by their longest slice -------------------------
+
+do
+    local w, a = World()
+    LoadInto(a, PROBE)
+    local Probe = a.SF.PerfProbe
+    Clocked(a)
+    local now = 0
+    a.env.debugprofilestop = function()
+        now = now + 0.9
+        return now
+    end
+    Probe:Start()
+    local sampler = Sampler(a)
+    local profile = a:Profile()
+    a.SF.LootDerivation.MarkStale(profile)
+    a.SF.LootDerivation.Request(profile)
+    check(not a.SF.LootJobs.IsIdle(), "the job pauses")
+    w:Run(1)
+    sampler.scripts.OnUpdate(sampler, 0.016)
+    check(a.SF.LootJobs.IsIdle() and a.SF.LootJobs.lastJob.frames > 1, "it ran over several frames")
+    check(Find(Probe:Report(), "PERF background job worst slice: n=1 "), "its longest slice is reported")
+    Probe:Stop()
+    equal(#w.errors, 0, "no errors")
+end
+
 -- A backfill goes on from timers, outside every other measured call -----------
 
 do

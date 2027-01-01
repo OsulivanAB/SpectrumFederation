@@ -172,6 +172,8 @@ local function loadModule(path)
     chunk("SpectrumFederation", SF)
 end
 
+loadModule("SpectrumFederation/modules/LootHelper/JobLane.lua")
+loadModule("SpectrumFederation/modules/LootHelper/Derivation.lua")
 loadModule("SpectrumFederation/modules/LootHelperSync/00_Namespace.lua")
 loadModule("SpectrumFederation/modules/LootHelperSync/01_Constants.lua")
 loadModule("SpectrumFederation/modules/LootHelperSync/02_State.lua")
@@ -284,6 +286,10 @@ local function reset(selfName)
         AddLootLog = function()
             return false
         end,
+        HasCurrentLogIndex = function()
+            return true
+        end,
+        ApplyRowRoles = function() end,
     }
     SF.lootHelperDB = { profiles = { [PROFILE] = profile } }
     Sync.state.active = true
