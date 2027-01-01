@@ -2864,6 +2864,116 @@ do
         equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
     end
 
+    -- A row missing further on is asked for like any other, though an older gap
+    -- was given up on.
+    do
+        local world, peer, profile = NewPeer()
+        local profileId = peer.profileId
+        local SF = peer.SF
+        AddRow(peer, "ADMIN_ADDED", { member = "Alpha-Garona" })
+        assert(peer.Sync:StartSession(profileId))
+        world:Run(60)
+        Drain(world, peer)
+        local function FromAdmin(counter)
+            world.now = world.now + 5
+            local row = assert(SF.LootLog.new(SF.LootLogEventTypes.POINT_CHANGE,
+                { member = MEMBERS[4], change = SF.LootLogPointChangeTypes.INCREMENT, amount = 1 },
+                { profile = profile, author = "Alpha-Garona", counter = counter, skipPermission = true }))
+            peer.Sync:HandleNewLog("Alpha-Garona",
+                { sessionId = peer.Sync.state.sessionId, profileId = profileId, log = Wire(row:ToTable()) })
+        end
+        local function Decided(key)
+            local _, count = peer:OutcomeFor(key)
+            return count or 0
+        end
+        FromAdmin(2) -- 1 is missing and stays so
+        world:Run(120)
+        Drain(world, peer)
+        FromAdmin(3) -- nothing new is missing
+        local _, _, first = Award(world, peer, MEMBERS[3], 1001)
+        Drain(world, peer)
+        equal(Decided(first), 1, "new gap: widening the old one holds nothing")
+        FromAdmin(5) -- 4 is newly missing
+        local _, _, second = Award(world, peer, MEMBERS[5], 1002)
+        Drain(world, peer)
+        equal(Decided(second), 0, "new gap: a newly missing row is waited for")
+        world:Run(120)
+        Drain(world, peer)
+        equal(Decided(second), 1, "new gap: until nobody has supplied it either")
+        FromAdmin(6)
+        local _, _, third = Award(world, peer, MEMBERS[6], 1003)
+        Drain(world, peer)
+        equal(Decided(third), 1, "new gap: then neither holds a later award")
+        equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+    end
+
+    -- The missing row arrives by itself while there is nobody to ask. Its queued
+    -- repair is done with and the saved award is recorded.
+    do
+        local world, peer, profile = NewPeer()
+        local profileId = peer.profileId
+        local SF = peer.SF
+        AddRow(peer, "ADMIN_ADDED", { member = "Alpha-Garona" })
+        assert(peer.Sync:StartSession(profileId))
+        world:Run(60)
+        Drain(world, peer)
+        local function FromAdmin(counter)
+            world.now = world.now + 5
+            local row = assert(SF.LootLog.new(SF.LootLogEventTypes.POINT_CHANGE,
+                { member = MEMBERS[4], change = SF.LootLogPointChangeTypes.INCREMENT, amount = 1 },
+                { profile = profile, author = "Alpha-Garona", counter = counter, skipPermission = true }))
+            peer.Sync:HandleNewLog("Alpha-Garona",
+                { sessionId = peer.Sync.state.sessionId, profileId = profileId, log = Wire(row:ToTable()) })
+        end
+        Hold(peer, profileId, world, 1)
+        FromAdmin(2)
+        Beat(world, peer, 4)
+        equal(HeldCount(peer, profileId), 1, "filled gap: the saved award waits while a row is missing")
+        check(#peer.Sync.state.repairQueue.order > 0, "filled gap: the repair is queued")
+        FromAdmin(1)
+        Beat(world, peer, 4)
+        equal(#peer.Sync.state.repairQueue.order, 0, "filled gap: the repair is done with")
+        equal(HeldCount(peer, profileId), 0, "filled gap: the saved award is recorded")
+        equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+    end
+
+    -- A queued checksum repair is retired by the same proof that completes its
+    -- request, and stays while the proof fails.
+    do
+        local world, peer, profile = NewPeer()
+        local profileId = peer.profileId
+        local SF = peer.SF
+        AddRow(peer, "ADMIN_ADDED", { member = "Alpha-Garona" })
+        assert(peer.Sync:StartSession(profileId))
+        world:Run(60)
+        Drain(world, peer)
+        local rows = {}
+        for counter = 1, 2 do
+            world.now = world.now + 5
+            rows[counter] = assert(SF.LootLog.new(SF.LootLogEventTypes.POINT_CHANGE,
+                { member = MEMBERS[4], change = SF.LootLogPointChangeTypes.INCREMENT, amount = 1 },
+                { profile = profile, author = "Alpha-Garona", counter = counter, skipPermission = true }))
+        end
+        local parts = {}
+        for i, row in ipairs(rows) do
+            parts[i] = ("%s=%s"):format(row:GetID(), tostring(row:GetFingerprint()))
+        end
+        local range = { author = "Alpha-Garona", fromCounter = 1, toCounter = 2, mode = "integrity",
+            expectedFromCounter = 1, expectedToCounter = 2, expectedCount = 2, expectedMaxCounter = 2,
+            expectedChecksum = SF.LootLog.RowsChecksum(parts) }
+        assert(peer.Sync:QueueRepairRanges(profileId, { range }, { mode = "integrity" }))
+        local function Deliver(row)
+            assert(profile:AddLootLog(row, { skipPermission = true, skipBroadcast = true }))
+            world:Run(20)
+            Drain(world, peer)
+        end
+        Deliver(rows[1])
+        equal(#peer.Sync.state.repairQueue.order, 1, "checksum repair: it stays while a row is missing")
+        Deliver(rows[2])
+        equal(#peer.Sync.state.repairQueue.order, 0, "checksum repair: it is retired once proven")
+        equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+    end
+
     -- History that cannot be completed keeps saved awards waiting, and does not
     -- hold back the decision on new ones.
     do

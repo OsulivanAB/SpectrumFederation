@@ -1118,6 +1118,50 @@ local function CounterAscending(x, y)
     return x.counter < y.counter
 end
 
+-- Function The same index for the given authors only, built with pauses. Rows are
+-- bucketed by counter, so no large sort has to run in one piece.
+-- @param authors table set of exact author spellings
+-- @param step function called between rows
+function Sync:_BuildExactAuthorIndexInSteps(profileId, authors, step)
+    local index = self:_NewExactAuthorIndex(profileId)
+    index.built, index.byAuthor = true, {}
+    local profile = self:FindLocalProfileById(profileId)
+    if not profile then return index end
+    index.hasProfile = true
+    local buckets, highest = {}, {}
+    for _, log in ipairs(self:_GetProfileLootLogs(profile)) do
+        step()
+        local a = (log.GetAuthor and log:GetAuthor()) or log._author
+        local c = tonumber((log.GetCounter and log:GetCounter()) or log._counter)
+        if a ~= nil and authors[a] and c then
+            c = math.floor(c)
+            local byCounter = buckets[a]
+            if not byCounter then
+                byCounter, highest[a] = {}, c
+                buckets[a] = byCounter
+            end
+            local rows = byCounter[c]
+            if not rows then
+                rows = {}
+                byCounter[c] = rows
+            end
+            rows[#rows + 1] = log
+            highest[a] = math.max(highest[a], c)
+        end
+    end
+    for a, byCounter in pairs(buckets) do
+        local list = { sorted = true }
+        for c = 0, highest[a] do
+            step()
+            for _, log in ipairs(byCounter[c] or {}) do
+                list[#list + 1] = { counter = c, log = log }
+            end
+        end
+        index.byAuthor[a] = list
+    end
+    return index
+end
+
 -- Returns the counter-sorted rows for `author` (or nil) and whether the
 -- profile exists. Builds/sorts lazily.
 local function ExactAuthorIndexRows(self, index, author)
@@ -1700,12 +1744,12 @@ end
 -- Advertised history is satisfied when local retained immutable rows contain
 -- the advertiser's proven filled set. A later raw max is not containment.
 -- Sparse holes are allowed because the checksum is over retained rows.
-function Sync:_ExactAuthorEvidenceSatisfied(profileId, author, expectedWindows)
+function Sync:_ExactAuthorEvidenceSatisfied(profileId, author, expectedWindows, index)
     if type(expectedWindows) ~= "table" or #expectedWindows == 0 then
         return false
     end
     for _, expected in ipairs(expectedWindows) do
-        if not self:_IsAdvertisedExactWindowContained(profileId, author, expected) then
+        if not self:_IsAdvertisedExactWindowContained(profileId, author, expected, index) then
             return false
         end
     end
@@ -1746,7 +1790,7 @@ function Sync:_ExactAuthorRangeSatisfied(profileId, author, fromCounter, toCount
             return false
         end
     end
-    return self:_ExactAuthorEvidenceSatisfied(profileId, author, expectedWindows)
+    return self:_ExactAuthorEvidenceSatisfied(profileId, author, expectedWindows, opts.index)
 end
 
 -- Function Compute missing log ranges given local authorMax and remote authorMax (or detect gaps).
@@ -2702,31 +2746,110 @@ function Sync:ImportProfileInSlices(profile, snapshot, opts, done, released, sti
     end, { background = true })
 end
 
--- Rows are known by their first missing counter, so later rows widening the same
--- gap count as the same. A new coordinator term asks again.
-function Sync:_UnsuppliedRepairKey(author, fromCounter, integrity)
-    if type(author) ~= "string" or not tonumber(fromCounter) then
-        return nil
-    end
-    return ("%s|%d|%s|%s"):format(author, fromCounter, tostring(integrity == true), tostring(self.state.coordEpoch))
+-- Ranges asked for in vain, per author and kind. A new coordinator term asks again.
+function Sync:_UnsuppliedRepairKey(author, integrity)
+    return ("%s|%s|%s"):format(author, tostring(integrity == true), tostring(self.state.coordEpoch))
 end
 
--- Function Remember a missing row that a full attempt did not supply.
-function Sync:_NoteUnsuppliedRepair(author, fromCounter, integrity)
-    local key = self:_UnsuppliedRepairKey(author, fromCounter, integrity)
-    if not key then return end
+-- Function Remember a range that a full attempt did not supply.
+function Sync:_NoteUnsuppliedRepair(author, fromCounter, toCounter, integrity)
+    local from, to = tonumber(fromCounter), tonumber(toCounter)
+    if type(author) ~= "string" or not from or not to or to < from then return end
     self.state._unsuppliedRepairs = self.state._unsuppliedRepairs or {}
-    if not self.state._unsuppliedRepairs[key] and SF.Debug then
-        SF.Debug:Info("SYNC", "Rows from %s at counter %d were not supplied; automatic BiS no longer waits for them",
-            tostring(author), tonumber(fromCounter))
+    local key = self:_UnsuppliedRepairKey(author, integrity)
+    -- Kept sorted and apart, so one pass merges the new range in.
+    local spans = {}
+    for _, span in ipairs(self.state._unsuppliedRepairs[key] or {}) do
+        if span.from <= from and span.to >= to then return end
+        if span.to + 1 < from or span.from - 1 > to then
+            spans[#spans + 1] = span
+        else
+            from, to = math.min(from, span.from), math.max(to, span.to)
+        end
     end
-    self.state._unsuppliedRepairs[key] = true
+    spans[#spans + 1] = { from = from, to = to }
+    table.sort(spans, function(x, y) return x.from < y.from end)
+    self.state._unsuppliedRepairs[key] = spans
+    self.state._unsuppliedVersion = (self.state._unsuppliedVersion or 0) + 1
+    if SF.Debug then
+        SF.Debug:Info("SYNC", "Rows from %s in %d-%d were not supplied; automatic BiS no longer waits for them",
+            tostring(author), tonumber(fromCounter), tonumber(toCounter))
+    end
 end
 
-function Sync:_IsUnsuppliedRepair(author, fromCounter, integrity)
+-- Function Counters held for an author, read once per memo.
+-- @param exact boolean only the author's exact spelling
+-- @param step function|nil called between rows
+function Sync:_PresentCounters(profileId, author, exact, memo, step)
+    local memoKey = (exact and "=" or "~") .. author
+    local present = memo[memoKey]
+    if present then return present end
+    present = {}
+    local matches = {}
+    local function mark(rowAuthor, counter)
+        if type(rowAuthor) ~= "string" then return end
+        local hit = matches[rowAuthor]
+        if hit == nil then
+            hit = rowAuthor == author or (not exact and AuthorsMatch(rowAuthor, author)) or false
+            matches[rowAuthor] = hit
+        end
+        counter = hit and tonumber(counter)
+        if counter then present[math.floor(counter)] = true end
+    end
+    for _, log in ipairs(self:_GetProfileLootLogs(self:FindLocalProfileById(profileId))) do
+        if step then step() end
+        mark((log.GetAuthor and log:GetAuthor()) or log._author, (log.GetCounter and log:GetCounter()) or log._counter)
+    end
+    for _, row in pairs(self:_SuppressedBisRows(profileId) or {}) do
+        mark(row.author, row.counter)
+    end
+    memo[memoKey] = present
+    return present
+end
+
+-- Function Whether a repair has nothing left to try: whatever was not already
+-- asked for in vain is here.
+-- @param item table queued entry or request meta, which remembers the answer
+function Sync:_IsUnsuppliedRepair(item, author, fromCounter, toCounter, integrity, exact, memo)
     local known = self.state._unsuppliedRepairs
-    local key = known and self:_UnsuppliedRepairKey(author, fromCounter, integrity)
-    return key ~= nil and known[key] == true
+    local from, to = tonumber(fromCounter), tonumber(toCounter)
+    if not known or type(author) ~= "string" or not from or not to then return false end
+    local spans = known[self:_UnsuppliedRepairKey(author, integrity)]
+    if not spans then return false end
+    local profileId = self.state.profileId
+    local rows = #self:_GetProfileLootLogs(self:FindLocalProfileById(profileId))
+    if item.settledFrom == from and item.settledTo == to and rows >= item.settledRows then
+        return true
+    end
+    -- A no stands until history grows or more is given up on.
+    local version = self.state._unsuppliedVersion
+    if item.freshFrom == from and item.freshTo == to and item.freshRows == rows
+        and item.freshVersion == version
+    then
+        return false
+    end
+    local function no()
+        item.freshFrom, item.freshTo, item.freshRows, item.freshVersion = from, to, rows, version
+        return false
+    end
+    local present
+    local counter, i = from, 1
+    while counter <= to do
+        local span = spans[i]
+        if span and span.to < counter then
+            i = i + 1
+        elseif span and span.from <= counter then
+            counter = span.to + 1
+        else
+            -- A checksum repair has no missing counter to look for.
+            if integrity then return no() end
+            present = present or self:_PresentCounters(profileId, author, exact, memo)
+            if not present[counter] then return no() end
+            counter = counter + 1
+        end
+    end
+    item.settledFrom, item.settledTo, item.settledRows = from, to, rows
+    return true
 end
 
 -- Function Whether automatic BiS decisions should wait for history. Rows already
@@ -2745,12 +2868,14 @@ function Sync:_AutomaticBisBackfillBlocked(includeUnsupplied)
     if type(conv) == "table" and conv.finished ~= true then
         return true
     end
+    local memo = {}
     local queue = state.repairQueue
     if type(queue) == "table" and type(queue.order) == "table" then
         for _, key in ipairs(queue.order) do
             local entry = queue.items and queue.items[key]
             if includeUnsupplied or not entry
-                or not self:_IsUnsuppliedRepair(entry.author, entry.fromCounter, entry.mode == "integrity")
+                or not self:_IsUnsuppliedRepair(entry, entry.author, entry.fromCounter, entry.toCounter,
+                    entry.mode == "integrity", entry.exactAuthor == true, memo)
             then
                 return true
             end
@@ -2762,7 +2887,8 @@ function Sync:_AutomaticBisBackfillBlocked(includeUnsupplied)
             if kind == "ADMIN_LOG_REQ" or kind == "LOG_REQ" or kind == "NEED_LOGS" then
                 local meta = req.meta
                 if includeUnsupplied or not (meta
-                    and self:_IsUnsuppliedRepair(meta.author, meta.fromCounter, meta.integrityRepair))
+                    and self:_IsUnsuppliedRepair(meta, meta.author, meta.fromCounter, meta.toCounter,
+                        meta.integrityRepair == true, meta.exactAuthor == true, memo))
                 then
                     return true
                 end

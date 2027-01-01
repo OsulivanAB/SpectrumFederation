@@ -412,7 +412,8 @@ function Sync:_FailRequest(req, reason)
     if (reason == "max attempts reached" or reason == "no more targets")
         and req.meta and self._NoteUnsuppliedRepair
     then
-        self:_NoteUnsuppliedRepair(req.meta.author, req.meta.fromCounter, req.meta.integrityRepair)
+        self:_NoteUnsuppliedRepair(req.meta.author, req.meta.fromCounter, req.meta.toCounter,
+            req.meta.integrityRepair)
     end
 
     local requeued = false

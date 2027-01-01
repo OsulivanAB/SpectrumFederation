@@ -143,12 +143,18 @@ Totals, attendance, gear state and BiS assignments are derived from those rows.
 - A missing row that cannot be supplied does not stop automatic BiS for the
   session. Decisions stop waiting for it once every peer asked has failed to
   send it, or twice there was nobody to ask (13 to 19 seconds in the test
-  fixtures; longer with more peers to try). The rows are still requested, and the saved records keep waiting for complete history.
+  fixtures; longer with more peers to try). This covers the counter ranges that
+  were asked for: a row found missing later, outside them, gets the same
+  attempts first. The rows are still requested, and the saved records keep waiting for complete history.
   New awards are decided without them, and those decisions stand. A recovered
   older award for the same slot is then decided after the newer one (overflow),
   the reverse of what complete history would give. A new coordinator
   term asks again first. Decisions still wait for the first attempts, admin
   convergence and imports.
+- A queued repair whose rows arrive another way is dropped on the next repair
+  tick, by the rule that completes a request (a checksum or exact-author repair
+  needs its advertised proof). The check runs on the job lane, and only after
+  history has grown or the repair gained evidence.
 - An ignored BiS outcome from an older peer counts for that peer's advertised
   history but not for the coordinator's, which does not include it. Either form
   of an advertised window is accepted as present.
