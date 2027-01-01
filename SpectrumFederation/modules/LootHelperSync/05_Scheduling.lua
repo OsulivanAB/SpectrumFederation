@@ -169,22 +169,28 @@ end
 
 -- Function Drop queued repairs whose rows have since arrived another way, by the
 -- rule that completes a request. Each is looked at again only after history
--- grows. The history is read on the job lane.
+-- changes. The history is read on the job lane, and a reading that history or
+-- the entry's evidence moved under is dropped.
 function Sync:_RetireSatisfiedRepairs()
     if self._retiringRepairs then return end
     local queue = self.state.repairQueue
     local profileId, sessionId = self.state.profileId, self.state.sessionId
     local profile = self:FindLocalProfileById(profileId)
     if not profile then return end
-    local size = #self:_GetProfileLootLogs(profile)
-    for _ in pairs(self:_SuppressedBisRows(profileId) or {}) do
-        size = size + 1
+    -- Added and replaced rows move the revision. Ignored BiS rows count too.
+    local function historyMark()
+        local mark = tonumber(profile._lootLogRevision) or 0
+        for _ in pairs(self:_SuppressedBisRows(profileId) or {}) do
+            mark = mark + 1
+        end
+        return mark
     end
+    local read = historyMark()
     local due, exactAuthors = {}, {}
     for _, key in ipairs(queue.order) do
         local entry = queue.items[key]
-        if entry and entry.profileId == profileId and entry.checkedSize ~= size then
-            entry.checkedSize = size
+        if entry and entry.profileId == profileId and entry.checkedMark ~= read then
+            entry.checkedMark = read
             due[#due + 1] = entry
             if entry.mode == "integrity" or entry.exactAuthor then
                 exactAuthors[entry.author] = true
@@ -221,9 +227,11 @@ function Sync:_RetireSatisfiedRepairs()
     local function finish(done)
         self._retiringRepairs = nil
         if self.state.sessionId ~= sessionId or self.state.repairQueue ~= queue then return end
+        if self:FindLocalProfileById(profileId) ~= profile or historyMark() ~= read then return end
         local removed = 0
         for _, entry in ipairs(done) do
-            if queue.items[entry.key] == entry then
+            -- The mark is cleared when the entry gains evidence.
+            if queue.items[entry.key] == entry and entry.checkedMark == read then
                 self:_RemoveQueuedRepair(entry.key, true)
                 removed = removed + 1
             end
@@ -337,7 +345,7 @@ function Sync:QueueRepairRanges(profileId, ranges, opts)
                     end
                     self:_CopyExpectedWindowEvidence(range, entry)
                     -- New evidence can be what shows it satisfied.
-                    entry.checkedSize = nil
+                    entry.checkedMark = nil
                     if opts.delaySec then
                         local requestedAt = now + math.max(0, tonumber(opts.delaySec) or 0)
                         if type(entry.nextAttemptAt) ~= "number" or requestedAt < entry.nextAttemptAt then

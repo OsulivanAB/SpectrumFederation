@@ -154,7 +154,8 @@ Totals, attendance, gear state and BiS assignments are derived from those rows.
 - A queued repair whose rows arrive another way is dropped on the next repair
   tick, by the rule that completes a request (a checksum or exact-author repair
   needs its advertised proof). The check runs on the job lane, and only after
-  history has grown or the repair gained evidence.
+  history changes or the repair gains evidence. If either happens while it is
+  paused, that reading is not used and the next tick checks again.
 - An ignored BiS outcome from an older peer counts for that peer's advertised
   history but not for the coordinator's, which does not include it. Either form
   of an advertised window is accepted as present.

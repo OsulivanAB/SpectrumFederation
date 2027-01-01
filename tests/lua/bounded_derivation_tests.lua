@@ -2974,6 +2974,82 @@ do
         equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
     end
 
+    -- The retirement check reads history over several frames. Whatever changes
+    -- while it is paused, it retires nothing on the old reading.
+    for _, change in ipairs({ "row replaced", "newer evidence", "row added" }) do
+        local pauses, pause = 0, 0
+        repeat
+            pause = pause + 1
+            local world, peer, profile = NewPeer()
+            local profileId = peer.profileId
+            local SF = peer.SF
+            AddRow(peer, "ADMIN_ADDED", { member = "Alpha-Garona" })
+            assert(peer.Sync:StartSession(profileId))
+            world:Run(60)
+            Drain(world, peer)
+            local function Row(counter, amount)
+                world.now = world.now + 5
+                return assert(SF.LootLog.new(SF.LootLogEventTypes.POINT_CHANGE,
+                    { member = MEMBERS[4], change = SF.LootLogPointChangeTypes.INCREMENT, amount = amount },
+                    { profile = profile, author = "Alpha-Garona", counter = counter, skipPermission = true }))
+            end
+            local function Evidence(rows)
+                local parts = {}
+                for i, row in ipairs(rows) do
+                    parts[i] = ("%s=%s"):format(row:GetID(), tostring(row:GetFingerprint()))
+                end
+                return { author = "Alpha-Garona", fromCounter = 1, toCounter = 2, mode = "integrity",
+                    expectedFromCounter = 1, expectedToCounter = 2, expectedCount = #rows,
+                    expectedMaxCounter = 2, expectedChecksum = SF.LootLog.RowsChecksum(parts) }
+            end
+            local rows = { Row(1, 1), Row(2, 1) }
+            -- The second repair stays open; judging it comes after the first.
+            assert(peer.Sync:QueueRepairRanges(profileId, { Evidence(rows) }, { mode = "integrity" }))
+            assert(peer.Sync:QueueRepairRanges(profileId,
+                { { author = "Alpha-Garona", fromCounter = 10, toCounter = 11 } }, { mode = "missing" }))
+            for _, row in ipairs(rows) do
+                assert(profile:AddLootLog(row, { skipPermission = true, skipBroadcast = true }))
+            end
+            local queue = peer.Sync.state.repairQueue
+            Settle(world, peer)
+            FakeClock(peer, 0.9)
+            peer.Sync:_RetireSatisfiedRepairs()
+            for _ = 2, pause do Frame(world) end
+            local paused = not peer.SF.LootJobs.IsIdle()
+            if paused then
+                pauses = pauses + 1
+                local newer = Row(2, 2)
+                if change == "row replaced" then
+                    local id = rows[2]:GetID()
+                    local wire = Wire(newer:ToTable())
+                    wire._id = id
+                    peer.Sync:MergeLogs(profileId, { wire }, { allowReplaceExisting = true })
+                    check(profile:GetLogById(id):GetFingerprint() ~= rows[2]:GetFingerprint(),
+                        change .. ": control: the row was replaced")
+                elseif change == "newer evidence" then
+                    peer.Sync:QueueRepairRanges(profileId, { Evidence({ rows[1], newer }) }, { mode = "integrity" })
+                else
+                    Points(peer, MEMBERS[5], true, world.now)
+                end
+                Settle(world, peer)
+                local function Label(text)
+                    return ("%s at pause %d: %s"):format(change, pause, text)
+                end
+                -- An added row leaves the first repair satisfied; the other two
+                -- changes mean it is not.
+                if change ~= "row added" then
+                    equal(#queue.order, 2, Label("the old reading retires nothing"))
+                end
+                peer.Sync:_RetireSatisfiedRepairs()
+                Settle(world, peer)
+                equal(#queue.order, change == "row added" and 1 or 2,
+                    Label("the next pass judges current history"))
+            end
+            equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+        until not paused or pause >= 60
+        check(pauses > 1 and pause < 60, change .. ": control: the pass paused and then finished (" .. pauses .. ")")
+    end
+
     -- History that cannot be completed keeps saved awards waiting, and does not
     -- hold back the decision on new ones.
     do
