@@ -2656,6 +2656,168 @@ do
         equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
     end
 
+    -- Frames pass between one saved record and the next. A session that ends
+    -- there, or history that starts arriving, stops the pass within the batch.
+    for _, case in ipairs({ "session ends", "catch-up opens", "rows arrive" }) do
+        local world, owner, member, profile = Member()
+        local profileId = owner.profileId
+        Grant(owner, profile)
+        Drain(world, member)
+        -- No timer runs between saving them and the pass under test.
+        local captures = Hold(member, profileId, world, 20)
+        FakeClock(member, 0.9)
+        member.Sync:ReplayHeldWhenCurrent(profileId)
+        local frames = 0
+        while HeldCount(member, profileId) > 18 do
+            Frame(world)
+            frames = frames + 1
+            assert(frames < 1000, "nothing is recorded")
+        end
+        local waiting = HeldCount(member, profileId)
+        check(waiting > 0, case .. ": the batch is still running")
+        if case == "session ends" then
+            member.Sync:_ResetSessionState("test_session_end")
+        elseif case == "catch-up opens" then
+            member.Sync.state.requests.open = { kind = "LOG_REQ" }
+        else
+            member.SF.LootDerivation.BeginIntake(profile)
+        end
+        Drain(world, member)
+        equal(HeldCount(member, profileId), waiting, case .. ": the rest stay saved")
+        if case == "catch-up opens" then
+            member.Sync.state.requests.open = nil
+        elseif case == "rows arrive" then
+            member.SF.LootDerivation.EndIntake(profile)
+        end
+        NoClock(member)
+        if case == "session ends" then
+            Beat(world, member) -- the next heartbeat rejoins
+        else
+            member.Sync:ReplayHeldWhenCurrent(profileId)
+            Drain(world, member)
+        end
+        equal(Recorded(member, captures, 1, 20), 20, case .. ": and are recorded later, each")
+        equal(HeldCount(member, profileId), 0, case .. ": nothing is left")
+        equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+    end
+
+    -- Recording settings advertised for another profile say nothing about this one.
+    do
+        local world, peer, profile = NewPeer()
+        local profileId = peer.profileId
+        peer.Sync:_RememberAdvertisedRCConfigGeneration(
+            { profileId = "another-profile", rcConfigSeq = 50, rcConfigEpoch = 50 })
+        equal(peer.Sync:_NeedsRCConfigCatchUp(profile), false, "another profile's settings are not awaited")
+        local captures = Hold(peer, profileId, world, 2)
+        assert(peer.Sync:StartSession(profileId))
+        world:Run(60)
+        Drain(world, peer)
+        equal(Recorded(peer, captures, 1, 2), 2, "a later host records its saved awards")
+        equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+    end
+
+    -- The coordinator's saved award is older than a live one: it takes the slot,
+    -- whether the live award lands while the session is starting or just after.
+    for _, case in ipairs({ { "while starting", 0 }, { "after starting", 12 } }) do
+        local world, peer, profile = NewPeer()
+        local profileId = peer.profileId
+        world.now = world.now + 1
+        local saved = peer.SF.LootLog.BuildRCLootCouncilCanonical(OWNER, MEMBERS[3],
+            peer:History(math.floor(world.now) .. "-901", MEMBERS[3], 1001))
+        peer.SF.lootHelperDB.heldCaptures = { [profileId] = { { kind = "award", canonical = saved } } }
+        assert(peer.Sync:StartSession(profileId))
+        if case[2] > 0 then
+            world:Run(case[2])
+            Settle(world, peer)
+        end
+        local _, _, live = Award(world, peer, MEMBERS[3], 1002)
+        world:Run(60)
+        Drain(world, peer)
+        CheckOrderedOutcomes(peer, saved.awardKey, live, "saved " .. case[1])
+        equal(HeldCount(peer, profileId), 0, "saved " .. case[1] .. ": nothing is left")
+        CheckMatchesReference(peer, "saved " .. case[1])
+        equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+    end
+
+    -- A view still recalculating when the session starts delays the saved award
+    -- only until it is current, not until a later heartbeat tick.
+    do
+        local world, peer, profile = NewPeer()
+        local profileId = peer.profileId
+        local captures = Hold(peer, profileId, world, 1)
+        assert(peer.Sync:StartSession(profileId))
+        peer.SF.LootDerivation.BeginIntake(profile)
+        world:Run(12)
+        Settle(world, peer)
+        equal(HeldCount(peer, profileId), 1, "view not current: the saved award waits")
+        peer.SF.LootDerivation.EndIntake(profile)
+        Drain(world, peer)
+        equal(Recorded(peer, captures, 1, 1), 1, "and goes in once it is, before the next tick")
+        equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+    end
+
+    -- History that cannot be completed keeps saved awards waiting, and does not
+    -- hold back the decision on new ones.
+    do
+        local world, peer, profile = NewPeer()
+        local profileId = peer.profileId
+        local captures = Hold(peer, profileId, world, 1)
+        assert(peer.Sync:StartSession(profileId))
+        peer.Sync.state.adminStatuses["Alpha-Garona"] = { authorMax = { ["Alpha-Garona"] = 5 } }
+        local _, _, live = Award(world, peer, MEMBERS[4], 1002)
+        world:Run(60)
+        Drain(world, peer)
+        -- Nothing is left to fetch from anyone, and rows are still missing.
+        peer.Sync.state.adminStatuses["Alpha-Garona"] = { authorMax = { ["Alpha-Garona"] = 5 } }
+        peer.Sync.state.repairQueue.order, peer.Sync.state.repairQueue.items = {}, {}
+        peer.Sync.state.requests = {}
+        peer.Sync:ReplayHeldWhenCurrent(profileId)
+        Drain(world, peer)
+        equal(HeldCount(peer, profileId), 1, "incomplete history: the saved award waits")
+        print("DBG", peer.Sync.state._bisBackfillPendingReason, peer.Sync.state._savedSettledSessionId, peer.Sync.state.sessionId,
+            peer.Sync:_AutomaticBisBackfillBlocked(), peer.Sync.state._adminConvergence and peer.Sync.state._adminConvergence.finished,
+            peer.Sync:IsIdentityAdminReconcileReady(profileId))
+        local _, count = peer:OutcomeFor(live)
+        equal(count, 1, "incomplete history: a new award is still decided")
+        equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+    end
+
+    -- An older peer's BiS outcome is ignored, and a later row of theirs lands in
+    -- the same window. History is still complete.
+    do
+        local world, peer, profile = NewPeer()
+        local profileId = peer.profileId
+        local SF = peer.SF
+        AddRow(peer, "ADMIN_ADDED", { member = "Alpha-Garona" })
+        assert(peer.Sync:StartSession(profileId))
+        world:Run(60)
+        Settle(world, peer)
+        local _, _, first = Award(world, peer, MEMBERS[3], 1001)
+        Drain(world, peer)
+        local data
+        for _, row in ipairs(profile._lootLogs) do
+            if row:GetEventType() == "BIS_OUTCOME" then data = row:GetEventData() end
+        end
+        local function Send(kind, eventData, counter)
+            world.now = world.now + 1
+            local row = assert(SF.LootLog.new(SF.LootLogEventTypes[kind], eventData,
+                { profile = profile, author = "Alpha-Garona", counter = counter, skipPermission = true }))
+            peer.Sync:HandleNewLog("Alpha-Garona",
+                { sessionId = peer.Sync.state.sessionId, profileId = profileId, log = Wire(row:ToTable()) })
+        end
+        Send("BIS_OUTCOME", data, 1)
+        Send("POINT_CHANGE", { member = MEMBERS[3], change = SF.LootLogPointChangeTypes.INCREMENT, amount = 1 }, 2)
+        Drain(world, peer)
+        check(peer.Sync:_SuppressedBisRows(profileId) ~= nil, "the older peer's outcome is ignored")
+        peer.Sync:BroadcastSessionHeartbeat()
+        Drain(world, peer)
+        check(peer.Sync:IsIdentityAdminReconcileReady(profileId), "ignored row: history is still complete")
+        local captures = Hold(peer, profileId, world, 1)
+        Beat(world, peer)
+        equal(Recorded(peer, captures, 1, 1), 1, "ignored row: a saved award is recorded")
+        equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+    end
+
     -- An award taken while the view is updating, in a session that ends before
     -- the view is ready, is recorded without a BiS decision.
     do
@@ -2726,7 +2888,8 @@ do
         local allowed = member.Sync.IsBulkTransferAllowed
         member.SF.LootDerivation.BeginIntake(profile)
         if case == "late" then
-            member.Sync:RetryHeldCaptures(profileId)
+            -- The writer itself: a pass pauses while rows are still arriving.
+            check(member.Sync:ReplayHeldCapture(profileId, 1), "late: recorded while the view is updating")
         else
             assert(profile:TryAddRCLootCouncilAward(third))
         end

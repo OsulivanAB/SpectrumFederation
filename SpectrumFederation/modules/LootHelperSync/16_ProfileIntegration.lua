@@ -335,6 +335,11 @@ function Sync:_RememberAdvertisedRCConfigGeneration(payload)
     if type(payload) ~= "table" then
         return
     end
+    local profileId = payload.profileId or self.state.profileId
+    if profileId ~= self.state.advertisedRcConfigProfileId then
+        self.state.advertisedRcConfigProfileId = profileId
+        self.state.advertisedRcConfigSeq, self.state.advertisedRcConfigEpoch = nil, nil
+    end
     if type(payload.rcConfigSeq) == "number" then
         self.state.advertisedRcConfigSeq = math.floor(payload.rcConfigSeq)
     end
@@ -344,7 +349,13 @@ function Sync:_RememberAdvertisedRCConfigGeneration(payload)
 end
 
 function Sync:_NeedsRCConfigCatchUp(profile)
-    if not profile then
+    -- A coordinator's own settings are the session's. An advertisement counts
+    -- only for the profile it came with.
+    if not profile or (self.state and self.state.isCoordinator) then
+        return false
+    end
+    local advertisedFor = self.state and self.state.advertisedRcConfigProfileId
+    if advertisedFor and advertisedFor ~= profile:GetProfileId() then
         return false
     end
     local advSeq = tonumber(self.state and self.state.advertisedRcConfigSeq)
@@ -1139,7 +1150,7 @@ end
 -- row (for example :30) must not complete an earlier window (1..25).
 -- `index` (optional, from _NewExactAuthorIndex) replaces the full-history scan
 -- with a lookup; results are identical either way.
-function Sync:_ScanExactAuthorRange(profileId, author, fromCounter, toCounter, index)
+function Sync:_ScanExactAuthorRange(profileId, author, fromCounter, toCounter, index, storedOnly)
     local count, maxInRange = 0, 0
     local rows = {}
     local seenIds = {}
@@ -1193,7 +1204,7 @@ function Sync:_ScanExactAuthorRange(profileId, author, fromCounter, toCounter, i
 
     -- Current-session non-coordinator BIS_OUTCOME rows are not stored, but
     -- their id and fingerprint still belong to the advertiser's window.
-    local suppressed = self:_SuppressedBisRows(profileId)
+    local suppressed = not storedOnly and self:_SuppressedBisRows(profileId) or nil
     if suppressed then
         for _, row in pairs(suppressed) do
             if type(row) == "table" and row.author == author and not seenIds[row.id] then
@@ -1569,17 +1580,15 @@ function Sync:_LocalFrontierMatchesAdvertisedWindow(profileId, author, window, i
     if filledTo < fromCounter then
         return expectedCount == 0
     end
-    local count, maxInRange, checksum = self:_ScanExactAuthorRange(profileId, author, fromCounter, filledTo, index)
-    if expectedCount ~= nil and count ~= expectedCount then
-        return false
+    local function matches(storedOnly)
+        local count, maxInRange, checksum =
+            self:_ScanExactAuthorRange(profileId, author, fromCounter, filledTo, index, storedOnly)
+        return (expectedCount == nil or count == expectedCount)
+            and (expectedMax == nil or expectedMax <= 0 or maxInRange == expectedMax)
+            and (expectedChecksum == nil or checksum == expectedChecksum)
     end
-    if expectedMax ~= nil and expectedMax > 0 and maxInRange ~= expectedMax then
-        return false
-    end
-    if expectedChecksum ~= nil and checksum ~= expectedChecksum then
-        return false
-    end
-    return true
+    -- An advertiser may hold the BiS rows this client ignored, or not.
+    return matches(false) or (self:_SuppressedBisRows(profileId) ~= nil and matches(true))
 end
 
 function Sync:_IsAdvertisedExactWindowContained(profileId, author, window, index)
@@ -2325,18 +2334,18 @@ function Sync:RetryHeldCaptures(profileId)
         return
     end
     self._captureRunning[profileId] = true
-    local recorded, index = false, nil
-    local sessionId = self.state.sessionId
-    -- @return boolean true once every capture has been tried, or the data this
-    -- pass was cleared against is no longer current; a later heartbeat resumes
+    local recorded, paused, index = false, false, nil
+    local sessionId, coordinator = self.state.sessionId, self.state.coordinator
+    -- @return boolean true once every capture has been tried, or replay is no
+    -- longer allowed; a later heartbeat resumes
     local function turn()
-        if not (self.state.active and self.state.sessionId == sessionId and self.state.profileId == profileId)
-            or self:_HasOpenHistoryWork(profileId)
-        then
-            return true
-        end
         local handled = 0
         while handled < self.CAPTURE_RETRY_BATCH do
+            -- Before each one: the frames between them can change the answer.
+            if not self:_MayReplayHeld(profileId, sessionId, coordinator) then
+                paused = true
+                return true
+            end
             if not index then
                 if not self._captureAgain[profileId] then
                     return true
@@ -2375,6 +2384,9 @@ function Sync:RetryHeldCaptures(profileId)
         if recorded and SF.LootHelperEvents and SF.LootHelperEvents.NotifyDataChanged then
             SF.LootHelperEvents:NotifyDataChanged("SYNC:CAPTURES", { profileId = profileId })
         end
+        if not paused or count == 0 then
+            self:_SettleSavedRecords(sessionId)
+        end
     end
     if not Jobs.CanSlice() then
         Jobs.CallOut(function()
@@ -2405,11 +2417,46 @@ function Sync:_HasOpenHistoryWork(profileId)
         or self:_AutomaticBisBackfillBlocked()
 end
 
+-- Function Whether saved records may be recorded at this moment: the same session
+-- and coordinator, nothing still arriving and current settings. A view that is
+-- only recalculating does not count: recording a saved row often causes that.
+function Sync:_MayReplayHeld(profileId, sessionId, coordinator)
+    local state = self.state
+    if not (state.active and state.sessionId == sessionId and state.profileId == profileId
+        and state.coordinator == coordinator) or self:_HasOpenHistoryWork(profileId)
+    then
+        return false
+    end
+    local profile = self:FindLocalProfileById(profileId)
+    return profile ~= nil and not SF.LootDerivation.IsTakingRows(profile)
+        -- The settings that decide what is recorded.
+        and not self:_NeedsRCConfigCatchUp(profile)
+end
+
+-- Function Saved records the coordinator has not yet tried in this session. The
+-- owed BiS backfill waits for them, so outcomes follow history order.
+function Sync:_SavedRecordsOwed()
+    local state = self.state
+    local held = SF.lootHelperDB and SF.lootHelperDB.heldCaptures
+    return state.isCoordinator == true and state._savedSettledSessionId ~= state.sessionId
+        and held ~= nil and state.profileId ~= nil and held[state.profileId] ~= nil
+end
+
+-- Function Stop holding BiS decisions for saved records in this session: each was
+-- tried, or history cannot currently be made complete.
+function Sync:_SettleSavedRecords(sessionId)
+    local state = self.state
+    if state.isCoordinator and state.sessionId == sessionId and state._savedSettledSessionId ~= sessionId then
+        state._savedSettledSessionId = sessionId
+        self:_DrainAutomaticBisBackfill()
+    end
+end
+
 -- Function The one gate for saved captures and rows: record them once this
--- client's data is current. Call it only from the session heartbeat: a member
--- after finding nothing missing against what the coordinator advertised, or the
--- coordinator on its own tick, which makes its completeness check here, a few
--- rows per frame. With no session, or behind, they stay saved.
+-- client's data is current. A member calls it after a heartbeat shows nothing
+-- missing. The coordinator calls it on its heartbeat tick and when a BiS
+-- backfill is due, and makes its completeness check here, a few rows per frame.
+-- With no session, or behind, they stay saved.
 function Sync:ReplayHeldWhenCurrent(profileId)
     local db = SF.lootHelperDB
     local held = db and db.heldCaptures and db.heldCaptures[profileId]
@@ -2424,12 +2471,11 @@ function Sync:ReplayHeldWhenCurrent(profileId)
                 #held, tostring(profileId))
         end
     end
+    local sessionId, coordinator = self.state.sessionId, self.state.coordinator
+    -- A pass also starts only from a current view.
     local function ready()
-        local profile = self:FindLocalProfileById(profileId)
-        return profile and not self:_HasOpenHistoryWork(profileId)
-            and not SF.LootDerivation.IsUpdating(profile)
-            -- The settings that decide what is recorded.
-            and not self:_NeedsRCConfigCatchUp(profile)
+        return self:_MayReplayHeld(profileId, sessionId, coordinator)
+            and not SF.LootDerivation.IsUpdating(self:FindLocalProfileById(profileId))
     end
     if not ready() then
         return wait()
@@ -2443,13 +2489,18 @@ function Sync:ReplayHeldWhenCurrent(profileId)
     if self._readyChecking[profileId] then
         return
     end
-    local sessionId = self.state.sessionId
     local function decide(complete)
         self._readyChecking[profileId] = nil
-        if complete and self.state.sessionId == sessionId and ready() then
+        if not ready() then
+            return wait()
+        end
+        if complete then
             return self:RetryHeldCaptures(profileId)
         end
+        -- Nothing is left to fetch and history is still incomplete. The records
+        -- keep waiting; new awards are not held for them.
         wait()
+        self:_SettleSavedRecords(sessionId)
     end
     if not Jobs.CanSlice() then
         return decide(self:IsIdentityAdminReconcileReady(profileId))
@@ -2696,6 +2747,16 @@ function Sync:_DrainAutomaticBisBackfill()
     if self:_AutomaticBisBackfillBlocked() then
         return 0
     end
+    if self:_SavedRecordsOwed() then
+        local profileId = self.state.profileId
+        local profile = self:FindLocalProfileById(profileId)
+        if profile and not (self._captureRunning and self._captureRunning[profileId]) then
+            SF.LootDerivation.WhenCurrent(profile, "heldreplay", function()
+                self:ReplayHeldWhenCurrent(profileId)
+            end)
+        end
+        return 0
+    end
     local reason = self.state._bisBackfillPendingReason
     self.state._bisBackfillPendingReason = nil
     if self.BackfillAutomaticBisOnPromotion then
@@ -2715,6 +2776,11 @@ function Sync:BackfillAutomaticBisOnPromotion(wasCoordinator, reason)
     end
     local profile = self:FindLocalProfileById(self.state.profileId)
     if not (profile and profile.ReconcileMissingAutomaticBisOutcomes) then
+        return 0
+    end
+    if self:_SavedRecordsOwed() then
+        self.state._bisBackfillPendingReason = reason or "saved-records"
+        self:_DrainAutomaticBisBackfill()
         return 0
     end
     local wrote = profile:ReconcileMissingAutomaticBisOutcomes() or 0

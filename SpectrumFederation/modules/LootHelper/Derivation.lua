@@ -116,6 +116,11 @@ function Derivation.EndIntake(profile)
     end
 end
 
+-- True while a batch of rows is still being added, whatever the view's state.
+function Derivation.IsTakingRows(profile)
+    return profile ~= nil and intake[profile] ~= nil
+end
+
 -- Function True while what is shown, or what would be decided from it, can lack
 -- history the client already has.
 function Derivation.IsUpdating(profile)

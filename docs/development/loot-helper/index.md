@@ -123,14 +123,28 @@ Totals, attendance, gear state and BiS assignments are derived from those rows.
 - While the session holds, the ordinary checks have the last word on a queued
   row, and its saved copy is done with.
 - Everything else saved waits until this client's data is current
-  (`ReplayHeldWhenCurrent`). That is checked only on a session heartbeat: a
-  member must find nothing missing against what the coordinator advertised, and
-  the coordinator must pass `IsIdentityAdminReconcileReady`, which gates its
-  other history-dependent decisions. Either way nothing may be importing or
-  merging, no log request or repair may be open, the view must be current and
-  the recording settings up to date. A login, a reload or a data change records
-  nothing, and neither does anything while there is no session. So an award can
-  appear a heartbeat or more after it was saved, or only at the next session.
+  (`ReplayHeldWhenCurrent`). A member checks after a session heartbeat shows
+  nothing missing against what the coordinator advertised. The coordinator
+  checks on its heartbeat tick and when a BiS backfill is due, and must pass
+  `IsIdentityAdminReconcileReady`, which gates its other history-dependent
+  decisions. Either way nothing may be importing or merging, no log request or
+  repair may be open, the view must be current and, for a member, the recording
+  settings advertised for this profile up to date. A login, a reload or a data
+  change records nothing, and neither does anything while there is no session.
+  So an award can appear a heartbeat or more after it was saved, or only at the
+  next session.
+- The same session, coordinator, open-work and settings conditions are checked
+  again before each record, since frames pass between them. A view that is only
+  recalculating does not pause a pass: recording a row often causes that.
+- The coordinator holds its BiS backfill, and so the decision on new awards,
+  until each saved record has been tried once in the session, so that outcomes
+  follow history order. If history cannot be completed (rows are missing with
+  nothing left to request), the records keep waiting and new awards are decided
+  without them. Records saved on other clients are not known to the coordinator,
+  so a newer award can still be decided before them.
+- An ignored BiS outcome from an older peer counts for that peer's advertised
+  history but not for the coordinator's, which does not include it. Either form
+  of an advertised window is accepted as present.
 - A saved record is then judged by the data as it stands: a received row is
   added only if its sender is still an admin, and this client's own capture only
   if it is still permitted. A crash, or a client that closes without writing
