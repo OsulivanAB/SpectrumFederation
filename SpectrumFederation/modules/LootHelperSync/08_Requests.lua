@@ -408,6 +408,13 @@ function Sync:_FailRequest(req, reason)
         end)
     end
 
+    -- Nobody asked supplied these rows: BiS decisions stop waiting for them.
+    if (reason == "max attempts reached" or reason == "no more targets")
+        and req.meta and self._NoteUnsuppliedRepair
+    then
+        self:_NoteUnsuppliedRepair(req.meta.author, req.meta.fromCounter, req.meta.integrityRepair)
+    end
+
     local requeued = false
     if req.meta
         and req.meta.backgroundRepair == true

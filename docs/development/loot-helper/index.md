@@ -138,10 +138,17 @@ Totals, attendance, gear state and BiS assignments are derived from those rows.
   recalculating does not pause a pass: recording a row often causes that.
 - The coordinator holds its BiS backfill, and so the decision on new awards,
   until each saved record has been tried once in the session, so that outcomes
-  follow history order. If history cannot be completed (rows are missing with
-  nothing left to request), the records keep waiting and new awards are decided
-  without them. Records saved on other clients are not known to the coordinator,
-  so a newer award can still be decided before them.
+  follow history order. Records saved on other clients are not known to the
+  coordinator, so a newer award can still be decided before them.
+- A missing row that cannot be supplied does not stop automatic BiS for the
+  session. Decisions stop waiting for it once every peer asked has failed to
+  send it, or twice there was nobody to ask (13 to 19 seconds in the test
+  fixtures; longer with more peers to try). The rows are still requested, and the saved records keep waiting for complete history.
+  New awards are decided without them, and those decisions stand. A recovered
+  older award for the same slot is then decided after the newer one (overflow),
+  the reverse of what complete history would give. A new coordinator
+  term asks again first. Decisions still wait for the first attempts, admin
+  convergence and imports.
 - An ignored BiS outcome from an older peer counts for that peer's advertised
   history but not for the coordinator's, which does not include it. Either form
   of an advertised window is accepted as present.

@@ -129,6 +129,10 @@ function Sync:_ScheduleQueuedRepairRetry(entry, reason)
     if type(entry) ~= "table" then return false end
     entry.queueAttempts = math.max(0, tonumber(entry.queueAttempts) or 0) + 1
     entry.lastQueueFailure = reason
+    -- Twice there was nobody to ask.
+    if reason == "no_targets" and entry.queueAttempts >= 2 and self._NoteUnsuppliedRepair then
+        self:_NoteUnsuppliedRepair(entry.author, entry.fromCounter, entry.mode == "integrity")
+    end
     entry.nextAttemptAt = self:_Now() + self:_ComputeQueuedRepairBackoffSec(entry.queueAttempts)
     entry.lastQueuedAt = self:_Now()
     if SF.Debug then
@@ -473,7 +477,8 @@ function Sync:_ProcessRepairConvergenceTick(trigger)
         SF.Debug:Verbose("SYNC", "Repair convergence tick processed %d queued ranges (trigger=%s)", processed, tostring(trigger or "ticker"))
     end
 
-    if (type(queue.order) ~= "table" or #queue.order == 0) and self._DrainAutomaticBisBackfill then
+    -- Does nothing unless a backfill is owed and nothing it waits for is open.
+    if self._DrainAutomaticBisBackfill then
         self:_DrainAutomaticBisBackfill()
     end
 

@@ -833,6 +833,7 @@ function Sync:StartSession(profileId, opts)
     self.state._suppressedBisOutcomes = nil
     self.state._suppressedBisByLogId = nil
     self.state.advertisedRcConfigProfileId = nil
+    self.state._unsuppliedRepairs = nil
     self.state.advertisedRcConfigSeq = nil
     self.state.advertisedRcConfigEpoch = nil
     self.state.handshake = nil
@@ -974,6 +975,7 @@ function Sync:_ResetSessionState(reason)
     self.state._suppressedBisOutcomes = nil
     self.state._suppressedBisByLogId = nil
     self.state.advertisedRcConfigProfileId = nil
+    self.state._unsuppliedRepairs = nil
     self.state.advertisedRcConfigSeq = nil
     self.state.advertisedRcConfigEpoch = nil
 

@@ -2756,6 +2756,114 @@ do
         equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
     end
 
+    -- An admin's row arrives whose predecessor nobody can supply. The repair is
+    -- kept and retried, and new awards are still decided.
+    for _, saved in ipairs({ false, true }) do
+        local label = saved and "gap with a saved award" or "gap"
+        local world, peer, profile = NewPeer()
+        local profileId = peer.profileId
+        local SF = peer.SF
+        AddRow(peer, "ADMIN_ADDED", { member = "Alpha-Garona" })
+        local captures = saved and Hold(peer, profileId, world, 1) or {}
+        assert(peer.Sync:StartSession(profileId))
+        world:Run(60)
+        Drain(world, peer)
+        local counter = 1
+        local function FromAdmin()
+            world.now = world.now + 1
+            counter = counter + 1
+            local row = assert(SF.LootLog.new(SF.LootLogEventTypes.POINT_CHANGE,
+                { member = MEMBERS[4], change = SF.LootLogPointChangeTypes.INCREMENT, amount = 1 },
+                { profile = profile, author = "Alpha-Garona", counter = counter, skipPermission = true }))
+            peer.Sync:HandleNewLog("Alpha-Garona",
+                { sessionId = peer.Sync.state.sessionId, profileId = profileId, log = Wire(row:ToTable()) })
+        end
+        if saved then
+            captures = Hold(peer, profileId, world, 1)
+        end
+        FromAdmin()
+        local _, _, first = Award(world, peer, MEMBERS[3], 1001)
+        local _, early = peer:OutcomeFor(first)
+        equal(early, 0, label .. ": a new award waits while the row is first asked for")
+        world:Run(120)
+        Drain(world, peer)
+        local function Decided(key)
+            local _, count = peer:OutcomeFor(key)
+            return count or 0
+        end
+        equal(Decided(first), 1, label .. ": and is decided once nobody has supplied it")
+        -- Their next row widens the same gap; that does not hold awards again.
+        FromAdmin()
+        local _, _, second = Award(world, peer, MEMBERS[5], 1002)
+        Drain(world, peer)
+        equal(Decided(second), 1, label .. ": a later award is decided at once")
+        check(#peer.Sync.state.repairQueue.order > 0 or next(peer.Sync.state.requests) ~= nil,
+            label .. ": the missing row is still being asked for")
+        if saved then
+            equal(HeldCount(peer, profileId), 1, label .. ": the saved award waits for complete history")
+            -- The row turns up after all.
+            counter = 0
+            FromAdmin()
+            world:Run(600)
+            Drain(world, peer)
+            Beat(world, peer)
+            print("DBG", #peer.Sync.state.repairQueue.order, next(peer.Sync.state.requests) ~= nil, HeldCount(peer, profileId), peer.Sync:_ComputeContigCounter(profileId, "Alpha-Garona"))
+            for _, k in ipairs(peer.Sync.state.repairQueue.order) do print("DBG", k) end
+        end
+        equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+    end
+
+    -- A helper who lacks the row cannot supply it either. Once they can, the row
+    -- arrives and the saved award is reconciled.
+    do
+        local world, peer, profile = NewPeer()
+        local profileId = peer.profileId
+        local SF = peer.SF
+        AddRow(peer, "ADMIN_ADDED", { member = "Alpha-Garona" })
+        local admin = world:Peer("Alpha-Garona")
+        admin:ImportFrom(peer)
+        admin.profileId = profileId
+        assert(peer.Sync:StartSession(profileId))
+        world:Run(60)
+        Drain(world, peer)
+        local function AdminRow(counter)
+            world.now = world.now + 1
+            local row = assert(admin.SF.LootLog.new(admin.SF.LootLogEventTypes.POINT_CHANGE,
+                { member = MEMBERS[4], change = admin.SF.LootLogPointChangeTypes.INCREMENT, amount = 1 },
+                { profile = admin:Profile(), author = "Alpha-Garona", counter = counter, skipPermission = true }))
+            assert(admin:Profile():AddLootLog(row, { skipPermission = true, skipBroadcast = true }))
+            return row
+        end
+        world.now = world.now + 1
+        local saved = SF.LootLog.BuildRCLootCouncilCanonical(OWNER, MEMBERS[3],
+            peer:History(math.floor(world.now) .. "-901", MEMBERS[3], 1001))
+        peer.SF.lootHelperDB.heldCaptures = { [profileId] = { { kind = "award", canonical = saved } } }
+        peer.Sync:HandleNewLog("Alpha-Garona",
+            { sessionId = peer.Sync.state.sessionId, profileId = profileId, log = Wire(AdminRow(2):ToTable()) })
+        local _, _, key = Award(world, peer, MEMBERS[3], 1002)
+        for _ = 1, 6 do
+            world:Run(20)
+            Drain(world, admin)
+            Drain(world, peer)
+        end
+        local _, count = peer:OutcomeFor(key)
+        equal(count, 1, "helper without the row: the new award is decided")
+        equal(HeldCount(peer, profileId), 1, "helper without the row: the saved award waits")
+        AdminRow(1)
+        for _ = 1, 20 do
+            Beat(world, peer, 1)
+            Drain(world, admin)
+        end
+        equal(peer.Sync:_ComputeContigCounter(profileId, "Alpha-Garona"), 2, "the row arrives later")
+        equal(HeldCount(peer, profileId), 0, "and the saved award is then recorded")
+        local _, after = peer:OutcomeFor(key)
+        equal(after, 1, "without deciding the new award again")
+        -- The tradeoff: the newer award was decided first and keeps the slot.
+        equal((peer:OutcomeFor(key)), olderOutcome, "the newer award keeps the slot")
+        equal((peer:OutcomeFor(saved.awardKey)), newerOutcome, "the recovered older one does not take it back")
+        equal(#world.errors, 0, "no errors: " .. tostring(world.errors[1]))
+    end
+
     -- History that cannot be completed keeps saved awards waiting, and does not
     -- hold back the decision on new ones.
     do

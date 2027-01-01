@@ -2414,7 +2414,7 @@ end
 function Sync:_HasOpenHistoryWork(profileId)
     return self:IsProfileImporting(profileId)
         or self:IsProfileSnapshotMerging(profileId)
-        or self:_AutomaticBisBackfillBlocked()
+        or self:_AutomaticBisBackfillBlocked(true)
 end
 
 -- Function Whether saved records may be recorded at this moment: the same session
@@ -2469,6 +2469,11 @@ function Sync:ReplayHeldWhenCurrent(profileId)
             self._historyWait[profileId] = #held
             SF.Debug:Verbose("SYNC", "%d saved records for profile %s wait until its history is current",
                 #held, tostring(profileId))
+        end
+        -- Only rows nobody has supplied keep them waiting: new awards are not
+        -- held for them.
+        if self:_AutomaticBisBackfillBlocked(true) and not self:_AutomaticBisBackfillBlocked() then
+            self:_SettleSavedRecords(self.state.sessionId)
         end
     end
     local sessionId, coordinator = self.state.sessionId, self.state.coordinator
@@ -2697,7 +2702,37 @@ function Sync:ImportProfileInSlices(profile, snapshot, opts, done, released, sti
     end, { background = true })
 end
 
-function Sync:_AutomaticBisBackfillBlocked()
+-- Rows are known by their first missing counter, so later rows widening the same
+-- gap count as the same. A new coordinator term asks again.
+function Sync:_UnsuppliedRepairKey(author, fromCounter, integrity)
+    if type(author) ~= "string" or not tonumber(fromCounter) then
+        return nil
+    end
+    return ("%s|%d|%s|%s"):format(author, fromCounter, tostring(integrity == true), tostring(self.state.coordEpoch))
+end
+
+-- Function Remember a missing row that a full attempt did not supply.
+function Sync:_NoteUnsuppliedRepair(author, fromCounter, integrity)
+    local key = self:_UnsuppliedRepairKey(author, fromCounter, integrity)
+    if not key then return end
+    self.state._unsuppliedRepairs = self.state._unsuppliedRepairs or {}
+    if not self.state._unsuppliedRepairs[key] and SF.Debug then
+        SF.Debug:Info("SYNC", "Rows from %s at counter %d were not supplied; automatic BiS no longer waits for them",
+            tostring(author), tonumber(fromCounter))
+    end
+    self.state._unsuppliedRepairs[key] = true
+end
+
+function Sync:_IsUnsuppliedRepair(author, fromCounter, integrity)
+    local known = self.state._unsuppliedRepairs
+    local key = known and self:_UnsuppliedRepairKey(author, fromCounter, integrity)
+    return key ~= nil and known[key] == true
+end
+
+-- Function Whether automatic BiS decisions should wait for history. Rows already
+-- asked for without success do not hold them, though they are still asked for.
+-- @param includeUnsupplied boolean|nil count those too
+function Sync:_AutomaticBisBackfillBlocked(includeUnsupplied)
     local state = self.state
     if type(state) ~= "table" then
         return true
@@ -2711,14 +2746,26 @@ function Sync:_AutomaticBisBackfillBlocked()
         return true
     end
     local queue = state.repairQueue
-    if type(queue) == "table" and type(queue.order) == "table" and #queue.order > 0 then
-        return true
+    if type(queue) == "table" and type(queue.order) == "table" then
+        for _, key in ipairs(queue.order) do
+            local entry = queue.items and queue.items[key]
+            if includeUnsupplied or not entry
+                or not self:_IsUnsuppliedRepair(entry.author, entry.fromCounter, entry.mode == "integrity")
+            then
+                return true
+            end
+        end
     end
     if type(state.requests) == "table" then
         for _, req in pairs(state.requests) do
             local kind = type(req) == "table" and req.kind or nil
             if kind == "ADMIN_LOG_REQ" or kind == "LOG_REQ" or kind == "NEED_LOGS" then
-                return true
+                local meta = req.meta
+                if includeUnsupplied or not (meta
+                    and self:_IsUnsuppliedRepair(meta.author, meta.fromCounter, meta.integrityRepair))
+                then
+                    return true
+                end
             end
         end
     end
